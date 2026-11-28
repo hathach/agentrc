@@ -648,6 +648,16 @@ class WaitingPersonTest(ReplyCase):
         self.assertEqual(receipts[0]['error'], "comment 11 by maint in this thread waits for the PR author's answer or a resolve by hand: not posted")
         self.assertEqual(self.gh.mutations, [])
 
+    def test_a_thread_resolved_by_hand_takes_a_reply_past_a_persons_comment(self):
+        # The resolve settled maintainer 11 for the post as for the resolve; unresolved, the post is refused (above).
+        self.gh.review_comment(10)
+        self.gh.review_comment(11, 'wait, I disagree', 'maint', thread='T10', parent=10, association='MEMBER')
+        self.gh.threads['T10']['resolved'] = True
+        rc, receipts = self.run_script([{'commentId': 10, 'body': 'ok'}])
+        r = receipts[0]
+        self.assertEqual((rc, r['sent'], r['posted'], r['verified'], r['resolved'], r['error']), (0, True, True, True, True, None), receipts)
+        self.assertEqual([m[0] for m in self.gh.mutations], ['post-reply'], 'posted, never resolved again')
+
     def test_a_persons_reply_blocks_the_resolve(self):
         self.gh.review_comment(10)
         self.gh.review_comment(11, 'ok', ME, thread='T10', parent=10, association='OWNER')

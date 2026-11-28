@@ -255,6 +255,10 @@ class Poster:
     def unanswered(self, target, what, post=False):
         """Why a reply (post) or resolve in target's thread must wait for a person, None when it need not."""
         c = self.waiting_person(target, post)
+        # A resolve by hand settles the thread for a post too; resolve() reads that state itself, before this check.
+        # A thread GraphQL does not list is never taken for resolved.
+        if c and post and (self.review_thread(target) or {}).get('isResolved') is True:
+            return None
         return c and (f"comment {c['id']} by {c['user']['login']} in this thread waits for the PR author's answer "
                       f"or a resolve by hand: {what}")
 
@@ -342,9 +346,9 @@ class Poster:
         bad = ([] if reads_as_sent(c.get('body'), body) else ['body']) + self.misplaced(kind, target, c)
         return (True, None) if not bad else (False, f'read-back mismatch on {", ".join(bad)}')
 
-    def resolve(self, target):
-        """Resolve review comment target's thread, found by its first comment: the target can lie past any page of
-        the thread's comments."""
+    def review_thread(self, target):
+        """Review comment target's thread ({id, isResolved, ...}), found by its first comment: the target can lie past
+        any page of the thread's comments. None when no thread contains it."""
         root = thread_root(target)
         owner, name = self.repo.split('/', 1)
         cursor = None
@@ -355,17 +359,24 @@ class Poster:
             page = graphql(THREADS_QUERY, v)['data']['repository']['pullRequest']['reviewThreads']
             for t in page['nodes']:
                 if [c['databaseId'] for c in t['comments']['nodes']] == [root]:
-                    if t['isResolved']:
-                        return None
-                    why = self.unanswered(target, 'thread not resolved')
-                    if why:
-                        return why
-                    r = graphql(RESOLVE_MUTATION, {'id': t['id']})
-                    ok = r.get('data', {}).get('resolveReviewThread', {}).get('thread', {}).get('isResolved')
-                    return None if ok else 'resolve mutation did not report isResolved'
+                    return t
             if not page['pageInfo']['hasNextPage']:
-                return f'no review thread contains comment {target["id"]}'
+                return None
             cursor = page['pageInfo']['endCursor']
+
+    def resolve(self, target):
+        """Resolve review comment target's thread unless a person's comment waits in it."""
+        t = self.review_thread(target)
+        if t is None:
+            return f'no review thread contains comment {target["id"]}'
+        if t['isResolved']:
+            return None
+        why = self.unanswered(target, 'thread not resolved')
+        if why:
+            return why
+        r = graphql(RESOLVE_MUTATION, {'id': t['id']})
+        ok = r.get('data', {}).get('resolveReviewThread', {}).get('thread', {}).get('isResolved')
+        return None if ok else 'resolve mutation did not report isResolved'
 
 
 def thread_root(target):
