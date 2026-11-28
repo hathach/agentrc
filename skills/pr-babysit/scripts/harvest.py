@@ -710,8 +710,10 @@ def human_waiting(repo, n, author, issue, reviews):
     """The comments of a trusted person (author_association OWNER, MEMBER or COLLABORATOR, not a Bot account, not the
     PR's author, not the account gh acts as, whose comments are the run's own) that wait for an answer.
 
-    An inline comment waits while its thread is unresolved and it is the thread's newest comment by such a person, the
-    PR's author or the account gh acts as: a bot's reply after it, or anyone else's, answers nothing. An issue comment
+    An inline comment waits while its thread is unresolved and it is the thread's newest comment by such a person or the
+    PR's author: a bot's reply after it, or anyone else's, answers nothing, nor does one by the account gh acts as, the
+    author's included when that account is the author. GitHub cannot tell the run's reply that raced a person's comment
+    from one that answered it, so only the author's reply, or a resolve by hand, settles it. An issue comment
     or a non-empty submitted review body waits until the PR's author posts an issue comment or submits a non-empty
     review body strictly after it (after an issue comment's last edit, `updated_at`; a review gives no edit time). What
     the run posts as the author answers none: a request to a bot, in an issue comment or a review body, an empty review
@@ -719,14 +721,17 @@ def human_waiting(repo, n, author, issue, reviews):
     answers no top-level comment."""
     threads, viewer = review_threads(repo, n)
     excluded = {author.lower(), viewer.lower()}
+    # Who answers an inline comment: the PR's author, unless the run posts as that account.
+    answerer = author.lower() if author.lower() != viewer.lower() else None
     waiting = []
     for t in threads:
         if t['isResolved']:
             continue
-        # GraphQL lists a thread's comments oldest first; the newest one a person or an answerer left decides, however
-        # many bot or untrusted replies follow it.
+        # GraphQL lists a thread's comments oldest first; the newest one a person or the answerer left decides, however
+        # many bot, untrusted or run replies follow it.
         c = next((c for c in newest_first(t) if (c['author'] or {}).get('__typename') != 'Bot' and (
-            ((c['author'] or {}).get('login') or '').lower() in excluded or c['authorAssociation'] in TRUSTED)), None)
+            ((c['author'] or {}).get('login') or '').lower() == answerer or (
+                c['authorAssociation'] in TRUSTED and ((c['author'] or {}).get('login') or '').lower() not in excluded))), None)
         who = (c or {}).get('author') or {}
         if c and trusted(who.get('login'), c['authorAssociation'], who.get('__typename') == 'Bot', excluded):
             waiting.append({'kind': 'inline', 'id': c['databaseId'], 'author': who['login'], 'url': c['url'], 'path': c['path'],

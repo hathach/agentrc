@@ -910,11 +910,18 @@ class HumanWaiting(unittest.TestCase):
         self.assertEqual(self.waiting(threads=[tail(('bob', 'COLLABORATOR', 'User'), ('carol', 'MEMBER', 'User'), bot)]), [('inline', 71)],
                          "another person's comment waits in its place")
         self.assertEqual(self.waiting(threads=[tail(('bob', 'COLLABORATOR', 'User'), ('alice', 'OWNER', 'User'), bot)]), [], 'the author answered')
-        self.assertEqual(self.waiting(threads=[tail(bot, ('bob', 'COLLABORATOR', 'User'), ('runner', 'OWNER', 'User'))]), [],
-                         'the account gh acts as replied after it')
+        self.assertEqual(self.waiting(threads=[tail(bot, ('bob', 'COLLABORATOR', 'User'), ('runner', 'OWNER', 'User'))]), [('inline', 71)],
+                         'the account gh acts as replied after it, which answers no one')
         self.assertEqual(self.waiting(threads=[tail(('bob', 'COLLABORATOR', 'User'), bot, resolved=True)]), [], 'resolved')
         self.assertEqual(self.waiting(threads=[tail(bot, bot)]), [])
         self.assertIn('comments(last:100)', harvest.THREADS_QUERY)
+
+    def test_when_the_run_is_the_author_only_a_resolve_settles_an_inline_comment(self):
+        replied = {'id': 'T70', 'isResolved': False, 'comments': {'pageInfo': {'hasPreviousPage': False, 'startCursor': None}, 'nodes': [
+            thread('bob', id_=70)['comments']['nodes'][0], thread('alice', 'OWNER', id_=71)['comments']['nodes'][0]]}}
+        self.assertEqual(self.waiting(threads=[replied]), [], 'the author, another account, answered')
+        self.assertEqual(self.waiting(threads=[replied], viewer='alice'), [('inline', 70)], 'the author is the run: no answer')
+        self.assertEqual(self.waiting(threads=[{**replied, 'isResolved': True}], viewer='alice'), [], 'resolved by hand')
 
     def test_a_tail_of_bot_replies_is_read_on_backward_to_the_comment_that_decides(self):
         def node(login, association, typename, id_):

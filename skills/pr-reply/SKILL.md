@@ -20,7 +20,10 @@ beside our inline reply; a quoting reply of ours that gives the same kind of
 answer (a `Fixed in ` note, or anything else) still blocks it. A review reply is
 neither posted nor its thread resolved while a trusted person's comment (owner,
 member or collaborator, no bot, neither ours nor the PR author's) waits in the
-thread after the last one by us or the author; the receipt's error names it. Its
+thread with no later reply by the PR author (the target itself may be answered,
+never resolved over); our own comments answer no one, nor do the author's when we
+are the author, so only the author or a resolve by hand settles it. The
+receipt's error names it. Its
 receipts are the evidence; a `201` from GitHub is not.
 
 ```bash

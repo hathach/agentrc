@@ -630,6 +630,9 @@ class ReplyTest(ReplyCase):
         self.assertLessEqual(methods, {'GET', 'POST'})
 
 
+NEW = "waits for the PR author's answer or a resolve by hand"
+
+
 class WaitingPersonTest(ReplyCase):
     """A person's comment in the thread after our last answer: harvest.py would read our reply or the resolve as its answer."""
 
@@ -642,7 +645,7 @@ class WaitingPersonTest(ReplyCase):
         rc, receipts = self.run_script([{'commentId': 10, 'body': 'ok'}])
         self.assertEqual(rc, 1)
         self.assertEqual((receipts[0]['sent'], receipts[0]['replyId'], receipts[0]['verified'], receipts[0]['resolved']), (False, None, False, None))
-        self.assertEqual(receipts[0]['error'], "comment 11 by maint in this thread waits for a person's answer after ours and the PR author's: not posted")
+        self.assertEqual(receipts[0]['error'], "comment 11 by maint in this thread waits for the PR author's answer or a resolve by hand: not posted")
         self.assertEqual(self.gh.mutations, [])
 
     def test_a_persons_reply_blocks_the_resolve(self):
@@ -707,10 +710,31 @@ class WaitingPersonTest(ReplyCase):
         rc, receipts = self.run_script([{'commentId': 10, 'body': 'ok'}])
         r = receipts[0]
         self.assertEqual((rc, r['replyId'], r['posted'], r['verified'], r['resolved']), (1, 902, True, True, False), receipts)
-        self.assertEqual(r['error'], "comment 901 by maint in this thread came in unseen as our reply 902 was posted and waits "
-                                     "for a person's answer: thread not resolved")
+        self.assertEqual(r['error'], "comment 901 by maint in this thread waits for the PR author's answer or a resolve by hand: "
+                                     "thread not resolved")
         self.assertEqual([m[0] for m in self.gh.mutations], ['post-reply'])
         self.assertFalse(self.gh.threads['T10']['resolved'])
+
+    def test_reuse_and_edit_keep_an_unseen_comment_open_until_a_later_answer(self):
+        # Maintainer 11 sits between the bot's comment and our reply 12, with no answer of ours or the author's before it.
+        for name in ('reuse', 'edit'):
+            with self.subTest(name):
+                self.setUp()
+                self.gh.review_comment(10)
+                self.gh.review_comment(11, 'hold on', 'maint', thread='T10', parent=10, association='MEMBER')
+                self.gh.review_comment(12, 'ok', ME, thread='T10', parent=10, association='OWNER')
+                settle = (lambda: self.reuse(self.answer(12))) if name == 'reuse' else (lambda: self.edit({**self.answer(12), 'body': 'ok'}))
+                rc, receipts = settle()
+                r = receipts[0]
+                self.assertEqual((rc, r['replyId'], r['verified'], r['resolved']), (1, 12, True, False), receipts)
+                self.assertEqual(r['error'], "comment 11 by maint in this thread waits for the PR author's answer or a resolve by hand: "
+                                             "thread not resolved")
+                self.assertEqual(self.gh.mutations, [])
+                self.assertFalse(self.gh.threads['T10']['resolved'])
+                self.gh.review_comment(13, 'answered', 'contributor', thread='T10', parent=10, association='CONTRIBUTOR')
+                rc, receipts = settle()
+                self.assertEqual((rc, receipts[0]['resolved'], receipts[0]['error']), (0, True, None), receipts)
+                self.assertEqual([m[0] for m in self.gh.mutations], ['resolve'])
 
     def test_a_rerun_keeps_an_unseen_comment_open_until_a_later_answer(self):
         # The rerun finds reply 902 and posts nothing: maintainer 901, which our POST never saw, still waits.
@@ -722,8 +746,8 @@ class WaitingPersonTest(ReplyCase):
         rc, receipts = self.run_script(manifest)
         r = receipts[0]
         self.assertEqual((rc, r['replyId'], r['sent'], r['posted'], r['verified'], r['resolved']), (1, 902, False, False, True, False), receipts)
-        self.assertEqual(r['error'], "comment 901 by maint in this thread came in unseen as our reply 902 was posted and waits "
-                                     "for a person's answer: thread not resolved")
+        self.assertEqual(r['error'], "comment 901 by maint in this thread waits for the PR author's answer or a resolve by hand: "
+                                     "thread not resolved")
         self.assertEqual([m[0] for m in self.gh.mutations], ['post-reply'])
         self.assertFalse(self.gh.threads['T10']['resolved'])
         self.gh.review_comment(960, 'answered', 'contributor', thread='T10', parent=10, association='CONTRIBUTOR')
@@ -787,11 +811,30 @@ class WaitingPersonTest(ReplyCase):
         self.assertEqual(self.gh.mutations, [])
         self.assertFalse(self.gh.threads['T10']['resolved'])
 
-    def test_answering_a_persons_comment_answers_it(self):
+    def test_a_reply_to_a_persons_comment_posts_but_only_the_author_or_a_hand_settles_it(self):
+        # Our reply answers no one, as in harvest.py: it may answer the person it targets, but never resolves over them.
         self.gh.review_comment(10, 'please rename', 'maint', association='MEMBER')
-        self.gh.review_comment(11, 'and this too', 'maint', thread='T10', parent=10, association='MEMBER')
-        rc, receipts = self.run_script([{'commentId': 11, 'body': 'renamed both'}])
-        self.assertEqual((rc, receipts[0]['resolved'], receipts[0]['error']), (0, True, None), receipts)
+        rc, receipts = self.run_script([{'commentId': 10, 'body': 'renamed'}])
+        r = receipts[0]
+        self.assertEqual((rc, r['posted'], r['verified'], r['resolved']), (1, True, True, False), receipts)
+        self.assertEqual(r['error'], f"comment 10 by maint in this thread {NEW}: thread not resolved")
+        self.gh.review_comment(950, 'done', 'contributor', thread='T10', parent=10, association='CONTRIBUTOR')
+        rc, receipts = self.run_script([{'commentId': 10, 'body': 'renamed'}])
+        self.assertEqual((rc, receipts[0]['sent'], receipts[0]['resolved'], receipts[0]['error']), (0, False, True, None),
+                         "the PR author's later reply settles it; our reply is reused")
+
+    def test_our_own_reply_answers_no_person_even_when_we_are_the_author(self):
+        for author in ('contributor', ME):
+            with self.subTest(author=author):
+                self.setUp()
+                self.gh.author = author
+                self.gh.review_comment(10)
+                self.gh.review_comment(11, 'hold on', 'maint', thread='T10', parent=10, association='MEMBER')
+                self.gh.review_comment(12, 'ok', ME, thread='T10', parent=10, association='OWNER')
+                rc, receipts = self.reuse(self.answer(12))
+                self.assertEqual((rc, receipts[0]['resolved']), (1, False), receipts)
+                self.assertEqual(receipts[0]['error'], f"comment 11 by maint in this thread {NEW}: thread not resolved")
+                self.assertEqual(self.gh.mutations, [])
 
 
 class FollowUpTest(ReplyCase):
