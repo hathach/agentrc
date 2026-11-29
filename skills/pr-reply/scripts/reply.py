@@ -16,7 +16,15 @@ would not anchor inline). A review reply goes to the thread's first comment, whe
 GitHub files every reply, and is read back: it must match the body as gh reads it
 (lib/gh_reads.py), sit in that
 thread after the comment it answers, and carry our login and the PR, before the
-thread is resolved; the other two
+thread is resolved. A review reply is neither posted nor its thread resolved
+while a person's comment waits in the thread, by fresh listing: one by a
+trusted account (OWNER, MEMBER or COLLABORATOR, no Bot), neither ours nor the
+PR author's, that no later comment by the PR author answers (the target itself
+left out of the post's check, never the resolve's); the receipt's error names
+it, since a resolve would hide it from pr-babysit's harvest.py. As there, our
+own comments answer no one, nor do the author's when the author is us or a Bot
+account: only the author's reply or a resolve by hand settles it. A thread
+someone already resolved reads resolved all the same. The other two
 have no thread: the reply is an issue comment whose body is the original's URL
 as a quote line plus the text. Every reply digest here is the text's, the
 quote line left out. A reply of ours with the identical body already
@@ -123,6 +131,7 @@ THREADS_QUERY = ('query($o:String!,$r:String!,$p:Int!,$c:String){repository(owne
                  'nodes{id isResolved comments(first:1){nodes{databaseId}}}}}}}')
 RESOLVE_MUTATION = 'mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}'
 BODY_MAX = 300
+TRUSTED = ('OWNER', 'MEMBER', 'COLLABORATOR')  # harvest.py's: who a run must not talk over
 
 
 class ApiError(Exception):
@@ -195,6 +204,7 @@ class Poster:
         self._review = None
         self._issue = None
         self._reviews = None
+        self._author = None
 
     def review_comments(self):
         if self._review is None:
@@ -210,6 +220,47 @@ class Poster:
         if self._reviews is None:
             self._reviews = api('GET', f'repos/{self.repo}/pulls/{self.pr}/reviews?per_page=100', paginate=True)
         return self._reviews
+
+    def author(self):
+        if self._author is None:
+            self._author = api('GET', f'repos/{self.repo}/pulls/{self.pr}')['user']['login']
+        return self._author
+
+    def thread(self, target):
+        """The comments of target's thread in the review comment listing last read, read now when none is cached."""
+        root = thread_root(target)
+        return [c for c in self.review_comments() if root in (c['id'], c.get('in_reply_to_id'))]
+
+    def waiting_person(self, target, post=False):
+        """From a fresh listing, the first comment in target's thread by a person (a trusted account, no Bot, neither ours
+        nor the PR author's) that no later comment by the PR author answers, else None; with post, target itself is
+        left out, since the reply answers it. Our comments answer no one, as in harvest.py: a person's comment that
+        lands while our reply is posted is then never taken for answered by it. Nor does a Bot-typed author's comment,
+        which harvest.py skips."""
+        self._review = None
+        thread = self.thread(target)
+
+        def person(c, author):
+            return (c.get('user') or {}).get('type') != 'Bot' and c.get('author_association') in TRUSTED and \
+                c['user']['login'] not in (self.me, author)
+        # The PR author is read only when a comment could be a person's.
+        if not any(person(c, None) for c in thread):
+            return None
+        author = self.author()
+        answers = [c['id'] for c in thread
+                   if author != self.me and c['user']['login'] == author and c['user'].get('type') != 'Bot']
+        latest = max(answers, default=0)
+        return next((c for c in thread if person(c, author) and c['id'] > latest and not (post and c['id'] == target['id'])), None)
+
+    def unanswered(self, target, what, post=False):
+        """Why a reply (post) or resolve in target's thread must wait for a person, None when it need not."""
+        c = self.waiting_person(target, post)
+        # A resolve by hand settles the thread for a post too; resolve() reads that state itself, before this check.
+        # A thread GraphQL does not list is never taken for resolved.
+        if c and post and (self.review_thread(target) or {}).get('isResolved') is True:
+            return None
+        return c and (f"comment {c['id']} by {c['user']['login']} in this thread waits for the PR author's answer "
+                      f"or a resolve by hand: {what}")
 
     def pending_review(self):
         """Our PENDING review on the PR, None when there is none; ApiError when the reviews could not be listed."""
@@ -295,9 +346,9 @@ class Poster:
         bad = ([] if reads_as_sent(c.get('body'), body) else ['body']) + self.misplaced(kind, target, c)
         return (True, None) if not bad else (False, f'read-back mismatch on {", ".join(bad)}')
 
-    def resolve(self, target):
-        """Resolve review comment target's thread, found by its first comment: the target can lie past any page of
-        the thread's comments."""
+    def review_thread(self, target):
+        """Review comment target's thread ({id, isResolved, ...}), found by its first comment: the target can lie past
+        any page of the thread's comments. None when no thread contains it."""
         root = thread_root(target)
         owner, name = self.repo.split('/', 1)
         cursor = None
@@ -308,14 +359,24 @@ class Poster:
             page = graphql(THREADS_QUERY, v)['data']['repository']['pullRequest']['reviewThreads']
             for t in page['nodes']:
                 if [c['databaseId'] for c in t['comments']['nodes']] == [root]:
-                    if t['isResolved']:
-                        return None
-                    r = graphql(RESOLVE_MUTATION, {'id': t['id']})
-                    ok = r.get('data', {}).get('resolveReviewThread', {}).get('thread', {}).get('isResolved')
-                    return None if ok else 'resolve mutation did not report isResolved'
+                    return t
             if not page['pageInfo']['hasNextPage']:
-                return f'no review thread contains comment {target["id"]}'
+                return None
             cursor = page['pageInfo']['endCursor']
+
+    def resolve(self, target):
+        """Resolve review comment target's thread unless a person's comment waits in it."""
+        t = self.review_thread(target)
+        if t is None:
+            return f'no review thread contains comment {target["id"]}'
+        if t['isResolved']:
+            return None
+        why = self.unanswered(target, 'thread not resolved')
+        if why:
+            return why
+        r = graphql(RESOLVE_MUTATION, {'id': t['id']})
+        ok = r.get('data', {}).get('resolveReviewThread', {}).get('thread', {}).get('isResolved')
+        return None if ok else 'resolve mutation did not report isResolved'
 
 
 def thread_root(target):
@@ -480,6 +541,10 @@ def handle(poster, item):
         if found:
             reply_id = found[0]
         else:
+            why = poster.unanswered(original, 'not posted', post=True) if kind == 'review' else None
+            if why:
+                rc['error'] = why
+                return rc
             rc['sent'] = True
             try:
                 reply_id = poster.post(kind, original, body)
