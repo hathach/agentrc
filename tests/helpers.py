@@ -29,8 +29,9 @@ for _name in GIT_LOCATION:
 # runs in a temporary repository starts a `git fsmonitor--daemon`, and one whose directory outlives the test stays
 # behind for good (hundreds per suite run, ~75 MB each). GIT_CONFIG_PARAMETERS is how `git -c` reaches child gits; it
 # outranks every config file and, unlike GIT_CONFIG_COUNT, survives a test patching its own GIT_CONFIG_COUNT/KEY_0.
+# Last, since git takes the last value: an inherited 'core.fsmonitor'='true' after a 'false' would otherwise win.
 _NO_FSMONITOR = "'core.fsmonitor'='false'"
-if _NO_FSMONITOR not in os.environ.get('GIT_CONFIG_PARAMETERS', ''):
+if not os.environ.get('GIT_CONFIG_PARAMETERS', '').rstrip().endswith(_NO_FSMONITOR):
     os.environ['GIT_CONFIG_PARAMETERS'] = ' '.join(filter(None, (os.environ.get('GIT_CONFIG_PARAMETERS'),
                                                                  _NO_FSMONITOR)))
 
