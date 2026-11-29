@@ -18,12 +18,22 @@ from unittest import mock
 
 # git exports these to a hook (GIT_INDEX_FILE relative to the committing checkout), and a caller may export them too;
 # a test's git, or the code under test, in its own temporary repository must not inherit them, or it writes into the
-# caller's repository. Not every GIT_*: GIT_CONFIG_* carries README's fsmonitor workaround. Here, not only in
+# caller's repository. Not every GIT_*: GIT_CONFIG_* carries the fsmonitor workaround below. Here, not only in
 # conftest.py, which unittest never loads: every test module that runs git imports this one.
 GIT_LOCATION = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
                 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX', 'GIT_NAMESPACE')
 for _name in GIT_LOCATION:
     os.environ.pop(_name, None)
+
+# Git for Windows' installer can set core.fsmonitor=true system-wide: then every git a test (or the code under test)
+# runs in a temporary repository starts a `git fsmonitor--daemon`, and one whose directory outlives the test stays
+# behind for good (hundreds per suite run, ~75 MB each). GIT_CONFIG_PARAMETERS is how `git -c` reaches child gits; it
+# outranks every config file and, unlike GIT_CONFIG_COUNT, survives a test patching its own GIT_CONFIG_COUNT/KEY_0.
+# Last, since git takes the last value: an inherited 'core.fsmonitor'='true' after a 'false' would otherwise win.
+_NO_FSMONITOR = "'core.fsmonitor'='false'"
+if not os.environ.get('GIT_CONFIG_PARAMETERS', '').rstrip().endswith(_NO_FSMONITOR):
+    os.environ['GIT_CONFIG_PARAMETERS'] = ' '.join(filter(None, (os.environ.get('GIT_CONFIG_PARAMETERS'),
+                                                                 _NO_FSMONITOR)))
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 import windows  # noqa: E402
