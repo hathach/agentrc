@@ -247,7 +247,11 @@ class Case(unittest.TestCase):
     """A bare 'remote' at .../o/r.git with main and refs/pull/7/head, and a clone of it."""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp()).resolve()  # git reports the long name, not a runner's 8.3 TEMP (RUNNER~1)
+        # Undone by cleanups, which run last-in first-out per setUp call: a test that calls setUp again for each subtest
+        # leaves each clone before its directory is removed, and stops each env patch it started. The removal handles
+        # git's read-only objects and fails the test if it fails, where `rm -rf` in tearDown removed only the last
+        # setUp's directory, silently, and left the others (and any fsmonitor daemon watching them) behind.
+        self.tmp = tmpdir(self)
         self.remote = self.tmp / 'o' / 'r.git'
         self.remote.parent.mkdir()
         sh(self.tmp, 'git', 'init', '--quiet', '--bare', '-b', 'main', str(self.remote))
@@ -257,19 +261,15 @@ class Case(unittest.TestCase):
             sh(self.work, 'git', 'config', k, v)
         self.env = mock.patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'commit.gpgsign', 'GIT_CONFIG_VALUE_0': 'false'})
         self.env.start()
+        self.addCleanup(self.env.stop)
         self.commit('src/core/a.c', 'int a;\n' * 20, 'base')
         sh(self.work, 'git', 'push', '--quiet', 'origin', 'HEAD:main')
         self.base = sh(self.work, 'git', 'rev-parse', 'HEAD')
         self.clone = self.tmp / 'clone'
         sh(self.tmp, 'git', 'clone', '--quiet', self.remote.as_posix(), str(self.clone))
         self.gh = FakeGitHub()
-        self.cwd = os.getcwd()
+        self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.clone)
-
-    def tearDown(self):
-        self.env.stop()
-        os.chdir(self.cwd)
-        subprocess.run(['rm', '-rf', str(self.tmp)])
 
     def commit(self, path, text, msg):
         f = self.work / path
