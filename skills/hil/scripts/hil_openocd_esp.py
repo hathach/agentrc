@@ -766,7 +766,7 @@ def server_argv(tool: dict, cfgs: list, location: str, serial: str, *, tcl_port:
     board cfg, or before the target cfg) and `noinit`, so init runs only when asked over Tcl.
     Each cfg is named by its path in the verified scripts, never relative to a cwd."""
     selectors = ['-c', f'adapter usb location {location}']
-    if not (cfgs[0] in FTDI_BOARDS and is_port_uid(serial)):   # a serial-less adapter has none to match
+    if not is_port_uid(serial):   # a serial-less adapter has none to match
         selectors += ['-c', f'adapter serial {serial}']
     files = [os.path.join(tool['scripts'], cfg) for cfg in cfgs]
     route = ['-f', files[0], *selectors] + [x for f in files[1:] for x in ('-f', f)]
@@ -1066,7 +1066,10 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
     check_cfgs(chip, cfgs, tool['scripts'])
     time.sleep(max(0, t0 + BOOT_SETTLE - time.monotonic()))
     port_id = _ftdi_port(flasher['uid']) if is_port_uid(flasher['uid']) else None
-    location = ftdi_location(flasher['uid']) if _ftdi_route(cfgs) else usj_location(flasher['uid'])
+    if port_id is not None:
+        location = port_id[0]
+    else:
+        location = ftdi_location(flasher['uid']) if _ftdi_route(cfgs) else usj_location(flasher['uid'])
     out = tempfile.mkdtemp(prefix='hil_openocd_esp_', dir=workdir)
     port, token = esp_session.free_ports(1)[0], secrets.token_hex(8)
     s = Session(server_argv(tool, cfgs, location, flasher['uid'], tcl_port=port, token=token,

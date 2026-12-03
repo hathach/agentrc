@@ -373,9 +373,9 @@ recovery stay the contract's. Linux only.
   named `port:<bus-port>` instead (`is_port_uid`), for fixed wiring only: that
   port must hold a serial-less FTDI, the session gets no `adapter serial`, and
   it programs nothing if the adapter re-enumerated by init (its cleanup still
-  resets whatever target answers there). Such an
-  adapter never blocks a lookup by serial. Its probe-busy node is the adapter's
-  (`ftdi_node`) and its pending record `jtag-<uid>`. It is never
+  resets whatever target answers there). Such an adapter never blocks a lookup
+  by serial. Its probe-busy node is the adapter's (`ftdi_node`) and its pending
+  record `jtag-<uid>`. It is never
   convoy-safe. A USJ route's caller hard-resets the chip out of its ROM loader
   first and needs no wait of its own (`BOOT_SETTLE`). A command whose log shows a failed target event hook
   fails although openocd answers success. A flash takes the caller's ordered

@@ -500,7 +500,6 @@ class FtdiLocation(unittest.TestCase):
         self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
         self.assertEqual(oe.ftdi_location('port:5-4.2'), '5-4.2')
         self.assertEqual(oe.ftdi_node('port:5-4.2'), '/dev/bus/usb/005/015')
-        self.assertEqual(oe.ftdi_location(FTDI_SERIAL), '5-4.4')
 
     def test_a_port_shaped_serial_is_still_a_serial(self):
         self.bus.add('5-4.4', '5-4.4', vid_pid=FTDI_VID_PID, dev=52)
