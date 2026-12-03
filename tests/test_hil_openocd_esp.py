@@ -275,14 +275,7 @@ def executable(path, body):
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-# interface/ftdi/esp_ftdi.cfg of openocd-esp32 v0.12.0-esp32-20260703, its comments dropped
-FTDI_IFACE = ('adapter driver ftdi\nadapter usb vid_pid 0x0403 0x6010 0x0403 0x6014\nftdi channel 0\n'
-              'ftdi layout_init 0x0008 0xf00b\nftdi layout_signal LED -data 0x1000\n'
-              'ftdi layout_signal LED2 -ndata 0x0800\ntransport select jtag\nadapter speed 20000\n')
-
-
-def fake_install(root, banner=BANNER, chips=('esp32p4', 'esp32c3'), board_body=None, tool=None,
-                 ftdi_iface=FTDI_IFACE):
+def fake_install(root, banner=BANNER, chips=('esp32p4', 'esp32c3'), board_body=None, tool=None, ftdi_extra=''):
     """<root>/bin/openocd printing `banner` (or `tool`), and <root>/share/openocd/scripts as an
     install has it, the FTDI_BOARDS routes included."""
     (root / 'bin').mkdir(parents=True, exist_ok=True)
@@ -298,9 +291,9 @@ def fake_install(root, banner=BANNER, chips=('esp32p4', 'esp32c3'), board_body=N
             board_body or f'# example\n\nsource [find interface/esp_usb_jtag.cfg]\nsource [find target/{chip}.cfg]\n')
     (scripts / 'target' / 'esp32.cfg').write_text('')    # a chip without a USJ
     (scripts / 'interface' / 'ftdi').mkdir(exist_ok=True)
-    for board, (chip, iface) in oe.FTDI_BOARDS.items():
+    for board, (chip, iface, lines) in oe.FTDI_BOARDS.items():
         (scripts / 'target' / f'{chip}.cfg').write_text('source [find target/esp_common.cfg]\n')
-        (scripts / iface).write_text(ftdi_iface)
+        (scripts / iface).write_text('# example\n' + ''.join(f'{ln}\n' for ln in lines) + ftdi_extra)
         (scripts / board).write_text(f'source [find {iface}]\nsource [find target/{chip}.cfg]\n')
     return root / 'bin' / 'openocd', scripts
 
@@ -454,20 +447,20 @@ class FtdiCfgs(unittest.TestCase):
 
     def test_the_installed_ftdi_routes_pass(self):
         _, scripts = fake_install(self.root)
-        for board, (chip, _) in oe.FTDI_BOARDS.items():
+        for board, (chip, _, _) in oe.FTDI_BOARDS.items():
             with self.subTest(board=board):
                 oe.check_cfgs(chip, [board], str(scripts))
 
-    def test_an_interface_that_selects_runs_commands_or_uses_another_channel_is_refused(self):
-        for extra, why in (('adapter serial X\n', 'adapter serial X'), ('init\n', 'init'),
-                           ('adapter usb location 1-1\n', 'adapter usb location'),
-                           ('reset_config srst_only\n', 'reset_config')):
-            _, scripts = fake_install(self.root / str(len(why)), ftdi_iface=FTDI_IFACE + extra)
-            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, re.escape(why)):
+    def test_an_interface_that_differs_from_the_one_read_is_refused(self):
+        for extra in ('adapter serial X\n', 'init\n', 'adapter usb location 1-1\n', 'reset_config srst_only\n'):
+            _, scripts = fake_install(self.root / str(len(extra)), ftdi_extra=extra)
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, re.escape(repr(extra.strip()))):
                 oe.check_cfgs('esp32s3', ['board/esp32s3-ftdi.cfg'], str(scripts))
-        _, scripts = fake_install(self.root / 'ch1', ftdi_iface=FTDI_IFACE.replace('channel 0', 'channel 1'))
-        with self.assertRaisesRegex(ValueError, 'not a plain FTDI channel 0'):
-            oe.check_cfgs('esp32s3', ['board/esp32s3-ftdi.cfg'], str(scripts))
+        _, scripts = fake_install(self.root / 'ch1')
+        iface = scripts / 'interface' / 'ftdi' / 'esp32s2_kaluga_v1.cfg'
+        iface.write_text(iface.read_text().replace('channel 0', 'channel 1'))
+        with self.assertRaisesRegex(ValueError, "'ftdi channel 1' for 'ftdi channel 0'"):
+            oe.check_cfgs('esp32s2', ['board/esp32s2-kaluga-1.cfg'], str(scripts))
 
     def test_a_board_cfg_that_does_more_or_a_missing_target_is_refused(self):
         _, scripts = fake_install(self.root)
@@ -491,7 +484,6 @@ class FtdiLocation(unittest.TestCase):
         self.bus.add('5-1', 'OTHER', vid_pid=('0403', '6014'), dev=3)
         self.assertEqual(oe.ftdi_location(FTDI_SERIAL), '5-4.4')
         self.assertEqual(oe.ftdi_node(FTDI_SERIAL), '/dev/bus/usb/005/052')
-        self.assertEqual(oe.probe_node(FTDI_BOARD), '/dev/bus/usb/005/052')
 
     def test_missing_ambiguous_or_an_unreadable_serial_is_refused(self):
         with self.assertRaisesRegex(RuntimeError, 'FTDI serial 86666369: no 0403:6010, 0403:6014'):
@@ -1107,7 +1099,8 @@ class TclDeadline(unittest.TestCase):
         s.tcl.close()
 
 
-class Programming(SessionCase):
+class ProgrammingCase(SessionCase):
+    """A SessionCase with a three-segment build and a flash image to program."""
     BANK = 0x10000
 
     def setUp(self):
@@ -1124,6 +1117,8 @@ class Programming(SessionCase):
         self.flash = self.root / 'flash.img'
         self.flash.write_bytes(b'\x5a' * self.BANK)
 
+
+class Programming(ProgrammingCase):
     def flash_op(self, segs=None, *, bank=None, **kw):
         env = {'FAKE_FLASH': str(self.flash), 'FAKE_BANK_SIZE': hex(self.BANK if bank is None else bank), **kw.pop('env', {})}
         security = kw.pop('security', read_op())
@@ -1374,7 +1369,7 @@ class Programming(SessionCase):
         self.assertEnded(op)
 
 
-class FtdiProgramming(Programming):
+class FtdiProgramming(ProgrammingCase):
     """An FTDI route: no caller's security read; the session reads the eFuses after its reset init."""
     EFUSE = 'read_memory 0x60007034 32 2'
 

@@ -369,9 +369,9 @@ recovery stay the contract's. Linux only.
   board cfg of `FTDI_BOARDS` instead (`-f board/esp32s3-ftdi.cfg`, an ESP-Prog;
   `-f board/esp32s2-kaluga-1.cfg`), `uid` the FTDI adapter's serial, pinned by
   bus-port as a USJ is (`ftdi_location`); its probe-busy node is the adapter's
-  (`probe_node`) and its pending record `jtag-<serial>`. It is never convoy-safe. The caller
-  hard-resets the chip out of its ROM loader first and needs no wait of its
-  own (`BOOT_SETTLE`). A command whose log shows a failed target event hook
+  (`ftdi_node`) and its pending record `jtag-<serial>`. It is never
+  convoy-safe. A USJ route's caller hard-resets the chip out of its ROM loader
+  first and needs no wait of its own (`BOOT_SETTLE`). A command whose log shows a failed target event hook
   fails although openocd answers success. A flash takes the caller's ordered
   segments (sector-aligned offset, raw binary file, size, optionally its
   `sha256`), verifies each and reads every one back;
