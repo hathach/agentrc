@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """The `openocd_esp` flasher (`hil` skill, Flashers): an Espressif chip's built-in
-USB-Serial/JTAG (USJ) driven by openocd-esp32. Linux only, stdlib only.
+USB-Serial/JTAG (USJ), or an FTDI JTAG adapter wired to its pads, driven by openocd-esp32.
+Linux only, stdlib only.
 
 A flasher is {"name": "openocd_esp", "uid": "<USJ serial>", "args": "-f board/<chip>-builtin.cfg"},
-or args "-f interface/esp_usb_jtag.cfg -f target/<chip>.cfg"; any other args, a `vid_pid` or
-an openocd that is not the verified openocd-esp32 build is refused before anything runs.
+or args "-f interface/esp_usb_jtag.cfg -f target/<chip>.cfg"; an FTDI route is
+{"name": "openocd_esp", "uid": "<FTDI serial>", "args": "-f <one of FTDI_BOARDS>"}, selected by
+its bus-port and serial as a USJ is below. Any other args, a `vid_pid` or an openocd that is not
+the verified openocd-esp32 build is refused before anything runs.
 
 Selection: the USJ's bus-port is resolved from sysfs by its serial, exactly one match, and
 passed as `adapter usb location` before `adapter serial`, both before init. esp_usb_jtag_init
@@ -112,6 +115,16 @@ USJ_VID_PID = ('303a', '1001')       # interface/esp_usb_jtag.cfg's `adapter usb
 USJ_PRODUCT = 'USB JTAG/serial debug unit'
 # adapter.c:324-331 warns about a location of 16 characters and truncates a longer one
 USB_LOCATION_MAX = 15
+# The FTDI JTAG routes: board cfg -> (chip, the interface cfg it sources), each read at VERIFIED_OPENOCD.
+# mpsse.c:162-183 libusb_opens every FTDI of these ids before comparing location and serial, so another
+# adapter is opened, never claimed; the location still pins which one is used.
+FTDI_BOARDS = {'board/esp32s3-ftdi.cfg': ('esp32s3', 'interface/ftdi/esp_ftdi.cfg'),
+               'board/esp32s2-kaluga-1.cfg': ('esp32s2', 'interface/ftdi/esp32s2_kaluga_v1.cfg')}
+FTDI_VID_PIDS = (('0403', '6010'), ('0403', '6014'))     # those interface cfgs' `adapter usb vid_pid`
+# an FTDI interface cfg line this backend admits: the driver, its ids, channel 0 layouts, JTAG, a speed
+_FTDI_CFG_LINE = re.compile(r'adapter driver ftdi|adapter usb vid_pid( 0x0403 0x60(10|14))+|ftdi channel 0|'
+                            r'ftdi layout_init 0x[0-9a-f]{4} 0x[0-9a-f]{4}|'
+                            r'ftdi layout_signal \w+ -n?data 0x[0-9a-f]{4}|transport select jtag|adapter speed \d+')
 
 CLEANUP_TIMEOUT = 30                 # seconds for the reviewed end: reset run, shutdown, exit
 # seconds from the call to resolving the USJ and starting the server. An empirical workaround, not a
@@ -167,11 +180,13 @@ PENDING_KIND = 'openocd-esp'
 
 
 def pending(serial: str):
-    """hil_lock.PendingSessions of the USJ with `serial`: <usj-serial>.openocd-esp-pending.json in
-    BOARD_LOCK_DIR (':' written '_', which a lock name cannot hold)."""
+    """hil_lock.PendingSessions of the probe with `serial`: usj-<serial>.openocd-esp-pending.json in
+    BOARD_LOCK_DIR for a USJ (its MAC, hil_flash.USJ_SERIAL; ':' written '_', which a lock name
+    cannot hold), jtag-<serial>.openocd-esp-pending.json for an FTDI JTAG adapter."""
     if not isinstance(serial, str) or not hil_flash.UID_RE.fullmatch(serial):
-        raise ValueError(f'USJ serial {serial!r}: want letters, digits and _ . : + -')
-    return hil_lock.PendingSessions('usj-' + serial.replace(':', '_'), PENDING_KIND)
+        raise ValueError(f'probe serial {serial!r}: want letters, digits and _ . : + -')
+    kind = 'usj-' if hil_flash.USJ_SERIAL.fullmatch(serial) else 'jtag-'
+    return hil_lock.PendingSessions(kind + serial.replace(':', '_'), PENDING_KIND)
 
 
 def _recheckable(receipt) -> bool:
@@ -435,8 +450,17 @@ def admit(flasher: dict) -> tuple:
          and re.fullmatch(rf'target/({_CHIP})\.cfg', args[3]))
     if m:
         return m[1], [args[1], args[3]]
-    raise ValueError(f'openocd_esp args {flasher.get("args")!r}: want "-f board/<chip>-builtin.cfg" or '
-                     f'"-f interface/esp_usb_jtag.cfg -f target/<chip>.cfg" and nothing else')
+    if len(args) == 2 and args[0] == '-f' and args[1] in FTDI_BOARDS:
+        return FTDI_BOARDS[args[1]][0], [args[1]]
+    raise ValueError(f'openocd_esp args {flasher.get("args")!r}: want "-f board/<chip>-builtin.cfg", '
+                     f'"-f interface/esp_usb_jtag.cfg -f target/<chip>.cfg" or one FTDI board cfg '
+                     f'({", ".join(f"-f {b}" for b in FTDI_BOARDS)}) and nothing else')
+
+
+def is_ftdi(flasher: dict) -> bool:
+    """Whether an admitted flasher's route is an FTDI JTAG adapter (FTDI_BOARDS), not a USJ: its
+    `uid` is the adapter's serial and its flash reads the chip's security state itself."""
+    return admit(flasher)[1][0] in FTDI_BOARDS
 
 
 def find_openocd(openocd: str | None = None) -> dict:
@@ -469,9 +493,37 @@ def find_openocd(openocd: str | None = None) -> dict:
     return {'exe': exe, 'banner': banner, 'scripts': scripts}
 
 
+def _cfg_lines(path) -> list:
+    with open(path) as f:
+        return [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith('#')]
+
+
+def _check_ftdi_cfgs(board_cfg: str, scripts: str) -> None:
+    """An FTDI route's board cfg only sources its interface and the chip's target, and that
+    interface only sets the FTDI driver, its ids, channel 0 layouts, JTAG and a speed: no
+    selector, no command and no init."""
+    chip, interface = FTDI_BOARDS[board_cfg]
+    try:
+        lines = _cfg_lines(os.path.join(scripts, board_cfg))
+        iface = _cfg_lines(os.path.join(scripts, interface))
+    except OSError as e:
+        raise ValueError(f'{board_cfg}: not in {scripts} ({e})') from None
+    if lines != [f'source [find {interface}]', f'source [find target/{chip}.cfg]']:
+        raise ValueError(f'{board_cfg}: not the plain FTDI board cfg (sources more than {interface} and the target)')
+    bad = [ln for ln in iface if not _FTDI_CFG_LINE.fullmatch(ln)]
+    if bad or 'ftdi channel 0' not in iface:
+        raise ValueError(f'{interface}: not a plain FTDI channel 0 JTAG interface cfg '
+                         f'({bad[0] if bad else "no ftdi channel 0"!r})')
+    if not os.path.isfile(os.path.join(scripts, 'target', f'{chip}.cfg')):
+        raise ValueError(f'target/{chip}.cfg is not in {scripts}')
+
+
 def check_cfgs(chip: str, cfgs: list, scripts: str) -> None:
     """The route's cfgs exist in the verified scripts, the chip has a USJ board cfg there, and
-    that board cfg only sources the USJ interface and the chip's target (no selector, no init)."""
+    that board cfg only sources the USJ interface and the chip's target (no selector, no init);
+    an FTDI route's as _check_ftdi_cfgs says."""
+    if cfgs[0] in FTDI_BOARDS:
+        return _check_ftdi_cfgs(cfgs[0], scripts)
     board = os.path.join(scripts, 'board', f'{chip}-builtin.cfg')
     try:
         with open(board) as f:
@@ -501,50 +553,66 @@ def _not_a_usj(d) -> bool:
     return product is not None and product != USJ_PRODUCT
 
 
-def _usj_walk(serial: str) -> list:
+def _walk(serial: str, ids, ruled_out, what: str) -> list:
+    """[(busport, bus, dev)] of every device of `ids` whose serial is `serial`; RuntimeError when
+    none or several match, or when one whose serial is unreadable is not `ruled_out`."""
     found, unknown = [], []
     for d in sorted(glob.glob(os.path.join(usb_observe.SYS_USB_DEVICES, '*-*'))):
         busport = os.path.basename(d)
         if ':' in busport:
             continue                  # an interface, not a device
         try:
-            if (_attr(d, 'idVendor'), _attr(d, 'idProduct')) != USJ_VID_PID:
+            if (_attr(d, 'idVendor'), _attr(d, 'idProduct')) not in ids:
                 continue
         except OSError:
-            continue                  # gone before it was identified as a USJ
+            continue                  # gone before it was identified
         try:
             bus, dev = int(_attr(d, 'busnum')), int(_attr(d, 'devnum'))
         except (OSError, ValueError):
-            raise RuntimeError(f'USJ at {busport} disappeared during the walk') from None
+            raise RuntimeError(f'{what} at {busport} disappeared during the walk') from None
         # udev's record first: `serial` is served under the device lock (usb_observe.read_sysfs)
         sn = usb_observe.udev_serial(bus, dev)
         if sn is None:
             sn = usb_observe.read_sysfs(os.path.join(d, 'serial'))
         if sn is None:
-            if not _not_a_usj(d):
+            if not ruled_out(d):
                 unknown.append(busport)
         elif sn == serial:            # openocd compares exactly (libusb_helper.c string_descriptor_equal)
             found.append((busport, bus, dev))
+    ids_text = ', '.join(':'.join(i) for i in ids)
     if unknown:
-        raise RuntimeError(f'USJ serial {serial}: cannot rule out {", ".join(unknown)} (serial unreadable)')
+        raise RuntimeError(f'{what} serial {serial}: cannot rule out {", ".join(unknown)} (serial unreadable)')
     if not found:
-        raise RuntimeError(f'USJ serial {serial}: no 303a:1001 with that serial')
+        raise RuntimeError(f'{what} serial {serial}: no {ids_text} with that serial')
     if len(found) > 1:
-        raise RuntimeError(f'USJ serial {serial}: ambiguous, at {", ".join(f[0] for f in found)}')
+        raise RuntimeError(f'{what} serial {serial}: ambiguous, at {", ".join(f[0] for f in found)}')
     return found
+
+
+def _usj_walk(serial: str) -> list:
+    return _walk(serial, (USJ_VID_PID,), _not_a_usj, 'USJ')
+
+
+def _ftdi_walk(serial: str) -> list:
+    return _walk(serial, FTDI_VID_PIDS, lambda d: False, 'FTDI')
+
+
+def _stable(walk, serial: str, what: str) -> tuple:
+    """(busport, bus, dev) of the one device `walk` finds with `serial`, the same in two walks."""
+    first = walk(serial)
+    if walk(serial) != first:
+        raise RuntimeError(f'{what} serial {serial}: moved or re-enumerated during resolution ({first[0][0]})')
+    return first[0]
 
 
 def _usj(serial: str) -> tuple:
     """(busport, bus, dev) of the one USJ with `serial`, the same in two walks."""
-    first = _usj_walk(serial)
-    if _usj_walk(serial) != first:
-        raise RuntimeError(f'USJ serial {serial}: moved or re-enumerated during resolution ({first[0][0]})')
-    return first[0]
+    return _stable(_usj_walk, serial, 'USJ')
 
 
-def _location(serial: str, busport: str) -> str:
+def _location(serial: str, busport: str, what: str = 'USJ') -> str:
     if not usb_observe.BUSPORT_RE.fullmatch(busport) or len(busport) > USB_LOCATION_MAX:
-        raise RuntimeError(f'USJ serial {serial}: bus-port {busport!r} is not a location openocd can match')
+        raise RuntimeError(f'{what} serial {serial}: bus-port {busport!r} is not a location openocd can match')
     return busport
 
 
@@ -582,6 +650,23 @@ def usj_node(serial: str) -> str:
     the node an earlier session's openocd may still hold open."""
     _, bus, dev = _usj(serial)
     return os.path.join(USBFS_ROOT, f'{bus:03d}', f'{dev:03d}')
+
+
+def ftdi_location(serial: str) -> str:
+    """The bus-port of the one FTDI JTAG adapter (FTDI_VID_PIDS) with `serial`, as usj_location
+    resolves a USJ: no serial-only fallback, and any FTDI whose serial is unreadable refuses."""
+    return _location(serial, _stable(_ftdi_walk, serial, 'FTDI')[0], 'FTDI')
+
+
+def ftdi_node(serial: str) -> str:
+    """The usbfs node of the one FTDI JTAG adapter with `serial`, resolved as ftdi_location does."""
+    _, bus, dev = _stable(_ftdi_walk, serial, 'FTDI')
+    return os.path.join(USBFS_ROOT, f'{bus:03d}', f'{dev:03d}')
+
+
+def probe_node(flasher: dict) -> str:
+    """The usbfs node of an admitted flasher's probe: the FTDI adapter's or the USJ's."""
+    return ftdi_node(flasher['uid']) if is_ftdi(flasher) else usj_node(flasher['uid'])
 
 
 def usj_tty(serial: str) -> str:
@@ -910,7 +995,7 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
     tool = find_openocd(openocd)
     check_cfgs(chip, cfgs, tool['scripts'])
     time.sleep(max(0, t0 + BOOT_SETTLE - time.monotonic()))
-    location = usj_location(flasher['uid'])
+    location = ftdi_location(flasher['uid']) if cfgs[0] in FTDI_BOARDS else usj_location(flasher['uid'])
     out = tempfile.mkdtemp(prefix='hil_openocd_esp_', dir=workdir)
     port, token = esp_session.free_ports(1)[0], secrets.token_hex(8)
     s = Session(server_argv(tool, cfgs, location, flasher['uid'], tcl_port=port, token=token,
@@ -1090,6 +1175,43 @@ def security_evidence(result, *, chip: str, source: str) -> dict:
         raise ValueError('security evidence needs its source')
     return {**read, 'source': f'{source}: GET_SECURITY_INFO flags {flags:#010x}, SPI_BOOT_CRYPT_CNT {count:#x}; '
                               f'eFuse flash encryption {efuse["flashEncryption"]}, secure boot {efuse["secureBoot"]}'}
+
+
+# The eFuse controller base an FTDI route reads EFUSE_RD_REPEAT_DATA1/2_REG (+0x34, +0x38) from, the
+# fields as SECURITY_CHIPS says. The controller loads those registers on system reset (ESP32-S3 book
+# 4890 TRM v1.8 p421; ESP32-S2 book 6572 TRM v1.3 p135), so they hold the eFuses after a `reset init`.
+# ESP32-S3: base p408, offsets p423, fields p433-434; ESP32-S2: base (PeriBUS1) and offsets p138,
+# SPI_BOOT_CRYPT_CNT [20:18] p145, SECURE_BOOT_EN [20] p146.
+JTAG_EFUSE = {'esp32s3': 0x60007000, 'esp32s2': 0x3F41A000}
+
+
+def jtag_security(chip: str, data1: int, data2: int, *, source: str) -> dict:
+    """admit_security's evidence from EFUSE_RD_REPEAT_DATA1/2_REG read over JTAG: off only when
+    SPI_BOOT_CRYPT_CNT is 0, on for an odd count; secure boot from SECURE_BOOT_EN. ValueError for a
+    chip outside JTAG_EFUSE, a value that is not a 32-bit word, or a nonzero even count (as
+    security_evidence)."""
+    if chip not in JTAG_EFUSE:
+        raise ValueError(f'{chip}: no checked eFuse base for a JTAG security read (JTAG_EFUSE)')
+    if not all(_int(v) and 0 <= v < 1 << 32 for v in (data1, data2)):
+        raise ValueError(f'eFuse words {data1!r}, {data2!r}: want 32-bit values')
+    count, secure = (data1 >> 18) & 7, (data2 >> 20) & 1
+    if count and not bin(count).count('1') % 2:
+        raise ValueError(f'SPI_BOOT_CRYPT_CNT {count:#x}: neither off (0) nor an odd count')
+    return {'flashEncryption': 'on' if count else 'off', 'secureBoot': 'on' if secure else 'off',
+            'source': f'{source}: EFUSE_RD_REPEAT_DATA1 {data1:#010x} (SPI_BOOT_CRYPT_CNT {count:#x}), '
+                      f'EFUSE_RD_REPEAT_DATA2 {data2:#010x} (SECURE_BOOT_EN {secure})'}
+
+
+def _read_security_jtag(s, chip, into: dict) -> None:
+    """Read the halted chip's security evidence in session `s` after its `reset init` into `into`;
+    a read that fails or evidence admit_security refuses ends the work before any write."""
+    answer = s.check(f'read_memory {JTAG_EFUSE[chip] + 0x34:#x} 32 2')
+    try:
+        data1, data2 = (int(w, 16) for w in answer.split())
+        into.update(jtag_security(chip, data1, data2, source=f'openocd JTAG read after reset init on {s.serial}'))
+        admit_security(into)
+    except ValueError as e:
+        raise _Stop(f'security read {answer!r}: {e}', end=True) from None
 
 
 SECURITY_SETTLE = 2.0      # s run_tracked waits for the security read's descendants once its child ended
@@ -1341,7 +1463,7 @@ def _program(s, rec):
     program['ok'] = program['verified'] = True
 
 
-def flash_openocd_esp(flasher: dict, segments, *, security, workdir, timeout, openocd=None, retains_lock=False):
+def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeout, openocd=None, retains_lock=False):
     """Program `segments` in order, each verified, stopping at the first failure, then read every
     segment back with `flash read_bank` and compare it byte for byte with the bytes admitted. One
     managed session (module docstring) within `timeout` seconds, files in a new directory under
@@ -1363,12 +1485,23 @@ def flash_openocd_esp(flasher: dict, segments, *, security, workdir, timeout, op
     Operation, with `segments`: per segment its offset, file, size, erased range, sha256, `copy`
     (the session's copy of the admitted bytes, the file programmed), `program` once attempted
     (_program) and `readBack` (file, length, match, firstMismatch). Refusals raise ValueError
-    or RuntimeError before anything starts."""
+    or RuntimeError before anything starts.
+
+    An FTDI route (is_ftdi) takes no `security`: its ROM loader is out of reach, so the session
+    reads EFUSE_RD_REPEAT_DATA1/2 over JTAG after its `reset init` (_read_security_jtag) and
+    writes nothing unless admit_security admits that evidence, recorded as `session['security']`."""
     _admit_session(retains_lock)
-    if getattr(security, 'serial', None) != flasher.get('uid'):
-        raise ValueError(f'security read of USJ {getattr(security, "serial", None)!r}: want read_security\'s '
-                         f'Operation of the flashed USJ {flasher.get("uid")!r}')
-    security = admit_read(security)
+    chip, cfgs = admit(flasher)
+    ftdi = cfgs[0] in FTDI_BOARDS
+    if ftdi:
+        if security is not None:
+            raise ValueError(f'FTDI route {flasher.get("uid")!r} takes no security: it reads the eFuses itself')
+        security = {}             # filled in session, a refused reading included
+    else:
+        if getattr(security, 'serial', None) != flasher.get('uid'):
+            raise ValueError(f'security read of USJ {getattr(security, "serial", None)!r}: want read_security\'s '
+                             f'Operation of the flashed USJ {flasher.get("uid")!r}')
+        security = admit_read(security)
     admitted = admit_segments(segments)
     records = [rec for rec, _ in admitted]
 
@@ -1383,6 +1516,8 @@ def flash_openocd_esp(flasher: dict, segments, *, security, workdir, timeout, op
         except OSError as e:
             raise _Stop(f'copying the admitted segments: {e}', end=True) from None
         _reset_init(s)
+        if ftdi:
+            _read_security_jtag(s, chip, security)
         s.check('flash probe 0')
         bank = _bank0(s.check('flash list'))
         for rec in records:
