@@ -383,9 +383,10 @@ recovery stay the contract's. Linux only.
   by serial. Its probe-busy node is the adapter's (`ftdi_node`) and its pending
   record `jtag-<uid>`, `ftdi-serialless` for a port uid (an earlier version's
   `jtag-port_<bus-port>` records are moved into it first; `port:any` takes
-  every one, so a serial `port_<bus-port>` is refused). It is
-  convoy-safe: openocd-esp32 opens only 303a:1001 or the FTDI ids, so never a
-  DUT on another id (one on 303a:1001 still would be). A USJ route's caller
+  every one, so a serial `port_<bus-port>` is refused). Only the FTDI route
+  is convoy-safe: openocd-esp32 opens only the FTDI ids there, while a USJ
+  route's revive opens every 303a:1001, which a wedged app on Espressif's
+  default ids or another USJ may be. A USJ route's caller
   hard-resets the chip out of its ROM loader first and needs no wait of its own (`BOOT_SETTLE`). A command whose log shows a failed target event hook
   fails although openocd answers success. A flash takes the caller's ordered
   segments (sector-aligned offset, raw binary file, size, optionally its

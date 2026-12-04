@@ -374,8 +374,10 @@ class Admit(unittest.TestCase):
             with self.subTest(f=f), self.assertRaises(ValueError):
                 oe.admit(f)
 
-    def test_convoy_safe_on_both_routes(self):
-        self.assertTrue(hf.convoy_safe(BOARD))
+    def test_convoy_safe_only_on_the_ftdi_route(self):
+        self.assertFalse(hf.convoy_safe(BOARD))
+        self.assertFalse(hf.convoy_safe({**BOARD, 'args': '-f interface/esp_usb_jtag.cfg -f target/esp32c3.cfg'}))
+        self.assertFalse(hf.convoy_safe({**BOARD, 'args': '-f board/unknown.cfg'}))
         self.assertTrue(hf.convoy_safe(FTDI_BOARD))
 
 
