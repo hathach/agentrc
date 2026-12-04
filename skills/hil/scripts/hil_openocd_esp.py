@@ -13,11 +13,13 @@ Selection: the USJ's bus-port is resolved from sysfs by its serial, exactly one 
 passed as `adapter usb location` before `adapter serial`, both before init. esp_usb_jtag_init
 opens through jtag_libusb_open, which skips a device outside the location before libusb_open
 but compares the serial only after opening (libusb_helper.c:272-286), so the serial alone
-would open every 303a:1001 ahead of the board's in libusb order. Not convoy-safe even pinned:
-esp_usb_jtag_revive_device (esp_usb_jtag.c:313-350, on a transfer error) finds the device
-again through jtag_libusb_find_device, which opens every 303a:1001 to read its serial and
-ignores the location (libusb_helper.c:500-540). A 303a:1001 whose serial cannot be read is not
-ruled out, since it may hold the board's serial, unless it has no serial at all and a product that
+would open every 303a:1001 ahead of the board's in libusb order. esp_usb_jtag_revive_device
+(esp_usb_jtag.c:313-350, on a transfer error) finds the device again through
+jtag_libusb_find_device, which opens every 303a:1001 to read its serial and ignores the location
+(libusb_helper.c:500-540). Every open is behind the cfg's VID/PID match, so no device of any
+other id, such as a wedged TinyUSB DUT, is ever opened (hil_flash.convoy_safe). A 303a:1001
+whose serial cannot be read is not ruled out,
+since it may hold the board's serial, unless it has no serial at all and a product that
 is not the USJ's (USJ_PRODUCT): an app on Espressif's default ids, which no serial compare can
 match. openocd-esp32 source citations are at tag v0.12.0-esp32-20260703.
 

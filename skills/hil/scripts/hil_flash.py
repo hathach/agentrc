@@ -656,6 +656,7 @@ def convoy_safe(flasher: dict) -> bool:
       on ci.lan 2026-10-07; with a testusb D-state on the wedged DUT's node, `--rst --go`
       returned 0 in 1.7 s and the holder reaped.
     * openocd over interface/jlink.cfg -- libjaylink opens SEGGER devices only (below).
+    * openocd_esp -- openocd-esp32 opens only 303a:1001 or 0403:6010/6014 devices (below).
     * openocd over interface/stlink.cfg or interface/ti-icdi.cfg -- discovery is VID/PID
       filtered by the cfg's own `adapter usb vid_pid` (below).
     * pyocd with one `vid_pid` pair -- run_pyocd.py makes pyusb drop every other device
@@ -690,6 +691,13 @@ def convoy_safe(flasher: dict) -> bool:
     """
     name = (flasher.get('name') or '').lower()
     if name in ('esptool', 'stlink'):
+        return True
+    if name == 'openocd_esp':
+        # openocd-esp32 v0.12.0-esp32-20260703 opens only after jtag_libusb_match_ids against the
+        # cfg's vid_pid list (an empty list matches nothing): USJ init and revive, libusb_helper.c:269-275
+        # and 513-522; FTDI, mpsse.c:175-178. That list is 303a:1001 from the verified scripts'
+        # interface/esp_usb_jtag.cfg, or 0403:6010/6014 in the FTDI cfgs check_cfgs compares, so a wedged
+        # DUT on another id is never opened; one on 303a:1001, or a wedged USJ or adapter, still would be.
         return True
     if name == 'pyocd':
         return pyocd_vid_pid(flasher) is not None

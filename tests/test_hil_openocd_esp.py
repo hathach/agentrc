@@ -374,8 +374,9 @@ class Admit(unittest.TestCase):
             with self.subTest(f=f), self.assertRaises(ValueError):
                 oe.admit(f)
 
-    def test_never_convoy_safe(self):
-        self.assertFalse(hf.convoy_safe(BOARD))
+    def test_convoy_safe_on_both_routes(self):
+        self.assertTrue(hf.convoy_safe(BOARD))
+        self.assertTrue(hf.convoy_safe(FTDI_BOARD))
 
 
 class FindOpenocd(unittest.TestCase):
