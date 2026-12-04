@@ -522,14 +522,21 @@ def _usb_location(flasher: dict, uid: str) -> list:
     """`adapter usb location` of the probe with serial `uid` on an OPENOCD_LOCATION_CFGS driver, else none."""
     if not any(cfg in (flasher.get('args') or '') for cfg in OPENOCD_LOCATION_CFGS):
         return []
-    return ['-c', f'adapter usb location {_probe_busport(uid, _usb_filters(flasher))}']
+    match = _stlink_serial_match if 'interface/stlink.cfg' in flasher['args'] else str.__eq__
+    return ['-c', f'adapter usb location {_probe_busport(uid, _usb_filters(flasher), match)}']
 
 
-def _probe_busport(uid: str, filters: list) -> str:
-    """The bus-port of the one device under `filters` whose serial is `uid`, compared exactly as
-    openocd's string_descriptor_equal does; RuntimeError when none or several have it, or openocd
-    could not match its bus-port."""
-    found, unknown = _serial_devices(uid, filters, str.__eq__)
+def _stlink_serial_match(uid: str, serial: str) -> bool:
+    """openocd's stlink.cfg serial match: exact, else stlink_usb_get_alternate_serial's %02X of the low byte
+    of each of the 12 code units an old ST-LINK/V2 DFU sends raw, which the kernel's serial holds as characters."""
+    return uid == serial or (len(serial) == 12 and uid == ''.join(f'{ord(c) & 0xFF:02X}' for c in serial))
+
+
+def _probe_busport(uid: str, filters: list, match=str.__eq__) -> str:
+    """The bus-port of the one device under `filters` whose serial is `uid`, compared as openocd does
+    (`match`; string_descriptor_equal's exact compare by default); RuntimeError when none or several
+    have it, or openocd could not match its bus-port."""
+    found, unknown = _serial_devices(uid, filters, match)
     busports = sorted({d['busport'] for d in found})       # a vid_pid may repeat a pair
     if len(busports) != 1:
         unread = f'; serial unreadable at {", ".join(unknown)}' if unknown else ''
