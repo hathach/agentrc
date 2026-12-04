@@ -365,16 +365,26 @@ recovery stay the contract's. Linux only.
   openocd-esp32 v0.12.0-esp32-20260703 only, found by `HIL_OPENOCD_ESP`, else
   `openocd` on PATH. `uid` is the USJ serial; `args` is
   `-f board/<chip>-builtin.cfg` or `-f interface/esp_usb_jtag.cfg -f
-  target/<chip>.cfg` and nothing else. It is never convoy-safe. The caller
-  hard-resets the chip out of its ROM loader first and needs no wait of its
-  own (`BOOT_SETTLE`). A command whose log shows a failed target event hook
+  target/<chip>.cfg` and nothing else. Its FTDI JTAG route (`is_ftdi`) takes one
+  board cfg of `FTDI_BOARDS` instead (`-f board/esp32s3-ftdi.cfg`, an ESP-Prog;
+  `-f board/esp32s2-kaluga-1.cfg`), `uid` the FTDI adapter's serial, pinned by
+  bus-port as a USJ is (`ftdi_location`); an adapter with no serial string
+  (iSerialNumber 0, as on the Kaluga, whose FT2232 has no EEPROM fitted) is
+  named `port:<bus-port>` instead (`is_port_uid`), for fixed wiring only: that
+  port must hold a serial-less FTDI, the session gets no `adapter serial`, and
+  it programs nothing if the adapter re-enumerated by init (its cleanup still
+  resets whatever target answers there). Such an adapter never blocks a lookup
+  by serial. Its probe-busy node is the adapter's (`ftdi_node`) and its pending
+  record `jtag-<uid>`. It is never
+  convoy-safe. A USJ route's caller hard-resets the chip out of its ROM loader
+  first and needs no wait of its own (`BOOT_SETTLE`). A command whose log shows a failed target event hook
   fails although openocd answers success. A flash takes the caller's ordered
   segments (sector-aligned offset, raw binary file, size, optionally its
   `sha256`), verifies each and reads every one back;
   `segments_from_flash_args(build_dir, chip, timeout=)` gives them from an
   ESP-IDF build's `flash_args`, refusing a build openocd would not write as
   esptool does.
-  A flash also requires `security`, the Operation `read_security(serial,
+  A USJ flash also requires `security`, the Operation `read_security(serial,
   chip=, workdir=, timeout=, retains_lock=True)` returns: its child proven
   ended (cleanup `done`) and its evidence, `{"flashEncryption": "off",
   "secureBoot": "off", "source": <where it was read>}`, as `.security`. A bare
@@ -388,7 +398,10 @@ recovery stay the contract's. Linux only.
   (a snapshot of the flash before writing), their results as `.results`.
   `security_evidence(result, chip=, source=)` reads a `security` op result.
   Unknown or contradictory evidence, or a chip outside `SECURITY_CHIPS`
-  (ESP32-P4, ESP32-S3), is refused.
+  (ESP32-P4, ESP32-S3), is refused. An FTDI route's flash takes no `security`:
+  its session reads EFUSE_RD_REPEAT_DATA1/2 over JTAG after its `reset init`
+  (`jtag_security`, chips of `JTAG_EFUSE`: ESP32-S3, ESP32-S2) and writes
+  nothing unless that evidence reads both off, recorded as `session['security']`.
   What an operation leaves not proven ended (a pending session, or the
   security read's esptool child) is listed under its USJ serial in
   `pending(serial)`, a `hil_lock.PendingSessions` record
@@ -439,7 +452,7 @@ recovery stay the contract's. Linux only.
   `session_state(receipt)` is a session's state for lock retention, by pid
   and start time alone, from `hil_openocd_esp_receipt.py`, which loads alone
   for a lock keeper. The module and function docstrings have the
-  mechanics, `usj_tty` and `usj_node` included.
+  mechanics, `usj_tty`, `ftdi_tty` and `usj_node` included.
 - `scripts/hil_openocd_esp.py pending --serial <usj> [--note TEXT]` prints what
   a USJ's pending record lists, each entry's kind, name and whether it ended,
   and the refusal, exiting 1 while one is pending; with `--note`, the reviewed

@@ -1274,6 +1274,16 @@ class EsptoolPort(unittest.TestCase):
             self.assertEqual(hf.esptool_port('ab1'), '/dev/null')
         self.assertEqual(seen, ['30:ED:A0:E0:C9:02'])
 
+    def test_an_openocd_esp_ftdi_route_watches_its_adapter_node_alone(self):
+        fake = types.SimpleNamespace(is_ftdi=lambda f: f['args'] == '-f board/esp32s3-ftdi.cfg',
+                                     ftdi_node=lambda serial: f'/dev/bus/usb/005/{serial}',
+                                     usj_node=lambda serial: self.fail('usj_node'))
+        with mock.patch.object(hf.hil_load, 'load_file', lambda rel: fake if rel.endswith('hil_openocd_esp.py')
+                               else self.fail(rel)), \
+                mock.patch.object(hf, 'esptool_port', lambda uid: self.fail('esptool_port')):
+            self.assertEqual(hf._probe_devices({'name': 'openocd_esp', 'uid': '052',
+                                                'args': '-f board/esp32s3-ftdi.cfg'}), {'/dev/bus/usb/005/052'})
+
 
 # The middle process of ProbeUsersLive: names the serial on its own command line, holds a pty
 # slave open or not, and runs CHECK_CHILD under it.

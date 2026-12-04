@@ -1041,13 +1041,17 @@ def _probe_nodes(uid: str, filters: list) -> set:
 
 def _probe_devices(flasher: dict) -> set:
     """The device nodes whose holders use the flasher's probe: esptool's tty (esptool_port) and,
-    for a USB-Serial/JTAG or openocd_esp, the USJ's usbfs node; else the probe's usbfs node."""
+    for a USB-Serial/JTAG or openocd_esp, the USJ's usbfs node; an openocd_esp FTDI route's
+    adapter usbfs node alone (its UART channel is no probe); else the probe's usbfs node."""
     name, uid = flasher.get('name'), _uid(flasher)
     try:
         if name in ('esptool', 'openocd_esp'):
+            openocd_esp = hil_load.load_file('skills/hil/scripts/hil_openocd_esp.py')
+            if name == 'openocd_esp' and openocd_esp.is_ftdi(flasher):
+                return {openocd_esp.ftdi_node(uid)}
             devs = {esptool_port(uid)}
             if name == 'openocd_esp' or USJ_SERIAL.fullmatch(uid):
-                devs.add(hil_load.load_file('skills/hil/scripts/hil_openocd_esp.py').usj_node(uid))
+                devs.add(openocd_esp.usj_node(uid))
             return devs
     except (RuntimeError, OSError, ImportError) as e:
         raise ProbeCheckInconclusive(f'probe {uid}: {e}') from e
