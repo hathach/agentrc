@@ -1775,6 +1775,38 @@ class PendingRecord(unittest.TestCase):
             for uid in ('port:5-4.2', 'port:any'):
                 self.assertIn('could not list', oe.pending_refusal(uid), uid)
 
+    def test_an_earlier_versions_port_record_refuses_either_port_uid_until_its_entries_end(self):
+        """Greptile: a jtag-port_<bus-port> record the earlier version left was no longer read."""
+        legacy = oe.hil_lock.PendingSessions('jtag-port_5-4.2', oe.PENDING_KIND)
+        running = mock.patch.object(oe, 'session_state', return_value='running')
+        for uid in ('port:5-4.2', 'port:any'):
+            with self.subTest(uid=uid), running:
+                for judge in (oe.pending_refusal, lambda u: oe.pending_main(u)[1]['refusal'],
+                              lambda u: oe.pending_entries(u)['retained']):
+                    fresh_locks(self)
+                    legacy.add([{'receipt': '/w/receipt.json'}])
+                    self.assertIn('/w/receipt.json' if judge is not oe.pending_refusal else 'not proven ended',
+                                  str(judge(uid)))
+        with running:
+            self.assertIn('jtag-serialless', oe.pending_refusal('port:21-1.3'), 'moved into the one record')
+        self.assertEqual((legacy.read(), oe.pending('port:any').read()), ([], [{'receipt': '/w/receipt.json'}]))
+        with mock.patch.object(oe, 'session_state', return_value='ended'):
+            self.assertEqual(oe.pending_refusal('port:any'), '')
+
+    def test_an_unreadable_port_record_of_an_earlier_version_refuses_until_a_note_clears_it(self):
+        legacy = oe.hil_lock.PendingSessions('jtag-port_5-4.2', oe.PENDING_KIND)
+        Path(legacy.path).write_text('{')
+        for uid in ('port:5-4.2', 'port:any'):
+            with self.subTest(uid=uid):
+                self.assertIn(f"{legacy.path}, an earlier version's record, is unreadable", oe.pending_refusal(uid))
+                self.assertEqual(oe.pending_entries(uid)['unrecheckable'][0]['unreadable'], legacy.path)
+                self.assertEqual(oe.pending_main(uid)[0], 1)
+        self.assertEqual(oe.pending_refusal('port:21-1.3'), '', 'another port had no record of its own')
+        rc, out = oe.pending_main('port:any', 'Kaluga openocd gone: ps on ci.lan')
+        self.assertEqual((rc, out['outcome'], out['earlier']), (0, 'cleared', [legacy.path]))
+        self.assertEqual(legacy.cleared()[-1]['unreadable'], '{')
+        self.assertEqual((oe.pending_refusal('port:5-4.2'), os.path.exists(legacy.path)), ('', False))
+
     def test_pending_entries_split_what_is_open_for_cleanup_evidence(self):
         self.assertEqual(oe.pending_entries(SERIAL), {'receipts': [], 'retained': [], 'unrecheckable': []})
         bare = {'unreceipted': 'read_security on tty: cleanup unknown', 'serial': SERIAL}

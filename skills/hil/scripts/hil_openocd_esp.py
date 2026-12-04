@@ -188,6 +188,57 @@ def _probe_key(serial: str) -> str:
     return PORT_ANY if is_port_uid(serial) else serial
 
 
+_LEGACY_PORT = 'jtag-port_'
+
+
+def _legacy_records(serial: str) -> list:
+    """The records an earlier version kept per port uid, jtag-port_<bus-port>, before jtag-serialless
+    (pending): `port:<bus-port>`'s own, or for PORT_ANY, which may resolve to any port, every one in
+    BOARD_LOCK_DIR. OSError when that dir cannot be listed."""
+    if not is_port_uid(serial):
+        return []
+    if serial != PORT_ANY:
+        return [hil_lock.PendingSessions(_LEGACY_PORT + serial[len(PORT_UID):], PENDING_KIND)]
+    suffix = f'.{PENDING_KIND}{hil_lock.PENDING}'
+    try:
+        files = os.listdir(hil_lock.BOARD_LOCK_DIR)
+    except FileNotFoundError:
+        return []
+    ports = sorted(f[len(_LEGACY_PORT):-len(suffix)] for f in files
+                   if f.startswith(_LEGACY_PORT) and f.endswith(suffix))
+    return [hil_lock.PendingSessions(_LEGACY_PORT + p, PENDING_KIND) for p in ports
+            if usb_observe.BUSPORT_RE.fullmatch(p)]
+
+
+def _move_legacy(serial, record):
+    """None once every entry of port uid `serial`'s earlier records (_legacy_records) is listed in
+    `record` and gone from them, else (where, why) it stopped. An entry is listed in `record`
+    before it leaves the old one, so no read in between misses it."""
+    where = hil_lock.BOARD_LOCK_DIR
+    try:
+        for old in _legacy_records(serial):
+            where = str(old)
+            sessions = old.read()
+            if sessions is None:
+                return where, 'unparseable, or a malformed entry'
+            if sessions:
+                record.add(sessions)
+            for e in sessions:
+                old.withdraw(e['receipt'])
+    except (OSError, hil_lock.PendingRefused) as e:
+        return where, str(e)
+    return None
+
+
+def _legacy_refusal(serial, record) -> str:
+    """'' once _move_legacy has moved `serial`'s earlier records into `record`, else why not."""
+    if moved := _move_legacy(serial, record):
+        return (f"{moved[0]}, an earlier version's record, is unreadable or cannot be moved into {record} "
+                f'({moved[1]}): a session may still run on {serial}; {NEEDS_RECOVERY}, then '
+                f'`hil_openocd_esp.py pending --serial {serial} --note <recovery>`')
+    return ''
+
+
 def _recheckable(receipt) -> bool:
     """Whether a tracked receipt has the shape hil_process.recheck reads without raising: string token,
     lock and record, a dict or no supervisor."""
@@ -282,9 +333,10 @@ def pending_refusal(serial: str) -> str:
     ('' when nothing is pending): a listed receipt not proven ended, one this process could not
     list (retried here first), or a record that cannot be read or cleared. A record whose every
     entry has since ended is cleared. Never raises for the record: a failure to read or clear it
-    is a refusal (a malformed serial stays ValueError)."""
+    is a refusal (a malformed serial stays ValueError). A port uid's earlier records are moved into
+    its record first (_move_legacy)."""
     record = pending(serial)
-    return _list_unlisted(serial, record) or _judge(serial, record)[0]
+    return _legacy_refusal(serial, record) or _list_unlisted(serial, record) or _judge(serial, record)[0]
 
 
 def _judged(record):
@@ -333,10 +385,13 @@ def pending_entries(serial: str) -> dict:
     rechecks, 'retained': session receipts, retained by session_state, 'unrecheckable': what
     nothing can recheck (an unreceipted, unrecognised or malformed entry, a state dir entry whose
     owner's marker is held, or {'unreadable':
-    <record>, 'error': why} for a record that cannot be read)}. Only entries not proven ended, this process's
+    <record>, 'error': why} for a record that cannot be read, or a port uid's earlier record that cannot
+    be moved, _move_legacy)}. Only entries not proven ended, this process's
     unlisted ones (latch) included; reads without clearing, and never raises for the record."""
     record = pending(serial)
     out = {'receipts': [], 'retained': [], 'unrecheckable': []}
+    if moved := _move_legacy(serial, record):
+        out['unrecheckable'].append({'unreadable': moved[0], 'error': moved[1]})
     with _UNLISTED_LOCK:
         entries = list(_UNLISTED.get(_probe_key(serial), ()))
     try:
@@ -405,7 +460,8 @@ def pending_main(serial, note=None):
     """(rc, result) of the `pending` command: what the record of the USJ with `serial` lists and
     why access is refused, 0 when nothing is pending and 1 otherwise; with `note`, a separately
     reviewed recovery's, the record is cleared whatever it holds and logged with the note (a blank
-    note is refused, rc 1). The status is judged from one read of the record."""
+    note is refused, rc 1), and so is each earlier record of a port uid (_legacy_records), named in
+    `earlier`. The status is judged from one read of the record, once those are moved into it."""
     record = pending(serial)
     result = {'mode': 'pending', 'serial': serial, 'record': str(record)}
     if note is not None:
@@ -413,11 +469,14 @@ def pending_main(serial, note=None):
             return 1, dict(result, outcome='failed', error='--note is blank: name the reviewed recovery that '
                                                            'proved the listed operations ended')
         try:
+            earlier = [old.clear(lambda e: receipt_ended(e['receipt']), note=note)['mark']
+                       for old in _legacy_records(serial) if os.path.lexists(old.path)]
             cleared = record.clear(lambda e: receipt_ended(e['receipt']), note=note)
         except (OSError, hil_lock.PendingRefused) as e:
             return 1, dict(result, outcome='failed', error=str(e))
-        return 0, dict(result, outcome='cleared', sessions=cleared['sessions'], notEnded=cleared['notEnded'])
-    if why := _list_unlisted(serial, record):
+        return 0, dict(result, outcome='cleared', sessions=cleared['sessions'], notEnded=cleared['notEnded'],
+                       **({'earlier': earlier} if earlier else {}))
+    if why := _legacy_refusal(serial, record) or _list_unlisted(serial, record):
         try:
             judged = _judged(record)
         except OSError:

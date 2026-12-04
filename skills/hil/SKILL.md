@@ -381,7 +381,9 @@ recovery stay the contract's. Linux only.
   it programs nothing if the adapter re-enumerated by init (its cleanup still
   resets whatever target answers there). Such an adapter never blocks a lookup
   by serial. Its probe-busy node is the adapter's (`ftdi_node`) and its pending
-  record `jtag-<uid>`, `jtag-serialless` for a port uid. It is
+  record `jtag-<uid>`, `jtag-serialless` for a port uid (an earlier version's
+  `jtag-port_<bus-port>` records are moved into it first; `port:any` takes
+  every one). It is
   convoy-safe: openocd-esp32 opens only 303a:1001 or the FTDI ids, so never a
   DUT on another id (one on 303a:1001 still would be). A USJ route's caller
   hard-resets the chip out of its ROM loader first and needs no wait of its own (`BOOT_SETTLE`). A command whose log shows a failed target event hook
