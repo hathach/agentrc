@@ -20,6 +20,5 @@ User-wide rules are in `instructions/user.md`; edit them there, and keep
   repository's own conventions`.
 - `pr-babysit` args for this repo:
   `{"pr": <num>, "reviewers": ["coderabbit", "copilot", "greptile"], "autoRun": ["coderabbit"], "coderabbitTrigger": true, "greptileTrigger": true}`;
-  Greptile auto-reviews on `open` events (`.greptile/config.json`); request
-  another review with `@greptileai`, which `greptileTrigger` posts once per
-  pushed head Greptile has not reviewed.
+  Greptile's review triggers live in its app settings; `@greptileai`
+  requests a review, which `greptileTrigger` posts once per unreviewed head.
