@@ -115,8 +115,6 @@ USJ_VID_PID = ('303a', '1001')       # interface/esp_usb_jtag.cfg's `adapter usb
 # The ROM's product string of every chip's USB-Serial/JTAG, which always reports its MAC as a serial;
 # an app reusing Espressif's default 303a:1001 (TinyUSB's, Arduino's) reports its own product.
 USJ_PRODUCT = 'USB JTAG/serial debug unit'
-# adapter.c:324-331 warns about a location of 16 characters and truncates a longer one
-USB_LOCATION_MAX = 15
 # The FTDI JTAG routes: board cfg -> (chip, the interface cfg it sources, that cfg's lines at
 # VERIFIED_OPENOCD, comments dropped): channel 0, its pin layout and speed, no selector and no command.
 # mpsse.c:162-183 libusb_opens every FTDI of these ids before comparing location and serial, so another
@@ -632,7 +630,7 @@ def _usj(serial: str) -> tuple:
 
 
 def _location(serial: str, busport: str, what: str = 'USJ') -> str:
-    if not usb_observe.BUSPORT_RE.fullmatch(busport) or len(busport) > USB_LOCATION_MAX:
+    if not usb_observe.usb_location_ok(busport):
         raise RuntimeError(f'{what} serial {serial}: bus-port {busport!r} is not a location openocd can match')
     return busport
 

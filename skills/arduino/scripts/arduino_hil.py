@@ -222,8 +222,7 @@ def load_roster(path):
                           f'probe\'s debug.uid')
         chip = B.P.BOARDS[name].get('chip')
         if tool == 'openocd-esp32' and ('vid_pid' in dbg or dbg.get('openocd') != f'-f board/{chip}-builtin.cfg' or
-                                        not A.usb.BUSPORT_RE.fullmatch(dbg.get('usb_port', ''))
-                                        or len(dbg['usb_port']) > A.esp().USB_LOCATION_MAX):
+                                        not A.usb.usb_location_ok(dbg.get('usb_port', ''))):
             # the USB-Serial/JTAG is pinned by its bus-port, never by vid_pid
             raise Refused(f'roster {path}: {name}: an openocd-esp32 debug route is "-f board/{chip}-builtin.cfg", '
                           f'debug.uid and debug.usb_port (its bus-port), with no vid_pid')

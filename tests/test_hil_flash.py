@@ -177,13 +177,35 @@ def rp2350_halt_first_delta(case, observed):
     return map_calls(observed, rewrite)
 
 
+# _probe_busport's answer for every probe in these tests; one that needs another patches its own
+FAKE_LOCATION = '9-1.3'
+probe_busport = hf._probe_busport   # the real one, for its own test
+
+
+def usb_location_delta(case, observed):
+    """openocd over a driver that compares `adapter usb location` before opening a device is given
+    its probe's, ahead of the roster args."""
+    f = case['flasher']
+    if f['name'].lower() != 'openocd' or not any(cfg in f['args'] for cfg in hf.OPENOCD_LOCATION_CFGS):
+        return observed
+
+    def rewrite(call):
+        head, sep, tail = call['cmd'].partition(' -f ')
+        assert sep, call['cmd']
+        return {**call, 'cmd': f'{head} -c "adapter usb location {FAKE_LOCATION}"{sep}{tail}'}
+    return map_calls(observed, rewrite)
+
+
 def deltas(case, observed):
-    return argv_delta(case, rp2350_halt_first_delta(case, esptool_no_color_delta(
-        case, jlink_flash_script_delta(case, jlink_command_file_delta(case, observed)))))
+    return argv_delta(case, usb_location_delta(case, rp2350_halt_first_delta(case, esptool_no_color_delta(
+        case, jlink_flash_script_delta(case, jlink_command_file_delta(case, observed))))))
 
 
 def setUpModule():
     guard_survivors(__name__)
+    patcher = mock.patch.object(hf, '_probe_busport', return_value=FAKE_LOCATION)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class Golden(unittest.TestCase):
@@ -1554,6 +1576,30 @@ class ProbeNodes(unittest.TestCase):
         del devs[2]
         self.assertEqual(hf._probe_nodes('424242', [{'vid': '1366'}]), set())   # absent; 1-2 has no serial
 
+    def test_probe_busport_is_the_one_exact_match_openocd_can_locate(self):
+        devs, serials = [], {}
+
+        def dev(busport, sn, num):
+            devs.append({'busport': busport, 'dir': f'/sys/{busport}', 'ino': 1, 'busnum': 9, 'devnum': num})
+            serials[num] = sn
+        self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: serials[num]))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a: self.fail(p)))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
+        dev('9-1.3', 'A76D8F062C2A', 4)
+        dev('9-1.4', 'BC4954081051', 5)
+        self.assertEqual(probe_busport('A76D8F062C2A', [{}]), '9-1.3')     # from udev, no sysfs read
+        for uid, msg in (('a76d8f062c2a', 'found none'), ('S2', 'found none')):
+            with self.subTest(uid), self.assertRaisesRegex(RuntimeError, msg):
+                probe_busport(uid, [{}])                                   # openocd compares exactly
+        self.assertEqual(probe_busport('A76D8F062C2A', [{}, {}]), '9-1.3')     # a repeated vid_pid pair
+        dev('9-1.5', 'BC4954081051', 6)
+        with self.assertRaisesRegex(RuntimeError, 'found 9-1.4, 9-1.5'):
+            probe_busport('BC4954081051', [{}])
+        dev('21-1.3.4.2.1.1.7', 'LONG', 7)
+        with self.assertRaisesRegex(RuntimeError, 'not a location openocd can match'):
+            probe_busport('LONG', [{}])
+
 
 class ProbeUsersLive(unittest.TestCase):
     """probe_users over the real /proc, with real processes."""
@@ -1803,6 +1849,46 @@ class Openocd(unittest.TestCase):
             hf.run_openocd_commands({**rp2040, 'vid_pid': '0x1a86'}, ['halt'], timeout=7, workdir=d,
                                     run=lambda *a, **k: launches.append(a))
         self.assertEqual((launches, os.listdir(d)), ([], []))
+
+    def test_a_driver_that_compares_location_before_opening_gets_the_probes(self):
+        for args, extra, filters in (
+                ('-f target/wch-riscv.cfg', {'vid_pid': '0x1a86 0x8010'}, [{'vid_pid': ('1a86', '8010')}]),
+                ('-f interface/stlink.cfg -f target/x.cfg', {}, [{'vid': '0483'}]),
+                ('-f interface/ti-icdi.cfg -f target/x.cfg', {}, [{'vid': '1cbe'}])):
+            with self.subTest(args), mock.patch.object(hf, '_probe_busport', return_value=FAKE_LOCATION) as lookup:
+                cmd = hf.openocd_cmd_base({'name': 'openocd', 'uid': 'S1', 'args': args, **extra})
+                lookup.assert_called_once_with('S1', filters)
+                at = cmd.index(f'adapter usb location {FAKE_LOCATION}')
+                self.assertEqual((cmd[at - 1], cmd[at + 1]), ('-c', '-f'))
+                self.assertIn('adapter serial S1', cmd[:at])
+
+    def test_jlink_and_cmsis_dap_get_no_location(self):
+        with mock.patch.object(hf, '_probe_busport') as lookup:
+            for args, extra in (('-f interface/jlink.cfg', {}),
+                                ('-f interface/cmsis-dap.cfg -f target/rp2040.cfg', {'vid_pid': '0x2e8a 0x000c'})):
+                cmd = hf.openocd_cmd_base({'name': 'openocd', 'uid': 'S1', 'args': args, **extra})
+                self.assertFalse(any('adapter usb location' in w for w in cmd), cmd)
+        lookup.assert_not_called()
+
+    def test_a_rescue_keeps_the_location(self):
+        f = {'name': 'openocd', 'uid': 'S1', 'args': '-f interface/stlink.cfg -f target/rp2040.cfg'}
+        _, calls, _, _ = capture(hf.rescue_openocd, f, hf.DAP_WEDGED[0], timeout=13)
+        cmd = calls[0][0]
+        self.assertLess(cmd.index(f'adapter usb location {FAKE_LOCATION}'), cmd.index('set RESCUE 1'))
+        err = io.StringIO()
+        with mock.patch.object(hf, '_probe_busport', side_effect=RuntimeError('found none')), \
+                contextlib.redirect_stderr(err):
+            ret, calls, _, _ = capture(hf.rescue_openocd, f, hf.DAP_WEDGED[0], timeout=13)
+        self.assertEqual((ret, calls), (False, []))
+        self.assertIn('rescue skipped: found none', err.getvalue())
+
+    def test_an_unresolved_location_stops_before_openocd_runs(self):
+        launches = []
+        with mock.patch.object(hf, '_probe_busport', side_effect=RuntimeError('found none')), \
+                self.assertRaisesRegex(RuntimeError, 'found none'):
+            hf.flash_openocd({'name': 'openocd', 'uid': 'S1', 'args': '-f interface/stlink.cfg'}, 'fw.elf',
+                             timeout=7, run=lambda *a, **k: launches.append(a))
+        self.assertEqual(launches, [])
 
     def test_openocd_over_jlink_does_not_warn(self):
         err = io.StringIO()

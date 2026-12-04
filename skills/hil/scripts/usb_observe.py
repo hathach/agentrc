@@ -21,6 +21,13 @@ SYSFS_READ_GRACE = 2.0        # default bound on one attribute read; see read_sy
 
 # a device's bus-port as sysfs names it (5-3.4); `$` still lets .match() accept one trailing newline
 BUSPORT_RE = re.compile(r'^[0-9]+-[0-9]+(\.[0-9]+)*$')
+# openocd's `adapter usb location`: adapter.c:324-331 warns about one of 16 characters and truncates a longer one
+USB_LOCATION_MAX = 15
+
+
+def usb_location_ok(busport: str) -> bool:
+    """Whether `busport` is a bus-port openocd's `adapter usb location` can match."""
+    return bool(BUSPORT_RE.fullmatch(busport)) and len(busport) <= USB_LOCATION_MAX
 
 # a flasher's `vid_pid`, openocd's `adapter usb vid_pid`: one or more complete "0xVVVV 0xPPPP" pairs (hil_flash)
 VID_PID_RE = re.compile(r'0x[0-9a-fA-F]{4}[ \t]+0x[0-9a-fA-F]{4}([ \t]+0x[0-9a-fA-F]{4}[ \t]+0x[0-9a-fA-F]{4})*')

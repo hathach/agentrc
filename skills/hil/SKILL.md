@@ -301,7 +301,11 @@ recovery stay the contract's. Linux only.
   as the words a shell would split them into, never expanded), and optionally
   `vid_pid` (openocd's complete `0xVVVV 0xPPPP` pairs; pyocd requires exactly
   one) and `verify`. A malformed `vid_pid` raises `ValueError` before the tool
-  runs. Every call takes an explicit `timeout`; `run=` injects the caller's
+  runs. openocd over stlink, ti-icdi or WCH-Link (`target/wch-riscv.cfg`)
+  also gets its probe's `adapter usb location`, found from `uid`, so it opens
+  no other probe of its kind; `adapter serial` still checks the one it opens.
+  A `uid` that matches no device or several raises `RuntimeError` before the
+  tool runs. Every call takes an explicit `timeout`; `run=` injects the caller's
   runner, by default `scripts/hil_process.py`'s `run_cmd`. Every command is an
   argv list, never a shell string: a runner is called as `run(argv,
   timeout=...)`, and for esptool `run(argv, cwd=..., env=..., timeout=...)`,

@@ -515,7 +515,30 @@ def openocd_cmd_base(flasher: dict) -> list:
               f'probe discovery will open every usbfs node (hangs on a wedged one)',
               file=sys.stderr, flush=True)
     return ['openocd', '-c', 'tcl_port disabled', '-c', 'gdb_port disabled', '-c', 'telnet_port disabled',
-            '-c', f'adapter serial {uid}', *vid_pid, *_args(flasher)]
+            '-c', f'adapter serial {uid}', *vid_pid, *_usb_location(flasher, uid), *_args(flasher)]
+
+
+def _usb_location(flasher: dict, uid: str) -> list:
+    """`adapter usb location` of the probe with serial `uid` on an OPENOCD_LOCATION_CFGS driver, else none."""
+    if not any(cfg in (flasher.get('args') or '') for cfg in OPENOCD_LOCATION_CFGS):
+        return []
+    return ['-c', f'adapter usb location {_probe_busport(uid, _usb_filters(flasher))}']
+
+
+def _probe_busport(uid: str, filters: list) -> str:
+    """The bus-port of the one device under `filters` whose serial is `uid`, compared exactly as
+    openocd's string_descriptor_equal does; RuntimeError when none or several have it, or openocd
+    could not match its bus-port."""
+    found, unknown = _serial_devices(uid, filters, str.__eq__)
+    busports = sorted({d['busport'] for d in found})       # a vid_pid may repeat a pair
+    if len(busports) != 1:
+        unread = f'; serial unreadable at {", ".join(unknown)}' if unknown else ''
+        raise RuntimeError(f'probe {uid}: want one device with that serial, found '
+                           f'{", ".join(busports) or "none"}{unread}')
+    busport = busports[0]
+    if not usb_observe.usb_location_ok(busport):
+        raise RuntimeError(f'probe {uid}: bus-port {busport} is not a location openocd can match')
+    return busport
 
 
 # openocd's SMP reset (rp2350.cfg) warm-resets core0 by its own SYSRESETREQ before core1's, so core1 runs on in between;
@@ -591,6 +614,12 @@ def sysresetreq_openocd(flasher: dict, *, timeout, run=None, workdir=None) -> Op
 # the USB vendor of the probe each drives (probe_users)
 OPENOCD_CFG_VIDS = {'interface/jlink.cfg': '1366', 'interface/stlink.cfg': '0483', 'interface/ti-icdi.cfg': '1cbe'}
 CONVOY_SAFE_CFGS = tuple(OPENOCD_CFG_VIDS)
+# openocd cfgs whose driver finds its probe through jtag_libusb_open, which skips a device at another
+# `adapter usb location` before libusb_open (libusb_helper.c:173; stlink_usb.c:3403, ti_icdi_usb.c:675,
+# wlinke.c:1926 at the rig's 4c9931aa8), so with it openocd opens no other probe of its kind to read a serial;
+# `adapter serial` still checks the one it opens. jlink compares it only after libjaylink's discovery opened
+# every J-Link to read its serial, and cmsis-dap never does.
+OPENOCD_LOCATION_CFGS = ('interface/stlink.cfg', 'interface/ti-icdi.cfg', 'target/wch-riscv.cfg')
 
 
 # OpenOCD's messages for "the target's debug port did not answer". The probe is fine when
@@ -624,7 +653,12 @@ def rescue_openocd(flasher: dict, flash_out: str = '', *, timeout, run=None) -> 
         return False
     for cfg, (rescue_cfg, pre, post) in RESCUE_CFG.items():
         if cfg in flasher['args']:
-            base = openocd_cmd_base({**flasher, 'args': ''})
+            try:
+                location = _usb_location(flasher, _uid(flasher))
+            except RuntimeError as e:
+                print(f'rescue skipped: {e}', file=sys.stderr, flush=True)     # callers take a bool, not a raise
+                return False
+            base = [*openocd_cmd_base({**flasher, 'args': ''}), *location]
             # in each word, as the pre-argv string replace did: a directory-qualified cfg keeps its directory
             args = [a.replace(cfg, rescue_cfg) for a in _args(flasher)]
             return _runner(run)([*base, *pre, *args, *post], timeout=timeout).returncode == 0
@@ -1024,9 +1058,19 @@ def _usb_filters(flasher: dict) -> list:
 
 def _probe_nodes(uid: str, filters: list) -> set:
     """The usbfs nodes of the enumerated devices under `filters` whose serial is `uid` (exact or
-    J-Link padded), read from udev's record, else the bounded `serial` read; empty when none is
-    enumerated. Inconclusive when none matched while a device's serial could not be read."""
-    found, unknown = set(), []
+    J-Link padded); empty when none is enumerated. Inconclusive when none matched while a
+    device's serial could not be read."""
+    found, unknown = _serial_devices(uid, filters, usb_observe.jlink_serial_match)
+    if not found and unknown:
+        raise ProbeCheckInconclusive(f'probe {uid}: not found, and the serial of {", ".join(unknown)} is unreadable')
+    return {f'/dev/bus/usb/{d["busnum"]:03d}/{d["devnum"]:03d}' for d in found}
+
+
+def _serial_devices(uid: str, filters: list, match) -> tuple:
+    """([usb_devices entry], [bus-port]): the enumerated devices under `filters` whose serial
+    `match(uid, serial)` accepts, read from udev's record, else the bounded `serial` read, and those
+    whose serial could not be read. A device without a serial string is neither."""
+    found, unknown = [], []
     for f in filters:
         for dev in usb_observe.usb_devices(**f):
             bus, num, attr = dev['busnum'], dev['devnum'], os.path.join(dev['dir'], 'serial')
@@ -1040,11 +1084,9 @@ def _probe_nodes(uid: str, filters: list) -> set:
                 sn = usb_observe.read_sysfs(attr)
             if sn is None or usb_observe.enumeration_id(dev['dir']) != dev['ino']:
                 unknown.append(dev['busport'])
-            elif usb_observe.jlink_serial_match(uid, sn):
-                found.add(f'/dev/bus/usb/{bus:03d}/{num:03d}')
-    if not found and unknown:
-        raise ProbeCheckInconclusive(f'probe {uid}: not found, and the serial of {", ".join(unknown)} is unreadable')
-    return found
+            elif match(uid, sn):
+                found.append(dev)
+    return found, unknown
 
 
 def _probe_devices(flasher: dict) -> set:
