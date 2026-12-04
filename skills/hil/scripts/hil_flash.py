@@ -528,8 +528,20 @@ def _usb_location(flasher: dict, uid: str) -> list:
 
 def _stlink_serial_match(uid: str, serial: str) -> bool:
     """openocd's stlink.cfg serial match: exact, else stlink_usb_get_alternate_serial's %02X of the low byte
-    of each of the 12 code units an old ST-LINK/V2 DFU sends raw, which the kernel's serial holds as characters."""
-    return uid == serial or (len(serial) == 12 and uid == ''.join(f'{ord(c) & 0xFF:02X}' for c in serial))
+    of each of the 12 code units an old ST-LINK/V2 DFU sends raw, which the kernel's serial holds as characters,
+    or which udev's record holds as usb_id normalized them when all are printable."""
+    return (uid == serial or (len(serial) == 12 and uid == ''.join(f'{ord(c) & 0xFF:02X}' for c in serial))
+            or (re.fullmatch(r'[0-9A-F]{24}', uid) is not None
+                and _usb_id_serial(bytes.fromhex(uid).decode('latin-1')) == serial))
+
+
+def _usb_id_serial(raw: str) -> str | None:
+    """The ID_SERIAL_SHORT usb_id (systemd 257) records for sysfs serial `raw`: None for a byte
+    outside 0x20-0x7f or a ',', else udev_replace_whitespace then udev_replace_chars."""
+    if any(not 0x20 <= ord(c) <= 0x7f or c == ',' for c in raw):
+        return None
+    # in that range ' ' is the only whitespace; '\x' is kept as udev's hex escape
+    return re.sub(r'(\\x|[A-Za-z0-9#+\-.:=@_])|.', lambda m: m.group(1) or '_', '_'.join(raw.split()))
 
 
 def _probe_busport(uid: str, filters: list, match=str.__eq__) -> str:

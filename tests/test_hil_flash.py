@@ -1631,6 +1631,26 @@ class ProbeNodes(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'found 9-1.3, 9-1.4'):
             location(uid)
 
+    def test_stlink_location_takes_a_usb_id_normalized_alternate_serial(self):
+        # a printable raw serial keeps a udev record, which usb_id normalized: '/' to '_', a space run to one '_'
+        uid = b'ST/LK  V2\\x1'.hex().upper()
+        devs = [{'busport': '9-1.3', 'dir': '/nonexistent/9-1.3', 'ino': 1, 'busnum': 9, 'devnum': 2}]
+        self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: 'ST_LK_V2\\x1'))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', mock.Mock(side_effect=AssertionError)))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
+
+        def location(uid):
+            return hf._usb_location({'name': 'openocd', 'uid': uid, 'args': '-f interface/stlink.cfg'}, uid)
+        self.assertEqual(location(uid), ['-c', 'adapter usb location 9-1.3'])
+        for raw in (b'ST,LK  V2\\x1',          # usb_id drops a serial with a ','
+                    b'ST/LK  V2\\x2', b'ST/LK  V2\\x1'.lower()):
+            with self.subTest(raw=raw), self.assertRaisesRegex(RuntimeError, 'found none'):
+                location(raw.hex().upper())
+        self.assertEqual(hf._usb_id_serial(' a\tb~ '), None)  # a control byte
+        self.assertEqual(hf._usb_id_serial('  a  b#+-.:=@_~\\x\\y  '), 'a_b#+-.:=@__\\x_y')
+
 
 class ProbeUsersLive(unittest.TestCase):
     """probe_users over the real /proc, with real processes."""
