@@ -501,6 +501,28 @@ class FtdiLocation(unittest.TestCase):
         self.assertEqual(oe.ftdi_location('port:5-4.2'), '5-4.2')
         self.assertEqual(oe.ftdi_node('port:5-4.2'), '/dev/bus/usb/005/015')
 
+    def test_port_any_is_the_hosts_only_serial_less_ftdi_wherever_it_is(self):
+        self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)    # a serial: never port:any's
+        self.bus.add('5-1', 'OTHER', vid_pid=('0403', '6014'), dev=3)
+        self.bus.add('7-2', None, dev=9)                                   # serial-less, not an FTDI
+        with self.assertRaisesRegex(RuntimeError, 'port:any: want one serial-less .*, found none'):
+            oe.ftdi_location('port:any')
+        self.bus.add('21-1.3', None, vid_pid=FTDI_VID_PID, bus=21, dev=15)
+        self.assertTrue(oe.is_port_uid('port:any'))
+        self.assertEqual(oe.ftdi_location('port:any'), '21-1.3')
+        self.assertEqual(oe.ftdi_node('port:any'), '/dev/bus/usb/021/015')
+        self.assertEqual(oe.admit({**FTDI_BOARD, 'uid': 'port:any'})[0], 'esp32s3')
+
+    def test_port_any_refuses_several_or_an_unrulable_serial_less_ftdi(self):
+        self.bus.add('21-1.3', None, vid_pid=FTDI_VID_PID, dev=15)
+        self.bus.add('5-4.2', None, vid_pid=FTDI_VID_PID, dev=16, iserial=3)   # string read failed at enumeration
+        with self.assertRaisesRegex(RuntimeError, r'port:any: cannot rule out 5-4\.2'):
+            oe.ftdi_location('port:any')
+        self.bus.add('5-4.5', None, vid_pid=FTDI_VID_PID, dev=17)
+        shutil.rmtree(self.bus.sys / '5-4.2')
+        with self.assertRaisesRegex(RuntimeError, r'port:any: want one serial-less .*, found 21-1\.3, 5-4\.5'):
+            oe.ftdi_location('port:any')
+
     def test_a_port_shaped_serial_is_still_a_serial(self):
         self.bus.add('5-4.4', '5-4.4', vid_pid=FTDI_VID_PID, dev=52)
         self.assertFalse(oe.is_port_uid('5-4.4'))
@@ -1743,6 +1765,15 @@ class PendingRecord(unittest.TestCase):
         with mock.patch.object(oe.hil_lock.PendingSessions, 'read', side_effect=PermissionError('denied')):
             self.assertIn('cannot be read or cleared (denied)', oe.pending_refusal(SERIAL))
 
+    def test_an_unlisted_latch_refuses_the_serial_less_adapter_by_either_port_uid(self):
+        op = types.SimpleNamespace(cleanup='pending', receipts=['/w/receipt.json'])
+        with mock.patch.object(oe.hil_lock.PendingSessions, 'add', side_effect=OSError('full')), \
+                self.assertRaises(OSError):
+            oe.latch('port:5-4.2', op, 'flash')
+        with mock.patch.object(oe.hil_lock.PendingSessions, 'add', side_effect=OSError('full')):
+            for uid in ('port:5-4.2', 'port:any'):
+                self.assertIn('could not list', oe.pending_refusal(uid), uid)
+
     def test_pending_entries_split_what_is_open_for_cleanup_evidence(self):
         self.assertEqual(oe.pending_entries(SERIAL), {'receipts': [], 'retained': [], 'unrecheckable': []})
         bare = {'unreceipted': 'read_security on tty: cleanup unknown', 'serial': SERIAL}
@@ -1860,6 +1891,8 @@ class ReceiptKind(unittest.TestCase):
     def test_a_serial_maps_to_one_lock_name(self):
         self.assertEqual(oe.pending('60:55:F9:F9:87:15').name, 'usj-60_55_F9_F9_87_15.openocd-esp-pending.json')
         self.assertEqual(oe.pending(FTDI_SERIAL).name, 'jtag-86666369.openocd-esp-pending.json')
+        for uid in ('port:any', 'port:5-4.2', 'port:21-1.3'):     # one serial-less adapter, however named
+            self.assertEqual(oe.pending(uid).name, 'jtag-serialless.openocd-esp-pending.json')
         with self.assertRaises(ValueError):
             oe.pending('../x')
 
@@ -2440,6 +2473,7 @@ class FtdiTty(unittest.TestCase):
             self.tty(busport, f'ttyUSB{base + 1}', '1.1')
         self.assertEqual(oe.ftdi_tty(FTDI_SERIAL, 1), str(self.dev / 'ttyUSB1'))
         self.assertEqual(oe.ftdi_tty('port:5-4.4', 1), str(self.dev / 'ttyUSB3'))
+        self.assertEqual(oe.ftdi_tty('port:any', 1), str(self.dev / 'ttyUSB3'))
         self.assertEqual(oe.ftdi_tty('port:5-4.4', 0), str(self.dev / 'ttyUSB2'))
 
     def test_a_bad_interface_no_tty_or_no_device_node_is_refused(self):

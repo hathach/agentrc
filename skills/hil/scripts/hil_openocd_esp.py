@@ -130,6 +130,7 @@ FTDI_BOARDS = {
         'ftdi layout_signal LED2 -ndata 0x1000', 'transport select jtag', 'adapter speed 20000')),
 }
 FTDI_VID_PIDS = (('0403', '6010'), ('0403', '6014'))     # those interface cfgs' `adapter usb vid_pid`
+FTDI_IDS_TEXT = ', '.join(':'.join(i) for i in FTDI_VID_PIDS)
 
 CLEANUP_TIMEOUT = 30                 # seconds for the reviewed end: reset run, shutdown, exit
 # seconds from the call to resolving the USJ and starting the server. An empirical workaround, not a
@@ -171,11 +172,20 @@ PENDING_KIND = 'openocd-esp'
 def pending(serial: str):
     """hil_lock.PendingSessions of the probe with `serial`: usj-<serial>.openocd-esp-pending.json in
     BOARD_LOCK_DIR for a USJ (its MAC, hil_flash.USJ_SERIAL; ':' written '_', which a lock name
-    cannot hold), jtag-<serial>.openocd-esp-pending.json for an FTDI JTAG adapter."""
+    cannot hold), jtag-<serial>.openocd-esp-pending.json for an FTDI JTAG adapter, and one
+    jtag-serialless record for every port uid: `port:any` and `port:<bus-port>` can name the same
+    serial-less adapter, so neither may miss what the other left."""
     if not isinstance(serial, str) or not hil_flash.UID_RE.fullmatch(serial):
         raise ValueError(f'probe serial {serial!r}: want letters, digits and _ . : + -')
+    if is_port_uid(serial):
+        return hil_lock.PendingSessions('jtag-serialless', PENDING_KIND)
     kind = 'usj-' if hil_flash.USJ_SERIAL.fullmatch(serial) else 'jtag-'
     return hil_lock.PendingSessions(kind + serial.replace(':', '_'), PENDING_KIND)
+
+
+def _probe_key(serial: str) -> str:
+    """The probe `serial` names, as pending() keys its record: one for every port uid."""
+    return PORT_ANY if is_port_uid(serial) else serial
 
 
 def _recheckable(receipt) -> bool:
@@ -250,7 +260,7 @@ _UNLISTED_LOCK = threading.Lock()
 def _list_unlisted(serial, record):
     """'' once what this process could not list under `serial` is listed, else why not."""
     with _UNLISTED_LOCK:
-        entries = list(_UNLISTED.get(serial, ()))
+        entries = list(_UNLISTED.get(_probe_key(serial), ()))
     if not entries:
         return ''
     try:
@@ -259,11 +269,11 @@ def _list_unlisted(serial, record):
         return (f'USJ {serial} has {len(entries)} operation(s) not proven ended that {record} could not list ({e}): '
                 + '; '.join(describe(x['receipt']) for x in entries[:3]) + f'; {NEEDS_RECOVERY}')
     with _UNLISTED_LOCK:
-        left = [x for x in _UNLISTED.get(serial, ()) if x not in entries]
+        left = [x for x in _UNLISTED.get(_probe_key(serial), ()) if x not in entries]
         if left:
-            _UNLISTED[serial] = left
+            _UNLISTED[_probe_key(serial)] = left
         else:
-            _UNLISTED.pop(serial, None)
+            _UNLISTED.pop(_probe_key(serial), None)
     return ''
 
 
@@ -328,7 +338,7 @@ def pending_entries(serial: str) -> dict:
     record = pending(serial)
     out = {'receipts': [], 'retained': [], 'unrecheckable': []}
     with _UNLISTED_LOCK:
-        entries = list(_UNLISTED.get(serial, ()))
+        entries = list(_UNLISTED.get(_probe_key(serial), ()))
     try:
         sessions = record.read()
         error = 'unparseable, or a malformed entry'
@@ -383,7 +393,7 @@ def latch(serial, op, what):
         pending(serial).add(entries)
     except BaseException as e:
         with _UNLISTED_LOCK:
-            held = _UNLISTED.setdefault(serial, [])
+            held = _UNLISTED.setdefault(_probe_key(serial), [])
             held.extend(x for x in entries if x not in held)
         if getattr(e, 'operation', None) is None:
             e.operation = op
@@ -427,8 +437,8 @@ def admit(flasher: dict) -> tuple:
         raise ValueError(f'not an openocd_esp flasher: {flasher.get("name")!r}')
     uid = flasher.get('uid')
     if not isinstance(uid, str) or not hil_flash.UID_RE.fullmatch(uid):
-        raise ValueError(f'openocd_esp uid {uid!r}: want the USJ or FTDI serial, or port:<bus-port> for a '
-                         'serial-less FTDI (letters, digits and _ . : + -)')
+        raise ValueError(f'openocd_esp uid {uid!r}: want the USJ or FTDI serial, or port:<bus-port> or '
+                         f'{PORT_ANY} for a serial-less FTDI (letters, digits and _ . : + -)')
     if 'vid_pid' in flasher:
         raise ValueError('openocd_esp takes no vid_pid: interface/esp_usb_jtag.cfg selects 303a:1001 and the '
                          'bus-port pins the device')
@@ -662,21 +672,38 @@ def usj_node(serial: str) -> str:
 
 
 PORT_UID = 'port:'
+PORT_ANY = PORT_UID + 'any'
 
 
 def is_port_uid(uid: str) -> bool:
-    """Whether an FTDI route's uid names its adapter by bus-port, `port:<bus-port>`: an adapter
-    without a serial string (an FT2232 without its EEPROM, as on ESP32-S2-Kaluga-1) has nothing
-    else to name it by. A port names whatever serial-less adapter is cabled there, so this route
-    is for fixed wiring only."""
-    return uid.startswith(PORT_UID) and bool(usb_observe.BUSPORT_RE.fullmatch(uid[len(PORT_UID):]))
+    """Whether an FTDI route's uid names a serial-less adapter (an FT2232 without its EEPROM, as on
+    ESP32-S2-Kaluga-1), which has nothing else to name it by: `port:<bus-port>`, whatever
+    serial-less adapter is cabled there, or PORT_ANY, the host's only one wherever it is plugged."""
+    return uid == PORT_ANY or (uid.startswith(PORT_UID)
+                               and bool(usb_observe.BUSPORT_RE.fullmatch(uid[len(PORT_UID):])))
+
+
+def _serialless_ftdi() -> str:
+    """The bus-port of the host's only FTDI JTAG adapter (FTDI_VID_PIDS) without a serial string;
+    RuntimeError when there is none, several, or one whose serial cannot be ruled out."""
+    found, unknown = [], []
+    for dev in sorted(usb_observe.usb_devices(vid='0403'), key=lambda x: x['busport']):
+        if (dev['vid'], dev['pid']) not in FTDI_VID_PIDS or os.path.lexists(os.path.join(dev['dir'], 'serial')):
+            continue
+        # no `serial` attribute but a string index: the kernel's read of it failed, so it may have one
+        (found if _no_serial(dev['dir']) else unknown).append(dev['busport'])
+    if unknown:
+        raise RuntimeError(f'FTDI {PORT_ANY}: cannot rule out {", ".join(unknown)} (serial unreadable)')
+    if len(found) != 1:
+        raise RuntimeError(f'FTDI {PORT_ANY}: want one serial-less {FTDI_IDS_TEXT}, found {", ".join(found) or "none"}')
+    return found[0]
 
 
 def _ftdi_port(uid: str) -> tuple:
-    """(busport, bus, dev, enumeration) once the device at `uid`'s bus-port is an FTDI JTAG adapter
-    without a serial string, all read within one enumeration: an adapter with a serial is named by
-    it, never by its port."""
-    busport = _location(uid, uid[len(PORT_UID):], 'FTDI')
+    """(busport, bus, dev, enumeration) once the device at `uid`'s bus-port, or PORT_ANY's, is an
+    FTDI JTAG adapter without a serial string, all read within one enumeration: an adapter with a
+    serial is named by it, never by its port."""
+    busport = _location(uid, _serialless_ftdi() if uid == PORT_ANY else uid[len(PORT_UID):], 'FTDI')
     d = os.path.join(usb_observe.SYS_USB_DEVICES, busport)
     ino = usb_observe.enumeration_id(d)
     try:
@@ -685,7 +712,7 @@ def _ftdi_port(uid: str) -> tuple:
     except (OSError, ValueError):
         ids = None
     if ino is None or ids not in FTDI_VID_PIDS:
-        raise RuntimeError(f'FTDI {uid}: no {", ".join(":".join(i) for i in FTDI_VID_PIDS)} there (found {ids})')
+        raise RuntimeError(f'FTDI {uid}: no {FTDI_IDS_TEXT} there (found {ids})')
     no_serial = _no_serial(d)
     if usb_observe.enumeration_id(d) != ino:
         raise RuntimeError(f'FTDI {uid}: re-enumerated during resolution')
