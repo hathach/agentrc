@@ -441,8 +441,7 @@ recovery stay the contract's. Linux only.
   drops the COMMAND FAILED banner for a caller that reports the failure.
   Flash, reset and `read_security` run only for a caller that passes
   `retains_lock=True`, declaring it holds the board lock through each
-  operation and logs a session it leaves pending, and never under a CI job (`RUNNER_TRACKING_ID` or
-  `GITHUB_ACTIONS` set; `end` stays available); anything else is refused before any access, and a
+  operation and logs a session it leaves pending; anything else is refused before any access, and a
   consumer calls `refusal(retains_lock=True)` before its own preparatory
   sessions. Each operation is one session, bounded by its `timeout`, that is
   never killed: it ends with `reset run` and a confirmed shutdown, or leaves

@@ -138,33 +138,17 @@ CLEANUP_TIMEOUT = 30                 # seconds for the reviewed end: reset run, 
 # datasheets give no post-reset debug window; the TRM says only that SRST does not reset the USJ
 # controller itself (book 4889, v1.3 TRM §49.3.3 p2467), not that the USJ survives every hard reset.
 BOOT_SETTLE = 1.0
-# a GitHub Actions job sets these, and one set even to '' counts: the runner kills the processes
-# carrying the job's tracking id at job end (actions/runner v2.337.0 src/Runner.Worker/JobExtension.cs:586-592, 880-926)
-CI_JOB_ENV = ('RUNNER_TRACKING_ID', 'GITHUB_ACTIONS')
 
 _PATH_RE = re.compile(r'/[A-Za-z0-9_./+-]*')    # a path that reaches a Tcl command unquoted
 _CHIP = r'esp32[a-z0-9]*'
 
 
-def ci_refusal() -> str:
-    """Why a session is refused in this process under a CI job, or '': part of refusal(), which
-    flash, reset and read_security raise before anything starts and a consumer checks before its
-    own preparatory sessions. `end` is not refused."""
-    job = [v for v in CI_JOB_ENV if v in os.environ]
-    if not job:
-        return ''
-    return (f'openocd_esp is refused under a CI job ({", ".join(job)} set): the runner kills the job\'s '
-            f'processes at its end, and that the openocd server survives it is not established')
-
-
 def refusal(*, retains_lock=False) -> str:
     """Why an openocd_esp session, or board access preparing one (read_security, a consumer's own
-    esptool session), is refused in this process ('' when admitted): ci_refusal(), or a caller
-    that does not declare `retains_lock=True`, that it holds the board lock through each
-    operation and logs a session left pending in the board's cleanup log (end_failed's
-    `retained`). Deny by default: anything but True refuses."""
-    if why := ci_refusal():
-        return why
+    esptool session), is refused in this process ('' when admitted): a caller that does not
+    declare `retains_lock=True`, that it holds the board lock through each operation and logs a
+    session left pending in the board's cleanup log (end_failed's `retained`). Deny by default:
+    anything but True refuses."""
     if retains_lock is not True:
         return ('openocd_esp is refused to a caller that does not declare retains_lock=True: a session it leaves '
                 "running must be logged in the board's cleanup log by its lock's holder, which this caller has "
