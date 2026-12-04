@@ -6100,8 +6100,12 @@ test("a validator that answers only the fingerprint's trailing digest read the h
   const digestOnly = await run({ reviews: { ...oneValid, fingerprint }, answerFingerprint: tail, args: { maxCycles: 1 } })
   assert.notEqual(digestOnly.result.reason, 'review-report-unusable', digestOnly.result.detail)
   assert.ok(digestOnly.labels.some(l => l.startsWith('fix:')), digestOnly.labels.join(' '))
-  for (const [name, answer] of [['another digest', () => 'f'.repeat(32)], ['the prefix', fp => fp.slice(0, fp.lastIndexOf('|'))], ['empty', () => '']]) {
-    const wrong = await run({ reviews: { ...oneValid, fingerprint }, answerFingerprint: answer, args: { maxCycles: 1 } })
+  for (const [name, fp, answer] of [
+    ['another digest', fingerprint, () => 'f'.repeat(32)], ['the prefix', fingerprint, fp => fp.slice(0, fp.lastIndexOf('|'))],
+    ['empty', fingerprint, () => ''], ['another prefix', fingerprint, fp => `x|y|${tail(fp)}`], ['the digest in other text', fingerprint, fp => `foo${tail(fp)}`],
+    ['empty, the digest empty too', 'coderabbit|coderabbit|', () => ''],
+  ]) {
+    const wrong = await run({ reviews: { ...oneValid, fingerprint: fp }, answerFingerprint: answer, args: { maxCycles: 1 } })
     assert.equal(wrong.result.reason, 'review-report-unusable', name)
     assert.match(wrong.result.detail, /: it did not read the harvest$/, name)
     assert.equal(wrong.labels.some(l => l.startsWith('fix:')), false, name)
