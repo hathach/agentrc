@@ -722,8 +722,6 @@ class SessionCase(unittest.TestCase):
         env = mock.patch.dict(os.environ, {'FAKE_BANNER': BANNER, 'FAKE_EVENTS': str(self.events_file)})
         env.start()
         self.addCleanup(env.stop)
-        for var in oe.CI_JOB_ENV:       # this suite runs in a GitHub Actions job too
-            os.environ.pop(var, None)
         cleanup = mock.patch.object(oe, 'CLEANUP_TIMEOUT', 3)
         cleanup.start()
         self.addCleanup(cleanup.stop)
@@ -1506,24 +1504,6 @@ class FtdiProgramming(ProgrammingCase):
         self.assertFalse(oe.pending_refusal(SERIAL))
 
 
-class CiJob(SessionCase):
-    def test_flash_and_reset_are_refused_under_each_ci_variable_before_anything_starts(self):
-        spawn = mock.patch.object(oe.subprocess, 'Popen', side_effect=AssertionError('spawned'))
-        version = mock.patch.object(oe.subprocess, 'run', side_effect=AssertionError('ran'))
-        for var in oe.CI_JOB_ENV:
-            for value in ('true', ''):
-                for name, op in (('flash', lambda: oe.flash_openocd_esp(BOARD, [], security=None, retains_lock=True,
-                                                                         workdir=str(self.work), timeout=5)),
-                                 ('reset', lambda: oe.reset_openocd_esp(BOARD, workdir=str(self.work), timeout=5,
-                                                                        retains_lock=True)),
-                                 ('security', lambda: oe.read_security(SERIAL, chip='esp32p4', retains_lock=True,
-                                                                       workdir=str(self.work), timeout=5))):
-                    with self.subTest(var=var, value=value, op=name), mock.patch.dict(os.environ, {var: value}), \
-                            spawn, version, self.assertRaisesRegex(RuntimeError, rf'under a CI job \({var} set\)'):
-                        op()
-        self.assertEqual((self.events(), list(self.work.iterdir())), ([], []))
-
-
 class Reset(SessionCase):
     def reset(self, **kw):
         return self.run_op(lambda timeout: oe.reset_openocd_esp(BOARD, workdir=str(self.work), timeout=timeout,
@@ -1535,6 +1515,20 @@ class Reset(SessionCase):
         self.assertEqual(op.returncode, 0)
         self.assertFalse(hasattr(op, 'segments'))
         self.assertEnded(op)
+
+    def test_the_server_starts_without_what_ends_a_process_by_its_environment(self):
+        popen, seen = subprocess.Popen, []
+
+        def spy(*a, **kw):
+            if a[0][0] == str(self.exe) and kw.get('start_new_session'):
+                seen.append(kw.get('env'))
+            return popen(*a, **kw)
+        drop = dict.fromkeys(oe.hil_lock.ENV_DROP, 'x')
+        with mock.patch.object(oe.subprocess, 'Popen', spy):
+            self.assertEqual(self.reset(**drop).returncode, 0)
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(set(drop) & set(seen[0]))
+        self.assertEqual(seen[0]['FAKE_EVENTS'], str(self.events_file))
 
     def test_an_event_failure_on_reset_run_is_pending(self):
         op = self.reset(script={'reset run': 'event:reset-assert-post'})
@@ -2174,12 +2168,6 @@ class End(SessionCase):
         self.assertIn('exit not confirmed', result['error'])
         self.assertKept(path, rc)
 
-    def test_end_is_not_refused_under_a_ci_job(self):
-        path = self.pending()
-        with mock.patch.dict(os.environ, dict.fromkeys(oe.CI_JOB_ENV, 'true')):
-            rc, result = self.end(path)
-        self.assertEqual((rc, result['outcome']), (0, 'ended'))
-
     def test_the_command_line(self):
         path = self.pending()
         cli = [sys.executable, str(SCRIPTS / 'hil_openocd_esp.py'), 'end', '--receipt', path, '--timeout', '10']
@@ -2273,8 +2261,8 @@ class RetainedLock(SessionCase):
     def test_refusal_is_the_check_a_consumer_makes_before_its_own_sessions(self):
         self.assertIn('retains_lock=True', oe.refusal())
         self.assertEqual(oe.refusal(retains_lock=True), '')
-        with mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
-            self.assertIn('under a CI job', oe.refusal(retains_lock=True))
+        with mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_TRACKING_ID': 'x'}):
+            self.assertEqual(oe.refusal(retains_lock=True), '')
 
 
 class SessionState(unittest.TestCase):
@@ -2538,11 +2526,6 @@ class ReadSecurity(unittest.TestCase):
         p = mock.patch.object(oe.hil_flash, 'tool_python', lambda tool: f'/py-of-{tool}')
         p.start()
         self.addCleanup(p.stop)
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
-        for var in oe.CI_JOB_ENV:
-            os.environ.pop(var, None)
 
     def read(self, stdout, rc=0, chip='esp32p4', cleanup='done', **kw):
         seen = []
