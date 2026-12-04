@@ -1516,6 +1516,20 @@ class Reset(SessionCase):
         self.assertFalse(hasattr(op, 'segments'))
         self.assertEnded(op)
 
+    def test_the_server_starts_without_what_ends_a_process_by_its_environment(self):
+        popen, seen = subprocess.Popen, []
+
+        def spy(*a, **kw):
+            if a[0][0] == str(self.exe) and kw.get('start_new_session'):
+                seen.append(kw.get('env'))
+            return popen(*a, **kw)
+        drop = dict.fromkeys(oe.hil_lock.ENV_DROP, 'x')
+        with mock.patch.object(oe.subprocess, 'Popen', spy):
+            self.assertEqual(self.reset(**drop).returncode, 0)
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(set(drop) & set(seen[0]))
+        self.assertEqual(seen[0]['FAKE_EVENTS'], str(self.events_file))
+
     def test_an_event_failure_on_reset_run_is_pending(self):
         op = self.reset(script={'reset run': 'event:reset-assert-post'})
         self.assertEqual((op.returncode, self.tcl()), (1, ['token?', 'init', 'reset run']))
@@ -2246,6 +2260,7 @@ class RetainedLock(SessionCase):
 
     def test_refusal_is_the_check_a_consumer_makes_before_its_own_sessions(self):
         self.assertIn('retains_lock=True', oe.refusal())
+        self.assertEqual(oe.refusal(retains_lock=True), '')
         with mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'RUNNER_TRACKING_ID': 'x'}):
             self.assertEqual(oe.refusal(retains_lock=True), '')
 

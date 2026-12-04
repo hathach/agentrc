@@ -441,10 +441,11 @@ recovery stay the contract's. Linux only.
   drops the COMMAND FAILED banner for a caller that reports the failure.
   Flash, reset and `read_security` run only for a caller that passes
   `retains_lock=True`, declaring it holds the board lock through each
-  operation and logs a session it leaves pending; anything else is refused before any access, and a
-  consumer calls `refusal(retains_lock=True)` before its own preparatory
-  sessions. Each operation is one session, bounded by its `timeout`, that is
-  never killed: it ends with `reset run` and a confirmed shutdown, or leaves
+  operation and logs a session it leaves pending; anything else is refused
+  before any access, and a consumer calls `refusal(retains_lock=True)` before
+  its own preparatory sessions. Each operation is one session, bounded by its
+  `timeout`, that is never killed (it starts without `hil_lock`'s `ENV_DROP`,
+  so neither a CI job's end nor a terminal's cleanup ends it): it ends with `reset run` and a confirmed shutdown, or leaves
   cleanup `pending` with the session's receipt, which the caller logs as
   retained in the board's cleanup log, and no retry, restore or test of that
   task may overlap it.

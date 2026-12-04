@@ -876,7 +876,9 @@ class Session:
                     # (a receipt not yet written reads unreadable, never ended)
                     pending(self.serial).add([{'receipt': self.receipt}])
                     self.listed = True
-                self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=out, cwd=cwd,
+                # without ENV_DROP, so a CI job's end or a terminal's cleanup cannot kill a session left pending
+                env = {k: v for k, v in os.environ.items() if k not in hil_lock.ENV_DROP}
+                self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=out, cwd=cwd, env=env,
                                              stderr=subprocess.STDOUT, start_new_session=True)
                 self.rec = {'pid': self.proc.pid, 'startTime': esp_session.start_time(self.proc.pid),
                             'argv': self.argv, 'ports': [None, None, self.tcl.port], 'token': self.tcl.token,
