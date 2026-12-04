@@ -452,7 +452,7 @@ recovery stay the contract's. Linux only.
   `session_state(receipt)` is a session's state for lock retention, by pid
   and start time alone, from `hil_openocd_esp_receipt.py`, which loads alone
   for a lock keeper. The module and function docstrings have the
-  mechanics, `usj_tty` and `usj_node` included.
+  mechanics, `usj_tty`, `ftdi_tty` and `usj_node` included.
 - `scripts/hil_openocd_esp.py pending --serial <usj> [--note TEXT]` prints what
   a USJ's pending record lists, each entry's kind, name and whether it ended,
   and the refusal, exiting 1 while one is pending; with `--note`, the reviewed

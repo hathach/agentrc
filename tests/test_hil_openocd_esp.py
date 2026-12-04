@@ -2429,6 +2429,50 @@ class UsjTtyNode(unittest.TestCase):
             oe.usj_tty(SERIAL)
 
 
+
+class FtdiTty(unittest.TestCase):
+    def setUp(self):
+        self.bus = FakeBus(self)
+        self.dev = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        p = mock.patch.object(oe, 'DEV_ROOT', str(self.dev))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tty(self, busport, name, iface, node=True):
+        d = self.bus.sys / f'{busport}:{iface}' / name     # usb-serial puts ttyUSB<N> right under the interface
+        d.mkdir(parents=True)
+        if node:
+            (self.dev / name).symlink_to(os.devnull)
+
+    def test_the_tty_of_the_named_interface_by_serial_and_by_port(self):
+        self.bus.add('5-4.3', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
+        self.bus.add('5-4.4', None, vid_pid=FTDI_VID_PID, dev=53)
+        for busport, base in (('5-4.3', 0), ('5-4.4', 2)):
+            self.tty(busport, f'ttyUSB{base}', '1.0')
+            self.tty(busport, f'ttyUSB{base + 1}', '1.1')
+        self.assertEqual(oe.ftdi_tty(FTDI_SERIAL, 1), str(self.dev / 'ttyUSB1'))
+        self.assertEqual(oe.ftdi_tty('port:5-4.4', 1), str(self.dev / 'ttyUSB3'))
+        self.assertEqual(oe.ftdi_tty('port:5-4.4', 0), str(self.dev / 'ttyUSB2'))
+
+    def test_a_bad_interface_no_tty_or_no_device_node_is_refused(self):
+        self.bus.add('5-4.4', None, vid_pid=FTDI_VID_PID, dev=53)
+        for ifnum in (None, '1', '*', -1, True):
+            with self.subTest(ifnum=ifnum), self.assertRaisesRegex(RuntimeError, 'want an interface number'):
+                oe.ftdi_tty('port:5-4.4', ifnum)
+        with self.assertRaisesRegex(RuntimeError, 'want one tty, found none'):
+            oe.ftdi_tty('port:5-4.4', 1)
+        self.tty('5-4.4', 'ttyUSB3', '1.1', node=False)
+        with self.assertRaisesRegex(RuntimeError, 'ttyUSB3'):
+            oe.ftdi_tty('port:5-4.4', 1)
+
+    def test_a_port_that_re_enumerates_with_the_same_number_is_refused(self):
+        self.bus.add('5-4.4', None, vid_pid=FTDI_VID_PID, dev=53)
+        self.tty('5-4.4', 'ttyUSB3', '1.1')
+        inodes = iter([7, 7, 8, 8])
+        with mock.patch.object(oe.usb_observe, 'enumeration_id', lambda d: next(inodes)), \
+                self.assertRaisesRegex(RuntimeError, 're-enumerated while its tty was resolved'):
+            oe.ftdi_tty('port:5-4.4', 1)
+
 OFF = {'flashEncryption': 'off', 'secureBoot': 'off'}
 
 

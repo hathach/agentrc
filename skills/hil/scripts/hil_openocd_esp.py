@@ -737,25 +737,47 @@ def ftdi_node(uid: str) -> str:
     return os.path.join(USBFS_ROOT, f'{bus:03d}', f'{dev:03d}')
 
 
+def _one_tty(pattern: str, what: str, name: str) -> str:
+    """The one tty node matching the sysfs glob `pattern`, a character device under DEV_ROOT."""
+    ttys = sorted({os.path.basename(t) for t in glob.glob(pattern)})
+    if len(ttys) != 1:
+        raise RuntimeError(f'{what}: want one tty, found {ttys or "none"}')
+    tty = os.path.join(DEV_ROOT, ttys[0])
+    try:
+        is_chr = stat.S_ISCHR(os.stat(tty).st_mode)
+    except OSError as e:
+        raise RuntimeError(f'{name}: {tty}: {e}') from None
+    if not is_chr:
+        raise RuntimeError(f'{name}: {tty} is not a character device')
+    return tty
+
+
 def usj_tty(serial: str) -> str:
     """The serial device (ttyACM) of the one USJ with `serial`, found under that device's own
     interfaces in sysfs, never a by-id name: exactly one tty, a character device, and the USJ at
     the same bus-port and number after it was found. RuntimeError otherwise."""
     found = _usj(serial)
     busport = found[0]
-    ttys = sorted({os.path.basename(t) for t in glob.glob(os.path.join(usb_observe.SYS_USB_DEVICES,
-                                                                        glob.escape(busport) + ':*', 'tty', '*'))})
-    if len(ttys) != 1:
-        raise RuntimeError(f'USJ serial {serial} at {busport}: want one tty, found {ttys or "none"}')
-    tty = os.path.join(DEV_ROOT, ttys[0])
-    try:
-        is_chr = stat.S_ISCHR(os.stat(tty).st_mode)
-    except OSError as e:
-        raise RuntimeError(f'USJ serial {serial}: {tty}: {e}') from None
-    if not is_chr:
-        raise RuntimeError(f'USJ serial {serial}: {tty} is not a character device')
+    tty = _one_tty(os.path.join(usb_observe.SYS_USB_DEVICES, glob.escape(busport) + ':*', 'tty', '*'),
+                   f'USJ serial {serial} at {busport}', f'USJ serial {serial}')
     if _usj(serial) != found:
         raise RuntimeError(f'USJ serial {serial}: re-enumerated while its tty was resolved ({busport})')
+    return tty
+
+
+def ftdi_tty(uid: str, ifnum: int) -> str:
+    """The serial device (ttyUSB) of interface `ifnum` of the FTDI bridge `uid` names, by serial or
+    by port (is_port_uid), found as usj_tty finds a USJ's: a multi-port bridge's console port. A
+    port uid is checked by its enumeration as well, a port number being reusable."""
+    if type(ifnum) is not int or ifnum < 0:
+        raise RuntimeError(f'FTDI {uid}: want an interface number, got {ifnum!r}')
+    resolve = _ftdi_port if is_port_uid(uid) else _ftdi
+    found = resolve(uid)
+    busport = found[0]
+    tty = _one_tty(os.path.join(usb_observe.SYS_USB_DEVICES, f'{glob.escape(busport)}:1.{ifnum}', 'ttyUSB*'),
+                   f'FTDI {uid} interface {ifnum}', f'FTDI {uid}')
+    if resolve(uid) != found:
+        raise RuntimeError(f'FTDI {uid}: re-enumerated while its tty was resolved ({busport})')
     return tty
 
 
