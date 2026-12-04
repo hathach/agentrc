@@ -1788,10 +1788,20 @@ class PendingRecord(unittest.TestCase):
                     self.assertIn('/w/receipt.json' if judge is not oe.pending_refusal else 'not proven ended',
                                   str(judge(uid)))
         with running:
-            self.assertIn('jtag-serialless', oe.pending_refusal('port:21-1.3'), 'moved into the one record')
+            self.assertIn('ftdi-serialless', oe.pending_refusal('port:21-1.3'), 'moved into the one record')
         self.assertEqual((legacy.read(), oe.pending('port:any').read()), ([], [{'receipt': '/w/receipt.json'}]))
         with mock.patch.object(oe, 'session_state', return_value='ended'):
             self.assertEqual(oe.pending_refusal('port:any'), '')
+
+    def test_a_serial_whose_record_an_earlier_port_record_would_be_is_refused(self):
+        """CodeRabbit: a port uid's access moved the live entries of a serial-bearing FTDI named port_5-4.2."""
+        for serial in ('port_5-4.2', 'port_21-1.3'):
+            with self.subTest(serial=serial):
+                with self.assertRaisesRegex(ValueError, 'earlier version'):
+                    oe.pending(serial)
+                with self.assertRaisesRegex(ValueError, 'earlier version'):
+                    oe.pending_refusal(serial)
+        self.assertEqual(oe.pending('port_x').name, 'jtag-port_x.openocd-esp-pending.json', 'not a bus-port')
 
     def test_an_unreadable_port_record_of_an_earlier_version_refuses_until_a_note_clears_it(self):
         legacy = oe.hil_lock.PendingSessions('jtag-port_5-4.2', oe.PENDING_KIND)
@@ -1925,7 +1935,9 @@ class ReceiptKind(unittest.TestCase):
         self.assertEqual(oe.pending('60:55:F9:F9:87:15').name, 'usj-60_55_F9_F9_87_15.openocd-esp-pending.json')
         self.assertEqual(oe.pending(FTDI_SERIAL).name, 'jtag-86666369.openocd-esp-pending.json')
         for uid in ('port:any', 'port:5-4.2', 'port:21-1.3'):     # one serial-less adapter, however named
-            self.assertEqual(oe.pending(uid).name, 'jtag-serialless.openocd-esp-pending.json')
+            self.assertEqual(oe.pending(uid).name, 'ftdi-serialless.openocd-esp-pending.json')
+        self.assertEqual(oe.pending('serialless').name, 'jtag-serialless.openocd-esp-pending.json',
+                         'a serial-bearing FTDI named serialless keeps a record of its own')
         with self.assertRaises(ValueError):
             oe.pending('../x')
 

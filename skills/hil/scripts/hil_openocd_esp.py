@@ -167,20 +167,27 @@ def _admit_session(retains_lock):
 # board access here refuses while one is listed, whatever process, run dir or project asks. A
 # session is listed before its server is spawned (Session.start), so even a SIGKILL leaves it listed.
 PENDING_KIND = 'openocd-esp'
+_LEGACY_PORT = 'jtag-port_'
 
 
 def pending(serial: str):
     """hil_lock.PendingSessions of the probe with `serial`: usj-<serial>.openocd-esp-pending.json in
     BOARD_LOCK_DIR for a USJ (its MAC, hil_flash.USJ_SERIAL; ':' written '_', which a lock name
     cannot hold), jtag-<serial>.openocd-esp-pending.json for an FTDI JTAG adapter, and one
-    jtag-serialless record for every port uid: `port:any` and `port:<bus-port>` can name the same
-    serial-less adapter, so neither may miss what the other left."""
+    ftdi-serialless record, a name no serial gives, for every port uid: `port:any` and
+    `port:<bus-port>` can name the same serial-less adapter, so neither may miss what the other
+    left. A serial whose record would be an earlier version's port record (_legacy_records) is
+    ValueError: a port uid's access moves that record's entries away."""
     if not isinstance(serial, str) or not hil_flash.UID_RE.fullmatch(serial):
         raise ValueError(f'probe serial {serial!r}: want letters, digits and _ . : + -')
     if is_port_uid(serial):
-        return hil_lock.PendingSessions('jtag-serialless', PENDING_KIND)
+        return hil_lock.PendingSessions('ftdi-serialless', PENDING_KIND)
     kind = 'usj-' if hil_flash.USJ_SERIAL.fullmatch(serial) else 'jtag-'
-    return hil_lock.PendingSessions(kind + serial.replace(':', '_'), PENDING_KIND)
+    name = kind + serial.replace(':', '_')
+    if name.startswith(_LEGACY_PORT) and usb_observe.BUSPORT_RE.fullmatch(name[len(_LEGACY_PORT):]):
+        raise ValueError(f'probe serial {serial!r}: its record {name} is the name an earlier version gave a port '
+                         "uid's record, whose entries a port uid's access moves away")
+    return hil_lock.PendingSessions(name, PENDING_KIND)
 
 
 def _probe_key(serial: str) -> str:
@@ -188,11 +195,8 @@ def _probe_key(serial: str) -> str:
     return PORT_ANY if is_port_uid(serial) else serial
 
 
-_LEGACY_PORT = 'jtag-port_'
-
-
 def _legacy_records(serial: str) -> list:
-    """The records an earlier version kept per port uid, jtag-port_<bus-port>, before jtag-serialless
+    """The records an earlier version kept per port uid, jtag-port_<bus-port>, before ftdi-serialless
     (pending): `port:<bus-port>`'s own, or for PORT_ANY, which may resolve to any port, every one in
     BOARD_LOCK_DIR. OSError when that dir cannot be listed."""
     if not is_port_uid(serial):
