@@ -43,7 +43,7 @@ def condense(r):
         # A recheck's new nits, never raised: no finding, comment or count above.
         'suppressedNits': len(r.get('suppressed') or []),
         'ci': (r.get('ci') or {}).get('state'), 'hil': r.get('hil'), 'heldThreads': r.get('heldThreads', []),
-        'draft': {'inline': len(draft.get('comments', [])), 'replies': len(draft.get('replies', [])),
+        'draft': {'inline': len(draft.get('comments', [])), 'resolves': len(draft.get('resolves', [])),
                   'bodyChars': len(draft.get('body', ''))},
     }
 

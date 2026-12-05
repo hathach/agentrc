@@ -775,27 +775,29 @@ test('findings linked as one defect on an earlier review are regrouped, and coun
   assert.deepEqual(fixed.result.verdict.reasons, ['1 blocking finding(s) open'])
 })
 
-test('an incremental review rechecks earlier findings: fixed ones get a fix note, open ones keep their severity', async () => {
+test('an incremental review rechecks earlier findings: fixed ones get their thread resolved, no note; open ones keep their severity', async () => {
   const inc = { ...BASE, mode: 'incremental', scopeBase: OLD }
   const ledger = { reviews: 1, last: { head: OLD }, open: [{ id: 'pr7-f1', file: 'src/core/a.c', line: 10, severity: 'high', commentId: 901 },
     { id: 'pr7-f2', file: 'src/core/a.c', line: 30, severity: 'low', commentId: 902 }] }
   const fixed = await run(inc, { ledger, recheck: () => ({ state: 'fixed', reason: 'guarded now' }), check: pinned(inc) })
   assert.deepEqual(fixed.audits[0].diff, { base: OLD, head: H })
-  assert.deepEqual(fixed.result.draft.replies.map(r => [r.commentId, r.body]), [[901, 'Fixed in bbbbbbbbbbbb.'], [902, 'Fixed in bbbbbbbbbbbb.']])
+  assert.ok(!('replies' in fixed.result.draft), 'no fix note is drafted')
+  assert.deepEqual(fixed.result.draft.comments, [])
   assert.equal(fixed.result.verdict.event, 'APPROVE')
-  assert.doesNotMatch(fixed.result.draft.body, /Reviewed|finding\(s\)|CI: green|Hardware/, 'no count, CI-green or hardware-not-run line')
-  assert.deepEqual(fixed.result.draft.resolves, [])
+  assert.doesNotMatch(fixed.result.draft.body, /Reviewed|finding\(s\)|CI: green|Hardware|Fixed in/, 'no count, CI-green, hardware-not-run or fix line')
+  assert.deepEqual(fixed.result.draft.resolves, [{ findingId: 'pr7-f1', commentId: 901 }, { findingId: 'pr7-f2', commentId: 902 }])
   const deferred = { reviews: 1, last: { head: OLD }, open: [{ ...ledger.open[0], status: 'fixed', resolveDue: { replied: true } }, ledger.open[1]] }
   const again = await run(inc, { ledger: deferred, recheck: () => ({ state: 'fixed', reason: 'guarded now' }), check: pinned(inc) })
-  assert.deepEqual(again.result.draft.replies.map(r => r.commentId), [902], 'a due resolve with our reply on the thread needs no new note')
-  assert.deepEqual(again.result.draft.resolves, [{ findingId: 'pr7-f1', commentId: 901 }])
+  assert.deepEqual(again.result.draft.resolves, [{ findingId: 'pr7-f1', commentId: 901 }, { findingId: 'pr7-f2', commentId: 902 }],
+    'a due resolve whose fix note of ours is on the thread (an older ledger) resolves like any fixed finding')
   assert.match(again.calls.find(c => c.label === 'recheck:pr7-f1').prompt, /judge that text, not the draft/)
   const reopened = await run(inc, { ledger: deferred, recheck: () => ({ state: 'open', reason: 'back' }), check: pinned(inc) })
   assert.deepEqual(reopened.result.draft.resolves, [], 'standing again: nothing to resolve')
   const noted = { reviews: 1, last: { head: OLD }, open: [{ ...deferred.open[0], resolveDue: { replied: false } }] }
   const renote = await run(inc, { ledger: noted, recheck: () => ({ state: 'fixed', reason: 'guarded now' }), check: pinned(inc) })
-  assert.deepEqual([renote.result.draft.replies.map(r => r.commentId), renote.result.draft.resolves], [[901], []],
-    'with no reply of ours there, the note is drafted; the thread resolves once it is published')
+  assert.deepEqual(renote.result.draft.resolves, [{ findingId: 'pr7-f1', commentId: 901 }], 'with no reply of ours there, still resolved, never noted')
+  const gone = await run(inc, { ledger: noted, recheck: () => ({ state: 'na', reason: 'code removed' }), check: pinned(inc) })
+  assert.deepEqual(gone.result.draft.resolves, [], 'na with no reply of ours on the thread: nothing settles the thread')
   const held = [{ findingId: 'pr7-f3', commentId: 903, why: 'resolve unconfirmed' }]
   assert.deepEqual((await run(inc, { ledger: { ...deferred, heldThreads: held }, recheck: () => ({ state: 'fixed', reason: 'guarded now' }), check: pinned(inc) })).result.heldThreads, held)
   const unjudged = await run(inc, { ledger: deferred, recheck: () => null, check: pinned(inc) })
@@ -807,7 +809,7 @@ test('an incremental review rechecks earlier findings: fixed ones get a fix note
   const open = await run(inc, { ledger, check: pinned(inc), recheck: (p) => /pr7-f1/.test(p) ? { state: 'open', reason: 'still' } : { state: 'na', reason: 'gone' } })
   assert.equal(open.result.verdict.event, 'REQUEST_CHANGES')
   assert.deepEqual(open.result.findings.map(f => [f.id, f.severity]), [['pr7-f1', 'high'], ['pr7-f2', 'low']], 'the result keeps a carried severity')
-  assert.deepEqual(open.result.draft.replies, [])
+  assert.deepEqual(open.result.draft.resolves, [], 'na with no reply of ours resolves nothing; open stands')
   const lost = await run(inc, { ledger, check: pinned(inc), recheck: () => null })
   assert.deepEqual(lost.result.coverage.unjudged.map(u => u.id), ['pr7-f1', 'pr7-f2'])
   assert.equal(lost.result.findings.find(f => f.id === 'pr7-f1').status, 'open')
@@ -818,9 +820,10 @@ test('a finding an auto-fix repair noted gets no second fix note, and one still 
   const repaired = (repair) => ({ reviews: 1, last: { head: OLD }, open: [{ id: 'pr7-f1', file: 'src/core/a.c', line: 10, severity: 'high', why: 'overrun past the buffer end', commentId: 901, repair }] })
   const done = { head: OLD, state: 'published', resolved: true }
   const fixed = await run(inc, { ledger: repaired(done), recheck: () => ({ state: 'fixed', reason: 'guarded now' }), check: pinned(inc) })
-  assert.deepEqual([fixed.result.draft.replies, fixed.result.draft.resolves, fixed.result.draft.comments], [[], [], []])
+  assert.deepEqual([fixed.result.draft.resolves, fixed.result.draft.comments], [[{ findingId: 'pr7-f1', commentId: 901 }], []],
+    'only a resolve, which post.py finds done or holds by the repair record')
   const unsure = await run(inc, { ledger: repaired({ ...done, state: 'uncertain', resolved: false }), recheck: () => ({ state: 'fixed', reason: 'guarded now' }), check: pinned(inc) })
-  assert.deepEqual(unsure.result.draft.replies, [], 'an unconfirmed note is reconciled, never noted twice')
+  assert.ok(!('replies' in unsure.result.draft), 'an unconfirmed note is reconciled, never noted twice')
   const still = await run(inc, { ledger: repaired(done), recheck: () => ({ state: 'open', reason: 'still overruns' }), check: pinned(inc) })
   assert.deepEqual(still.result.draft.comments, [{ path: 'src/core/a.c', line: 10, finding: 0,
     body: '**high**: overrun past the buffer end\n- The repair in cccccccccccc did not fix this; its earlier thread was resolved.', firstLineUnchecked: true }],
@@ -890,12 +893,28 @@ test('pushback on our thread is judged with the replies as evidence and answered
   assert.equal(f1.status, 'withdrawn')
   assert.deepEqual(f1.disputes, [{ key: 'k1', replies: DISPUTE.replies, judgedHead: H, threadsFile: `${BASE.factsDir}/threads-${H}.json`, state: 'withdrawn', reason: 'the IRQ is masked by the caller',
     rootCommentId: 901, answer: { body: 'Agreed, the caller masks the IRQ first.', resolve: true } }])
-  assert.deepEqual(result.draft.replies, [], 'a concession is a thread answer awaiting approval, not an auto-granted fix note')
+  assert.deepEqual(result.draft.resolves, [], 'a concession is a thread answer awaiting approval, resolved only once published')
+  const due = { ...LEDGER, open: [{ ...LEDGER.open[0], status: 'fixed', resolveDue: { replied: true } }, LEDGER.open[1]] }
+  const dueConceded = await run(inc, { check: pinned(inc), ledger: due, disputes: { disputes: [DISPUTE] }, recheck })
+  assert.equal(dueConceded.result.findings.find(f => f.id === 'pr7-f1').disputes[0].answer.resolve, true)
+  assert.deepEqual(dueConceded.result.draft.resolves, [],
+    'a due resolve whose pushback is conceded waits for the drafted answer: its submit-time resolve closes the thread')
   assert.equal(result.verdict.event, 'COMMENT', 'withdrawn drops the high finding; the medium one still caps')
   const { rootCommentId, ...rootless } = DISPUTE
   const lossy = await run(inc, { check: pinned(inc), ledger: LEDGER, disputes: { disputes: [rootless] }, recheck })
   assert.equal(lossy.result.findings.find(f => f.id === 'pr7-f1').disputes[0].rootCommentId, rootCommentId,
     'a copy that dropped the root keeps the judged thread: a comment raised again would take over the finding\'s commentId')
+})
+
+test('a reply saying it is done, judged fixed, gets its thread resolved with no answer and the judged key kept', async () => {
+  const inc = { ...BASE, mode: 'incremental', scopeBase: OLD }
+  const recheck = (p) => /pr7-f1/.test(p) ? { state: 'fixed', reason: 'guarded in the new push' } : { state: 'open', reason: 'still' }
+  const { result } = await run(inc, { check: pinned(inc), ledger: LEDGER, disputes: { disputes: [DISPUTE] }, recheck })
+  const f1 = result.findings.find(f => f.id === 'pr7-f1')
+  assert.deepEqual([f1.status, f1.disputes.map(d => [d.key, d.judgedHead, d.answer])], ['fixed', [['k1', H, undefined]]],
+    'post.py resolves only while the pushback is still the one judged here')
+  assert.deepEqual(result.draft.resolves, [{ findingId: 'pr7-f1', commentId: 901 }])
+  assert.ok(!('replies' in result.draft))
 })
 
 test('upheld keeps its severity and leaves the thread open; disputed only blocks approval; a dead verifier records nothing', async () => {
@@ -1022,7 +1041,7 @@ test('a recheck with nothing left to scan runs no audit and still rechecks what 
   const { result, audits, labels } = await run(empty, { check: pinned(empty), ledger, recheck: () => ({ state: 'fixed', reason: 'gone' }) })
   assert.deepEqual([result.status, audits.length], ['reviewed', 0])
   assert.ok(labels.includes('recheck:pr7-f1'))
-  assert.deepEqual(result.draft.replies.map(r => r.commentId), [901])
+  assert.deepEqual(result.draft.resolves, [{ findingId: 'pr7-f1', commentId: 901 }])
 })
 
 // code-audit returns the verifier's grade, the scanner's only a guess (code_audit_harness.mjs): that grade is the one read.

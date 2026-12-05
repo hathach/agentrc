@@ -576,14 +576,15 @@ const comments = [...items.map((x, i) => {
     // Off the diff its first line drops the repair line and any qualification below, which no check weighs.
     firstLineUnchecked: true }
 })]
-// A due resolve whose reply is on the thread is only resolved once reconfirmed; one with no reply of ours there
-// (replied: false) gets the fix note, and the thread resolves once that is published.
-const settledAway = (i) => rechecked[i] && ['fixed', 'na', 'withdrawn'].includes(carriedOut[i].status)
-// A repair note of any state is the fix note: an unconfirmed one is reconciled, never noted twice.
-const noteDue = (f, i) => carriedOut[i].status === 'fixed' && !(f.resolveDue && f.resolveDue.replied) && !f.repair
-const fixedReplies = carried.filter((f, i) => noteDue(f, i) && Number.isInteger(f.commentId))
-  .map(f => ({ commentId: f.commentId, findingId: f.id, body: `Fixed in ${head.slice(0, 12)}.` }))
-const resolves = carried.filter((f, i) => f.resolveDue && f.resolveDue.replied && settledAway(i) && Number.isInteger(f.commentId))
+// post.py resolves our thread as it posts the draft, with no reply of ours: a finding this recheck verified fixed, and
+// a due resolve (ledger.py's resolve_due) whose reply of ours is on the thread, reconfirmed settled. A discussion's
+// draft is never posted (ledger.py save merges only its findings), so a finding it judges fixed stays due. A finding
+// this recheck answers (a conceded or upheld pushback) is left to that answer: a concession resolves its thread only
+// once the human submits it, never at post time while it is still private.
+const answered = (i) => (carriedOut[i].disputes || []).some(d => d.answer)
+const settledAway = (i) => rechecked[i] && ['fixed', 'na', 'withdrawn'].includes(carriedOut[i].status) && !answered(i)
+const resolves = carried.filter((f, i) => Number.isInteger(f.commentId) && settledAway(i) &&
+  (carriedOut[i].status === 'fixed' || (f.resolveDue && f.resolveDue.replied)))
   .map(f => ({ findingId: f.id, commentId: f.commentId }))
 
 const row = (cells) => `| ${cells.join(' | ')} |`
@@ -619,7 +620,7 @@ return {
   suppressed: suppressed.map(({ file, line, dimension, severity, why }) => ({ file, line, dimension, severity, why, reason: 'recheck-nit' })),
   ci, hil,
   heldThreads: prior.heldThreads || [],
-  draft: { event, body: lines.join('\n'), comments, replies: fixedReplies, resolves },
+  draft: { event, body: lines.join('\n'), comments, resolves },
 }
 
 // seal.fnv1a: 32-bit FNV-1a over code points.
