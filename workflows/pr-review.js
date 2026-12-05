@@ -601,10 +601,16 @@ if (disputed) lines.push(`Disputed, waiting for a maintainer: ${disputedAt.join(
 if (confirmedClaims.length) lines.push('Confirmed from other reviewers:', ...confirmedClaims.map(c => `- @${c.author} ${c.url ? `[comment](${c.url})` : c.path ? `on ${where(c.path, c.line)}` : `comment ${c.commentId}`}, ` +
   `point ${c.claimId.split('#')[1]}${ourGrade.has(c) ? `; our grade **${ourGrade.get(c).severity}**` : ''}`), '')
 const FAILED_SHOWN = 10
-const failedChecks = Array.isArray(ci.failed) ? ci.failed.filter(c => c && typeof c.name === 'string' && c.name) : []
+// A check's name and link come from CI, not from us: the name keeps to one line (a blank line in it would start a paragraph
+// of its own) with its brackets escaped, and the link's parentheses, angle brackets, backslashes, whitespace and control
+// characters are percent-encoded, so none of them can end the link early and add text or links to the body.
+const checkName = (c) => c && typeof c.name === 'string' ? c.name.replace(/\s+/g, ' ').trim() : ''
+const failedChecks = Array.isArray(ci.failed) ? ci.failed.filter(c => checkName(c)) : []
+const linkDest = (link) => link.replace(/[\s()<>\\\x00-\x1f\x7f]/g, ch => ch.charCodeAt(0) < 0x80
+  ? `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}` : encodeURIComponent(ch))
 const checkLine = (c) => {
-  const name = c.name.replace(/[\\[\]]/g, '\\$&')
-  return `- ${typeof c.link === 'string' && /^https:\/\//.test(c.link) ? `[${name}](${c.link})` : name}`
+  const name = checkName(c).replace(/[\\[\]]/g, '\\$&')
+  return `- ${typeof c.link === 'string' && /^https:\/\//.test(c.link) ? `[${name}](${linkDest(c.link)})` : name}`
 }
 if (failedChecks.length) lines.push('Failing checks:', ...failedChecks.slice(0, FAILED_SHOWN).map(checkLine),
   ...(failedChecks.length > FAILED_SHOWN ? [`- and ${failedChecks.length - FAILED_SHOWN} more`] : []), '')
