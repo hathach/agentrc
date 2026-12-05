@@ -1678,6 +1678,24 @@ class ProbeNodes(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'found none'):   # no udev record: sysfs is raw, never normalized
             location('ABCDEFGHIJ/K')
 
+    def test_stlink_location_confirms_a_direct_udev_match_on_the_raw_serial(self):
+        # a uid equal to the udev record still names only the probe whose raw serial is that uid
+        raw = {'9-1.2': 'ABCDEFGHIJ/K', '9-1.3': 'ABCDEFGHIJ_K'}
+        devs = [{'busport': bp, 'dir': f'/sys/{bp}', 'ino': 1, 'busnum': 9, 'devnum': n}
+                for n, bp in enumerate(raw, 2)]
+        self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: 'ABCDEFGHIJ_K'))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs',
+                                            lambda p, *a: raw[os.path.basename(os.path.dirname(p))]))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
+        uid = 'ABCDEFGHIJ_K'
+        flasher = {'name': 'openocd', 'uid': uid, 'args': '-f interface/stlink.cfg'}
+        self.assertEqual(hf._usb_location(flasher, uid), ['-c', 'adapter usb location 9-1.3'])
+        del devs[1]                                             # only the '/' probe left
+        with self.assertRaisesRegex(RuntimeError, 'found none'):
+            hf._usb_location(flasher, uid)
+
 
 class ProbeUsersLive(unittest.TestCase):
     """probe_users over the real /proc, with real processes."""

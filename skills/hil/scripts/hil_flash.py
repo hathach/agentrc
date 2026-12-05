@@ -1098,8 +1098,8 @@ def _serial_devices(uid: str, filters: list, match) -> tuple:
     """([usb_devices entry], [bus-port]): the enumerated devices under `filters` whose serial
     `match(uid, serial)` accepts, read from udev's record, else the bounded `serial` read, and those
     whose serial could not be read. A device without a serial string is neither. A udev serial that
-    `_stlink_serial_match` takes only as an alternate or normalized form is confirmed on the raw `serial`,
-    which only openocd's own compare judges: usb_id's normalization is lossy ('A/B' and 'A_B' both record 'A_B')."""
+    `_stlink_serial_match` takes, even one equal to `uid`, is confirmed on the raw `serial`, which only
+    openocd's own compare judges: usb_id's normalization is lossy ('A/B' and 'A_B' both record 'A_B')."""
     raw_match = _stlink_raw_serial_match if match is _stlink_serial_match else match
     found, unknown = [], []
     for f in filters:
@@ -1111,7 +1111,7 @@ def _serial_devices(uid: str, filters: list, match) -> tuple:
             sn = usb_observe.udev_serial(bus, num)
             if sn is None and not os.path.lexists(attr):
                 continue                # no serial string: not a probe a roster names by one
-            if sn is None or (match is not raw_match and uid != sn and match(uid, sn)):
+            if sn is None or (match is not raw_match and match(uid, sn)):
                 sn = usb_observe.read_sysfs(attr)
             if sn is None or usb_observe.enumeration_id(dev['dir']) != dev['ino']:
                 unknown.append(dev['busport'])
