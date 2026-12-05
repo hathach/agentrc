@@ -716,9 +716,11 @@ def convoy_safe(flasher: dict) -> bool:
     * openocd over interface/jlink.cfg -- libjaylink opens SEGGER devices only (below).
     * openocd_esp -- openocd-esp32 opens only its cfg's ids: 0403:6010/6014 on an FTDI route,
       303a:1001 on a USJ route, whose revive opens every 303a:1001 (below). The wedge this gate
-      guards against is a testusb ioctl on a usbtest-bound node, and usbtest binds only its
-      static id table (hil_usbtest: no new_id since 6.12.108), which has neither id, so the USJ
-      or an app reusing Espressif's default 303a:1001 is never the wedged node.
+      guards against is a testusb ioctl on a usbtest-bound node. usbtest binds by its static id
+      table (hil_usbtest: no new_id since 6.12.108), which has neither id, and by its GENERIC
+      `vendor`/`product` module params only when set; the rig loads it with neither (setup.sh,
+      hil_root.py modprobe), so while they stay unset the USJ or an app reusing Espressif's
+      default 303a:1001 is never the wedged node.
     * openocd over interface/stlink.cfg or interface/ti-icdi.cfg -- discovery is VID/PID
       filtered by the cfg's own `adapter usb vid_pid` (below).
     * pyocd with one `vid_pid` pair -- run_pyocd.py makes pyusb drop every other device
