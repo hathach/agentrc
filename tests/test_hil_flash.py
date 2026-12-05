@@ -1568,7 +1568,7 @@ class ProbeNodes(unittest.TestCase):
         sysfs = {str(root / '1-1' / 'serial'): '000681295394'}
         self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
         self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, dev: None))
-        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a: sysfs.get(p)))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a, **k: sysfs.get(p)))
         self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
         self.assertEqual(hf._probe_nodes('681295394', [{'vid': '1366'}]), {'/dev/bus/usb/001/002'})
         with self.assertRaisesRegex(hf.ProbeCheckInconclusive, r'serial of 1-3 is unreadable'):
@@ -1584,7 +1584,7 @@ class ProbeNodes(unittest.TestCase):
             serials[num] = sn
         self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
         self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: serials[num]))
-        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a: self.fail(p)))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a, **k: self.fail(p)))
         self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
         dev('9-1.3', 'A76D8F062C2A', 4)
         dev('9-1.4', 'BC4954081051', 5)
@@ -1616,7 +1616,7 @@ class ProbeNodes(unittest.TestCase):
         self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
         self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
         self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: None))
-        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a: sysfs.get(p)))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a, **k: sysfs.get(p)))
         self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
 
         def location(uid, cfg='interface/stlink.cfg'):
@@ -1631,6 +1631,25 @@ class ProbeNodes(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'found 9-1.3, 9-1.4'):
             location(uid)
 
+    def test_stlink_location_takes_an_alternate_serial_with_edge_whitespace_and_a_cr(self):
+        # every code unit kept: the kernel adds only sysfs_emit's '\n', and a 0x0D is no line end
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        devs = []
+        for busport, units in (('9-1.3', b' \xa7\rABCDEFGH '), ('9-1.4', b'\t\xa7\rABCDEFGH\n')):
+            (root / busport).mkdir()
+            (root / busport / 'serial').write_bytes((units.decode('latin-1') + '\n').encode())
+            devs.append({'busport': busport, 'dir': str(root / busport), 'ino': 1, 'busnum': 9,
+                         'devnum': len(devs) + 2})
+        self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: None))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
+        for units, busport in ((b' \xa7\rABCDEFGH ', '9-1.3'), (b'\t\xa7\rABCDEFGH\n', '9-1.4')):
+            uid = units.hex().upper()
+            with self.subTest(busport):
+                self.assertEqual(hf._usb_location({'name': 'openocd', 'uid': uid, 'args': '-f interface/stlink.cfg'},
+                                                  uid), ['-c', f'adapter usb location {busport}'])
+
     def test_stlink_location_takes_a_usb_id_normalized_alternate_serial(self):
         # a printable raw serial keeps a udev record, which usb_id normalized: '/' to '_', a space run to one '_'
         uid = b'ST/LK  V2\\x1'.hex().upper()
@@ -1638,7 +1657,7 @@ class ProbeNodes(unittest.TestCase):
         self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
         self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
         self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: 'ST_LK_V2\\x1'))
-        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a: 'ST/LK  V2\\x1'))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a, **k: 'ST/LK  V2\\x1'))
         self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
 
         def location(uid):
@@ -1660,7 +1679,7 @@ class ProbeNodes(unittest.TestCase):
         self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
         self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: 'ABCDEFGHIJ_K'))
         self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs',
-                                            lambda p, *a: raw[os.path.basename(os.path.dirname(p))]))
+                                            lambda p, *a, **k: raw[os.path.basename(os.path.dirname(p))]))
         self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
 
         def location(sn):
@@ -1687,7 +1706,7 @@ class ProbeNodes(unittest.TestCase):
         self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
         self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: 'ABCDEFGHIJ_K'))
         self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs',
-                                            lambda p, *a: raw[os.path.basename(os.path.dirname(p))]))
+                                            lambda p, *a, **k: raw[os.path.basename(os.path.dirname(p))]))
         self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
         uid = 'ABCDEFGHIJ_K'
         flasher = {'name': 'openocd', 'uid': uid, 'args': '-f interface/stlink.cfg'}

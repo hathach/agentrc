@@ -91,8 +91,9 @@ def path_stranded(path: str) -> bool:
 
 def _read(key: str, r: _Reader, path: str) -> None:
     try:
-        with open(path) as f:
-            value = f.read().strip()
+        # untranslated: a serial's code units may include a 0x0D, which universal newlines rewrites
+        with open(path, encoding='utf-8', newline='') as f:
+            value = f.read()
     except (OSError, ValueError):
         value = None
     with _strand_lock:
@@ -111,8 +112,10 @@ def _read(key: str, r: _Reader, path: str) -> None:
                     del _spelling[spelling]
 
 
-def read_sysfs(path: str, timeout: float = SYSFS_READ_GRACE) -> str | None:
-    """A sysfs attribute's value, or None when it did not answer.
+def read_sysfs(path: str, timeout: float = SYSFS_READ_GRACE, raw: bool = False) -> str | None:
+    """A sysfs attribute's value, stripped, or None when it did not answer. `raw` keeps every
+    character the kernel served but the one '\\n' usb_string_attr's sysfs_emit appends (v6.12
+    sysfs.c), for a serial whose own code units start or end with whitespace.
 
     BOUNDED BY DEFAULT, and it has to be. `serial` is served by usb_string_attr, which
     takes usb_lock_device_interruptible (v6.12.96 sysfs.c:141-143) -- the same lock a
@@ -158,7 +161,7 @@ def read_sysfs(path: str, timeout: float = SYSFS_READ_GRACE) -> str | None:
     if mine:
         threading.Thread(target=_read, args=(key, r, path), daemon=True).start()
     if r.done.wait(timeout):
-        return r.value
+        return _value(r.value, raw)
     if r.ino is None:
         # the pre-read stat lost a race the open then won -- the node was replaced
         # between them. Re-stat now: the reader is blocked on whatever node exists,
@@ -170,7 +173,7 @@ def read_sysfs(path: str, timeout: float = SYSFS_READ_GRACE) -> str | None:
             ino = None
     with _strand_lock:
         if r.done.is_set():
-            return r.value                    # finished between the wait and the lock
+            return _value(r.value, raw)       # finished between the wait and the lock
         if r.ino is None:
             r.ino = ino
         if _inflight.get(key) is r:
@@ -178,6 +181,12 @@ def read_sysfs(path: str, timeout: float = SYSFS_READ_GRACE) -> str | None:
             if r.ino is not None:
                 _stranded[key] = r
     return None
+
+
+def _value(text: str | None, raw: bool) -> str | None:
+    if text is None:
+        return None
+    return text.removesuffix('\n') if raw else text.strip()
 
 
 def _free_attr(d: str, name: str) -> str | None:
