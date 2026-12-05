@@ -21,6 +21,13 @@ SYSFS_READ_GRACE = 2.0        # default bound on one attribute read; see read_sy
 
 # a device's bus-port as sysfs names it (5-3.4); `$` still lets .match() accept one trailing newline
 BUSPORT_RE = re.compile(r'^[0-9]+-[0-9]+(\.[0-9]+)*$')
+# openocd's `adapter usb location`: adapter.c:324-331 warns about one of 16 characters and truncates a longer one
+USB_LOCATION_MAX = 15
+
+
+def usb_location_ok(busport: str) -> bool:
+    """Whether `busport` is a bus-port openocd's `adapter usb location` can match."""
+    return bool(BUSPORT_RE.fullmatch(busport)) and len(busport) <= USB_LOCATION_MAX
 
 # a flasher's `vid_pid`, openocd's `adapter usb vid_pid`: one or more complete "0xVVVV 0xPPPP" pairs (hil_flash)
 VID_PID_RE = re.compile(r'0x[0-9a-fA-F]{4}[ \t]+0x[0-9a-fA-F]{4}([ \t]+0x[0-9a-fA-F]{4}[ \t]+0x[0-9a-fA-F]{4})*')
@@ -84,8 +91,9 @@ def path_stranded(path: str) -> bool:
 
 def _read(key: str, r: _Reader, path: str) -> None:
     try:
-        with open(path) as f:
-            value = f.read().strip()
+        # untranslated: a serial's code units may include a 0x0D, which universal newlines rewrites
+        with open(path, encoding='utf-8', newline='') as f:
+            value = f.read()
     except (OSError, ValueError):
         value = None
     with _strand_lock:
@@ -104,8 +112,10 @@ def _read(key: str, r: _Reader, path: str) -> None:
                     del _spelling[spelling]
 
 
-def read_sysfs(path: str, timeout: float = SYSFS_READ_GRACE) -> str | None:
-    """A sysfs attribute's value, or None when it did not answer.
+def read_sysfs(path: str, timeout: float = SYSFS_READ_GRACE, raw: bool = False) -> str | None:
+    """A sysfs attribute's value, stripped, or None when it did not answer. `raw` keeps every
+    character the kernel served but the one '\\n' usb_string_attr's sysfs_emit appends (v6.12
+    sysfs.c), for a serial whose own code units start or end with whitespace.
 
     BOUNDED BY DEFAULT, and it has to be. `serial` is served by usb_string_attr, which
     takes usb_lock_device_interruptible (v6.12.96 sysfs.c:141-143) -- the same lock a
@@ -151,7 +161,7 @@ def read_sysfs(path: str, timeout: float = SYSFS_READ_GRACE) -> str | None:
     if mine:
         threading.Thread(target=_read, args=(key, r, path), daemon=True).start()
     if r.done.wait(timeout):
-        return r.value
+        return _value(r.value, raw)
     if r.ino is None:
         # the pre-read stat lost a race the open then won -- the node was replaced
         # between them. Re-stat now: the reader is blocked on whatever node exists,
@@ -163,7 +173,7 @@ def read_sysfs(path: str, timeout: float = SYSFS_READ_GRACE) -> str | None:
             ino = None
     with _strand_lock:
         if r.done.is_set():
-            return r.value                    # finished between the wait and the lock
+            return _value(r.value, raw)       # finished between the wait and the lock
         if r.ino is None:
             r.ino = ino
         if _inflight.get(key) is r:
@@ -171,6 +181,12 @@ def read_sysfs(path: str, timeout: float = SYSFS_READ_GRACE) -> str | None:
             if r.ino is not None:
                 _stranded[key] = r
     return None
+
+
+def _value(text: str | None, raw: bool) -> str | None:
+    if text is None:
+        return None
+    return text.removesuffix('\n') if raw else text.strip()
 
 
 def _free_attr(d: str, name: str) -> str | None:

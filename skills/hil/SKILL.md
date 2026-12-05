@@ -301,7 +301,11 @@ recovery stay the contract's. Linux only.
   as the words a shell would split them into, never expanded), and optionally
   `vid_pid` (openocd's complete `0xVVVV 0xPPPP` pairs; pyocd requires exactly
   one) and `verify`. A malformed `vid_pid` raises `ValueError` before the tool
-  runs. Every call takes an explicit `timeout`; `run=` injects the caller's
+  runs. openocd over stlink, ti-icdi or WCH-Link (`target/wch-riscv.cfg`)
+  also gets its probe's `adapter usb location`, found from `uid`, so it opens
+  no other probe of its kind; `adapter serial` still checks the one it opens.
+  A `uid` that matches no device or several raises `RuntimeError` before the
+  tool runs. Every call takes an explicit `timeout`; `run=` injects the caller's
   runner, by default `scripts/hil_process.py`'s `run_cmd`. Every command is an
   argv list, never a shell string: a runner is called as `run(argv,
   timeout=...)`, and for esptool `run(argv, cwd=..., env=..., timeout=...)`,
@@ -370,14 +374,20 @@ recovery stay the contract's. Linux only.
   `-f board/esp32s2-kaluga-1.cfg`), `uid` the FTDI adapter's serial, pinned by
   bus-port as a USJ is (`ftdi_location`); an adapter with no serial string
   (iSerialNumber 0, as on the Kaluga, whose FT2232 has no EEPROM fitted) is
-  named `port:<bus-port>` instead (`is_port_uid`), for fixed wiring only: that
-  port must hold a serial-less FTDI, the session gets no `adapter serial`, and
+  named `port:<bus-port>` instead (`is_port_uid`), for fixed wiring only, or
+  `port:any`, the host's only serial-less FTDI wherever it is plugged (none,
+  several or one that cannot be ruled out refuses): that port must hold a
+  serial-less FTDI, the session gets no `adapter serial`, and
   it programs nothing if the adapter re-enumerated by init (its cleanup still
   resets whatever target answers there). Such an adapter never blocks a lookup
   by serial. Its probe-busy node is the adapter's (`ftdi_node`) and its pending
-  record `jtag-<uid>`. It is never
-  convoy-safe. A USJ route's caller hard-resets the chip out of its ROM loader
-  first and needs no wait of its own (`BOOT_SETTLE`). A command whose log shows a failed target event hook
+  record `jtag-<uid>`, `ftdi-serialless` for a port uid (an earlier version's
+  `jtag-port_<bus-port>` records are moved into it first; `port:any` takes
+  every one, so a serial `port_<bus-port>` is refused). Only the FTDI route
+  is convoy-safe: openocd-esp32 opens only the FTDI ids there, while a USJ
+  route's revive opens every 303a:1001, which a wedged app on Espressif's
+  default ids or another USJ may be. A USJ route's caller
+  hard-resets the chip out of its ROM loader first and needs no wait of its own (`BOOT_SETTLE`). A command whose log shows a failed target event hook
   fails although openocd answers success. A flash takes the caller's ordered
   segments (sector-aligned offset, raw binary file, size, optionally its
   `sha256`), verifies each and reads every one back;

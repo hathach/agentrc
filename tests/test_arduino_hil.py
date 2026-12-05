@@ -257,7 +257,8 @@ class Base(unittest.TestCase):
         self.A = argparse.Namespace(lock=self.lock, flash=mock.Mock(), process=mock.Mock(), report=mock.Mock(),
                                     usb=mock.Mock(), esp=mock.Mock(), root=self.agentrc['root'])
         self.A.usb.BUSPORT_RE = re.compile(r'^[0-9]+-[0-9]+(\.[0-9]+)*$')   # agentrc usb_observe's
-        self.A.esp.return_value = mock.Mock(USB_LOCATION_MAX=15, USJ_VID_PID=('303a', '1001'))   # hil_openocd_esp's
+        self.A.usb.usb_location_ok = lambda bp: bool(self.A.usb.BUSPORT_RE.fullmatch(bp)) and len(bp) <= 15
+        self.A.esp.return_value = mock.Mock(USJ_VID_PID=('303a', '1001'))   # hil_openocd_esp's
         self.A.flash.probe_users.return_value = []
         for target, name, value in ((H, 'P', self.HP), (H.B, 'P', self.BP), (H, 'A', self.A)):
             self.patch(target, name, value)

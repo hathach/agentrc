@@ -106,6 +106,12 @@ class BoundedRead(unittest.TestCase):
         self.assertEqual(uo._live[uo._key(self.fifo)], uo._PATH_STRAND_MAX,
                          'a flapping device kept stranding past its per-path cap')
 
+    def test_raw_keeps_all_but_the_kernels_newline(self):
+        serial = Path(self.td.name) / 'serial2'
+        serial.write_bytes(' \xa7\rAB \n\n'.encode())             # a serial ending in 0x0A, then sysfs_emit's
+        self.assertEqual(uo.read_sysfs(str(serial), timeout=1, raw=True), ' \xa7\rAB \n')
+        self.assertEqual(uo.read_sysfs(str(serial), timeout=1), '\xa7\rAB')
+
     def test_a_value_that_arrived_at_the_deadline_is_not_a_strand(self):
         """`out` is checked BEFORE is_alive(): a reader can deposit its value and still be
         alive for a moment after join() returns. Counting that as a strand blacklists a

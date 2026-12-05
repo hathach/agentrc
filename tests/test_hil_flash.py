@@ -177,13 +177,35 @@ def rp2350_halt_first_delta(case, observed):
     return map_calls(observed, rewrite)
 
 
+# _probe_busport's answer for every probe in these tests; one that needs another patches its own
+FAKE_LOCATION = '9-1.3'
+probe_busport = hf._probe_busport   # the real one, for its own test
+
+
+def usb_location_delta(case, observed):
+    """openocd over a driver that compares `adapter usb location` before opening a device is given
+    its probe's, ahead of the roster args."""
+    f = case['flasher']
+    if f['name'].lower() != 'openocd' or not any(cfg in f['args'] for cfg in hf.OPENOCD_LOCATION_CFGS):
+        return observed
+
+    def rewrite(call):
+        head, sep, tail = call['cmd'].partition(' -f ')
+        assert sep, call['cmd']
+        return {**call, 'cmd': f'{head} -c "adapter usb location {FAKE_LOCATION}"{sep}{tail}'}
+    return map_calls(observed, rewrite)
+
+
 def deltas(case, observed):
-    return argv_delta(case, rp2350_halt_first_delta(case, esptool_no_color_delta(
-        case, jlink_flash_script_delta(case, jlink_command_file_delta(case, observed)))))
+    return argv_delta(case, usb_location_delta(case, rp2350_halt_first_delta(case, esptool_no_color_delta(
+        case, jlink_flash_script_delta(case, jlink_command_file_delta(case, observed))))))
 
 
 def setUpModule():
     guard_survivors(__name__)
+    patcher = mock.patch.object(hf, '_probe_busport', return_value=FAKE_LOCATION)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class Golden(unittest.TestCase):
@@ -1546,13 +1568,152 @@ class ProbeNodes(unittest.TestCase):
         sysfs = {str(root / '1-1' / 'serial'): '000681295394'}
         self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
         self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, dev: None))
-        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a: sysfs.get(p)))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a, **k: sysfs.get(p)))
         self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
         self.assertEqual(hf._probe_nodes('681295394', [{'vid': '1366'}]), {'/dev/bus/usb/001/002'})
         with self.assertRaisesRegex(hf.ProbeCheckInconclusive, r'serial of 1-3 is unreadable'):
             hf._probe_nodes('424242', [{'vid': '1366'}])
         del devs[2]
         self.assertEqual(hf._probe_nodes('424242', [{'vid': '1366'}]), set())   # absent; 1-2 has no serial
+
+    def test_probe_busport_is_the_one_exact_match_openocd_can_locate(self):
+        devs, serials = [], {}
+
+        def dev(busport, sn, num):
+            devs.append({'busport': busport, 'dir': f'/sys/{busport}', 'ino': 1, 'busnum': 9, 'devnum': num})
+            serials[num] = sn
+        self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: serials[num]))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a, **k: self.fail(p)))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
+        dev('9-1.3', 'A76D8F062C2A', 4)
+        dev('9-1.4', 'BC4954081051', 5)
+        self.assertEqual(probe_busport('A76D8F062C2A', [{}]), '9-1.3')     # from udev, no sysfs read
+        for uid, msg in (('a76d8f062c2a', 'found none'), ('S2', 'found none')):
+            with self.subTest(uid), self.assertRaisesRegex(RuntimeError, msg):
+                probe_busport(uid, [{}])                                   # openocd compares exactly
+        self.assertEqual(probe_busport('A76D8F062C2A', [{}, {}]), '9-1.3')     # a repeated vid_pid pair
+        dev('9-1.5', 'BC4954081051', 6)
+        with self.assertRaisesRegex(RuntimeError, 'found 9-1.4, 9-1.5'):
+            probe_busport('BC4954081051', [{}])
+        dev('21-1.3.4.2.1.1.7', 'LONG', 7)
+        with self.assertRaisesRegex(RuntimeError, 'not a location openocd can match'):
+            probe_busport('LONG', [{}])
+
+    def test_stlink_location_takes_openocds_alternate_serial(self):
+        uid = '57FF72067265575742132067'
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        devs, sysfs = [], {}
+
+        def dev(busport, sn):
+            (root / busport).mkdir()
+            (root / busport / 'serial').write_text('')
+            sysfs[str(root / busport / 'serial')] = sn
+            devs.append({'busport': busport, 'dir': str(root / busport), 'ino': 1, 'busnum': 9,
+                         'devnum': len(devs) + 2})
+        # an old ST-LINK/V2 (0483:3748) reporting its serial raw: usb_id drops it, sysfs has the code units
+        dev('9-1.3', ''.join(map(chr, bytes.fromhex(uid))))
+        self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: None))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a, **k: sysfs.get(p)))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
+
+        def location(uid, cfg='interface/stlink.cfg'):
+            return hf._usb_location({'name': 'openocd', 'uid': uid, 'args': f'-f {cfg} -f target/x.cfg'}, uid)
+        self.assertEqual(location(uid), ['-c', 'adapter usb location 9-1.3'])
+        for other, cfg in ((uid, 'interface/ti-icdi.cfg'),                # ti-icdi has no alternate serial
+                           ('57FF72067265575742132068', 'interface/stlink.cfg'),
+                           (uid.lower(), 'interface/stlink.cfg')):        # openocd prints it %02X
+            with self.subTest(other=other, cfg=cfg), self.assertRaisesRegex(RuntimeError, 'found none'):
+                location(other, cfg)
+        dev('9-1.4', uid)
+        with self.assertRaisesRegex(RuntimeError, 'found 9-1.3, 9-1.4'):
+            location(uid)
+
+    def test_stlink_location_takes_an_alternate_serial_with_edge_whitespace_and_a_cr(self):
+        # every code unit kept: the kernel adds only sysfs_emit's '\n', and a 0x0D is no line end
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        devs = []
+        for busport, units in (('9-1.3', b' \xa7\rABCDEFGH '), ('9-1.4', b'\t\xa7\rABCDEFGH\n')):
+            (root / busport).mkdir()
+            (root / busport / 'serial').write_bytes((units.decode('latin-1') + '\n').encode())
+            devs.append({'busport': busport, 'dir': str(root / busport), 'ino': 1, 'busnum': 9,
+                         'devnum': len(devs) + 2})
+        self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: None))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
+        for units, busport in ((b' \xa7\rABCDEFGH ', '9-1.3'), (b'\t\xa7\rABCDEFGH\n', '9-1.4')):
+            uid = units.hex().upper()
+            with self.subTest(busport):
+                self.assertEqual(hf._usb_location({'name': 'openocd', 'uid': uid, 'args': '-f interface/stlink.cfg'},
+                                                  uid), ['-c', f'adapter usb location {busport}'])
+
+    def test_stlink_location_takes_a_usb_id_normalized_alternate_serial(self):
+        # a printable raw serial keeps a udev record, which usb_id normalized: '/' to '_', a space run to one '_'
+        uid = b'ST/LK  V2\\x1'.hex().upper()
+        devs = [{'busport': '9-1.3', 'dir': '/nonexistent/9-1.3', 'ino': 1, 'busnum': 9, 'devnum': 2}]
+        self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: 'ST_LK_V2\\x1'))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a, **k: 'ST/LK  V2\\x1'))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
+
+        def location(uid):
+            return hf._usb_location({'name': 'openocd', 'uid': uid, 'args': '-f interface/stlink.cfg'}, uid)
+        self.assertEqual(location(uid), ['-c', 'adapter usb location 9-1.3'])
+        for raw in (b'ST,LK  V2\\x1',          # usb_id drops a serial with a ','
+                    b'ST/LK  V2\\x2', b'ST/LK  V2\\x1'.lower()):
+            with self.subTest(raw=raw), self.assertRaisesRegex(RuntimeError, 'found none'):
+                location(raw.hex().upper())
+        self.assertEqual(hf._usb_id_serial(' a\tb~ '), None)  # a control byte
+        self.assertEqual(hf._usb_id_serial('  a  b#+-.:=@_~\\x\\y  '), 'a_b#+-.:=@__\\x_y')
+
+    def test_stlink_location_confirms_a_normalized_udev_match_on_the_raw_serial(self):
+        # usb_id records 'ABCDEFGHIJ_K' for both raw serials; openocd matches the raw one
+        raw = {'9-1.2': 'ABCDEFGHIJ/K', '9-1.3': 'ABCDEFGHIJ_K', '9-1.4': None}
+        devs = [{'busport': bp, 'dir': f'/sys/{bp}', 'ino': 1, 'busnum': 9, 'devnum': n}
+                for n, bp in enumerate(raw, 2)]
+        self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: 'ABCDEFGHIJ_K'))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs',
+                                            lambda p, *a, **k: raw[os.path.basename(os.path.dirname(p))]))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
+
+        def location(sn):
+            uid = sn.encode().hex().upper()
+            return hf._usb_location({'name': 'openocd', 'uid': uid, 'args': '-f interface/stlink.cfg'}, uid)
+        for bp in ('9-1.2', '9-1.3'):
+            with self.subTest(bp):
+                self.assertEqual(location(raw[bp]), ['-c', f'adapter usb location {bp}'])
+        del devs[1]                                             # only the '/' probe and the unreadable one left
+        with self.assertRaisesRegex(RuntimeError, r'found none; serial unreadable at 9-1\.4'):
+            location('ABCDEFGHIJ_K')
+        devs[:] = [{**devs[0], 'busport': '9-1.3', 'dir': '/sys/9-1.3'}]
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: None))
+        self.enterContext(mock.patch.object(hf.os.path, 'lexists', lambda p: True))
+        with self.assertRaisesRegex(RuntimeError, 'found none'):   # no udev record: sysfs is raw, never normalized
+            location('ABCDEFGHIJ/K')
+
+    def test_stlink_location_confirms_a_direct_udev_match_on_the_raw_serial(self):
+        # a uid equal to the udev record still names only the probe whose raw serial is that uid
+        raw = {'9-1.2': 'ABCDEFGHIJ/K', '9-1.3': 'ABCDEFGHIJ_K'}
+        devs = [{'busport': bp, 'dir': f'/sys/{bp}', 'ino': 1, 'busnum': 9, 'devnum': n}
+                for n, bp in enumerate(raw, 2)]
+        self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: 'ABCDEFGHIJ_K'))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs',
+                                            lambda p, *a, **k: raw[os.path.basename(os.path.dirname(p))]))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
+        uid = 'ABCDEFGHIJ_K'
+        flasher = {'name': 'openocd', 'uid': uid, 'args': '-f interface/stlink.cfg'}
+        self.assertEqual(hf._usb_location(flasher, uid), ['-c', 'adapter usb location 9-1.3'])
+        del devs[1]                                             # only the '/' probe left
+        with self.assertRaisesRegex(RuntimeError, 'found none'):
+            hf._usb_location(flasher, uid)
 
 
 class ProbeUsersLive(unittest.TestCase):
@@ -1803,6 +1964,46 @@ class Openocd(unittest.TestCase):
             hf.run_openocd_commands({**rp2040, 'vid_pid': '0x1a86'}, ['halt'], timeout=7, workdir=d,
                                     run=lambda *a, **k: launches.append(a))
         self.assertEqual((launches, os.listdir(d)), ([], []))
+
+    def test_a_driver_that_compares_location_before_opening_gets_the_probes(self):
+        for args, extra, filters, match in (
+                ('-f target/wch-riscv.cfg', {'vid_pid': '0x1a86 0x8010'}, [{'vid_pid': ('1a86', '8010')}], str.__eq__),
+                ('-f interface/stlink.cfg -f target/x.cfg', {}, [{'vid': '0483'}], hf._stlink_serial_match),
+                ('-f interface/ti-icdi.cfg -f target/x.cfg', {}, [{'vid': '1cbe'}], str.__eq__)):
+            with self.subTest(args), mock.patch.object(hf, '_probe_busport', return_value=FAKE_LOCATION) as lookup:
+                cmd = hf.openocd_cmd_base({'name': 'openocd', 'uid': 'S1', 'args': args, **extra})
+                lookup.assert_called_once_with('S1', filters, match)
+                at = cmd.index(f'adapter usb location {FAKE_LOCATION}')
+                self.assertEqual((cmd[at - 1], cmd[at + 1]), ('-c', '-f'))
+                self.assertIn('adapter serial S1', cmd[:at])
+
+    def test_jlink_and_cmsis_dap_get_no_location(self):
+        with mock.patch.object(hf, '_probe_busport') as lookup:
+            for args, extra in (('-f interface/jlink.cfg', {}),
+                                ('-f interface/cmsis-dap.cfg -f target/rp2040.cfg', {'vid_pid': '0x2e8a 0x000c'})):
+                cmd = hf.openocd_cmd_base({'name': 'openocd', 'uid': 'S1', 'args': args, **extra})
+                self.assertFalse(any('adapter usb location' in w for w in cmd), cmd)
+        lookup.assert_not_called()
+
+    def test_a_rescue_keeps_the_location(self):
+        f = {'name': 'openocd', 'uid': 'S1', 'args': '-f interface/stlink.cfg -f target/rp2040.cfg'}
+        _, calls, _, _ = capture(hf.rescue_openocd, f, hf.DAP_WEDGED[0], timeout=13)
+        cmd = calls[0][0]
+        self.assertLess(cmd.index(f'adapter usb location {FAKE_LOCATION}'), cmd.index('set RESCUE 1'))
+        err = io.StringIO()
+        with mock.patch.object(hf, '_probe_busport', side_effect=RuntimeError('found none')), \
+                contextlib.redirect_stderr(err):
+            ret, calls, _, _ = capture(hf.rescue_openocd, f, hf.DAP_WEDGED[0], timeout=13)
+        self.assertEqual((ret, calls), (False, []))
+        self.assertIn('rescue skipped: found none', err.getvalue())
+
+    def test_an_unresolved_location_stops_before_openocd_runs(self):
+        launches = []
+        with mock.patch.object(hf, '_probe_busport', side_effect=RuntimeError('found none')), \
+                self.assertRaisesRegex(RuntimeError, 'found none'):
+            hf.flash_openocd({'name': 'openocd', 'uid': 'S1', 'args': '-f interface/stlink.cfg'}, 'fw.elf',
+                             timeout=7, run=lambda *a, **k: launches.append(a))
+        self.assertEqual(launches, [])
 
     def test_openocd_over_jlink_does_not_warn(self):
         err = io.StringIO()
