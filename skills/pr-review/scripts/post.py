@@ -30,7 +30,7 @@ one held (an earlier resolve of ours unconfirmed or reopened since, a review the
 record's hold) is never resolved again by itself. The output's `resolved` lists the review's marks. A draft saved
 while reviews still drafted fix notes keeps them in draft.replies: none is posted, each note's thread is resolved the
 same way; a pending review an older run made with fix notes resolves each published note's thread once submitted, as
-below.
+below, unless a resolve mark holds it (the review's own from its post, or another publication's).
 
 A body line whose first line no check verified (firstLineUnchecked) is named for the human to check and holds
 --auto; it is read afresh from the saved draft on every run, so no retry submits it: the pending review is handed over.
@@ -421,9 +421,11 @@ def resolve_settled(repo, pr, led, review, login, persist):
 
 
 def resolve_threads(repo, pr, led, review, want, login, persist):
-    """Resolve each (finding, root comment) thread of a published answer while the PR is open, its head is the
-    review's, a published reply of ours is on it and nobody pushed back after the last one, marking each in
-    receipts.resolved."""
+    """Resolve each (finding, root comment, kind) thread of a published reply (an answer, or a fix note an older run
+    staged) while the PR is open, its head is the review's, a published reply of ours is on it, nobody pushed back
+    after the last one and no resolve mark holds it (mark_hold: this review's own, as resolve_settled() left it when the
+    review was posted, and for a fix note another publication's too, as resolve_settled() reads them), marking each in
+    receipts.resolved; one a mark holds is marked held."""
     if not want:
         return
     head, shut = head_if_open(repo, pr)
@@ -431,18 +433,24 @@ def resolve_threads(repo, pr, led, review, want, login, persist):
     by_root = {t['commentIds'][0]: t for t in threads(repo, pr) if t['commentIds']}
     known, marks, fixes = answered_ids(led), review['receipts'].setdefault('resolved', []), repairs(led)
     bodies = {c['id']: c.get('body') or '' for c in public}
-    for f, root in want:
+    own = {(m['findingId'], m['commentId']): m for m in marks}
+    # Not for an answer: a concession may answer a finding that stood again since, which an earlier resolve never holds.
+    earlier = {(m['findingId'], m['commentId']): m for p, _ in publications(led) if p is not review
+               for m in (p.get('receipts') or {}).get('resolved') or []}
+    for f, root, kind in want:
         t = by_root.get(root)
         replies = live_thread(public, root)
         fix = fixes.get((f['id'], root))
+        held = t and not t['resolved'] and (
+            mark_hold(own.get((f['id'], root)), t) or (kind == 'fixnote' and mark_hold(earlier.get((f['id'], root)), t)))
         # A repair's resolve reopened, left unconfirmed or held by an edit of its note is never resolved for an answer:
         # an older answer of ours does not stand in for the note.
-        why = ('no review thread holds the comment' if not t else None if t['resolved'] else
-               (fix and (repair_hold(fix, t) or note_hold(fix, bodies))) or
-               (shut or f"the PR head moved to {head} since the review" if shut or head != review['head'] else
-                'no published reply of ours on the thread' if not any(c['id'] in known for c in replies) else
-                'new replies since our last one' if pushback(replies, known, login) else None))
-        mark = {'findingId': f['id'], 'commentId': root, 'state': 'deferred' if why else 'observed', 'error': why}
+        why = held or ('no review thread holds the comment' if not t else None if t['resolved'] else
+                       (fix and (repair_hold(fix, t) or note_hold(fix, bodies))) or
+                       (shut or f"the PR head moved to {head} since the review" if shut or head != review['head'] else
+                        'no published reply of ours on the thread' if not any(c['id'] in known for c in replies) else
+                        'new replies since our last one' if pushback(replies, known, login) else None))
+        mark = {'findingId': f['id'], 'commentId': root, 'state': 'held' if held else 'deferred' if why else 'observed', 'error': why}
         marks.append(mark)
         if t and not why and not t['resolved']:
             # Stored before the mutation: a resolve not confirmed resolved is never tried again.
@@ -523,7 +531,7 @@ def submitted(repo, pr, led, review, state, login, persist):
                     f['status'] = a['status']
         # A concession, or a fix note an older run staged.
         if f and e['state'] == 'published' and e['resolve']:
-            want.append((f, e['commentId']))
+            want.append((f, e['commentId'], e['kind']))
     resolve_threads(repo, pr, led, review, want, login, persist)
 
 
@@ -569,13 +577,15 @@ EARLIER = 'an earlier run left it pending, open to changes since'
 
 
 def reconcile(repo, pr, led):
-    """Bring the last review's standing findings to the PR as it reads now, before a recheck judges them: an inline
-    comment of ours edited since our receipts placed it stands with the text published, a deleted one drops its
-    finding. The whole listing is read first, so one that cannot be read refuses rather than reading as a deletion.
+    """Bring the last review's findings to the PR as it reads now, before a recheck judges them: an inline comment of
+    ours edited since our receipts placed it stands with the text published, a deleted one drops its standing finding.
+    A settled one (a resolve due, which resolve_settled() sends only for the root text its recheck judged) takes an edit
+    only: a deleted root leaves no thread to resolve. The whole listing is read first, so one that cannot be read
+    refuses rather than reading as a deletion.
     Review bodies are not reconciled: a finding moved into one keeps its recorded text, and holder() holds it from --auto
     once that body reads otherwise; one no receipt places stays as it is, always held."""
     rev = last(led)
-    placed = [(f, at) for f in (rev or {}).get('findings', []) if f['status'] in OPEN
+    placed = [(f, at) for f in (rev or {}).get('findings', [])
               for at in [published_at(led, f)] if at and at[0] == 'review']
     if not placed:
         return []
@@ -583,6 +593,8 @@ def reconcile(repo, pr, led):
     out = []
     for f, (_, cid, want) in placed:
         c = live.get(cid)
+        if c is None and f['status'] not in OPEN:
+            continue
         if c is None:
             f['status'] = 'dropped'
         elif digest(c.get('body')) != want:

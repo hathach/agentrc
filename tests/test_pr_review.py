@@ -2007,6 +2007,73 @@ class Draft(PostCase):
         self.assertTrue(self.gh.threads[0]['isResolved'])
         self.assertEqual((self.due(), self.show()['heldThreads']), ({}, []))
 
+    def test_a_legacy_fix_note_resolved_at_post_and_reopened_is_not_resolved_again_at_submit(self):
+        """An older run's pending review holds a fix note, its draft the note too: the post resolves the thread; the
+        human reopens it, then submits the review. The note's submit never resolves it a second time."""
+        self.save(self.result_for(self.p))
+        self.post('--auto')
+        root = self.review()['findings'][0]['commentId']
+        self.save(self.result_for(self.p, findings=[{'id': 'pr7-f1', 'status': 'fixed'}],
+                                  draft={'event': 'COMMENT', 'body': 'Fixed.', 'comments': [],
+                                         'replies': [{'commentId': root, 'body': 'Fixed in abc.', 'findingId': 'pr7-f1'}]}), reason='fixed')
+        self.post()
+        self.assertEqual((self.resolves(), self.gh.threads[0]['isResolved']), (1, True), 'resolved as the review is posted')
+        rid, cid = self.rid(), 9999
+        self.gh.review_comments[rid].append({'id': cid, 'in_reply_to_id': root, 'path': 'src/core/a.c', 'line': None, 'body': 'Fixed in abc.'})
+        led = json.loads(Path(self.p['ledger']).read_text())
+        led['reviews'][-1]['receipts']['staged'] = [{'kind': 'fixnote', 'findingId': 'pr7-f1', 'commentId': root, 'digest': ledger.digest('Fixed in abc.'),
+                                                     'resolve': True, 'threadId': f'T{root}', 'replyId': cid, 'state': 'staged', 'error': None}]
+        Path(self.p['ledger']).write_text(json.dumps(led))
+        self.gh.threads[0]['isResolved'] = False
+        self.gh.submit(rid)
+        self.prepare()
+        self.assertEqual(self.review()['receipts']['staged'][0]['state'], 'published')
+        self.assertEqual((self.resolves(), self.gh.threads[0]['isResolved']), (1, False), 'the reopened thread is left as the human left it')
+        self.assertEqual([(m['state'], m['error']) for m in self.review()['receipts']['resolved']],
+                         [('resolved', None), ('held', 'reopened after it was resolved')])
+        self.assertEqual(self.show()['heldThreads'], [{'findingId': 'pr7-f1', 'commentId': root, 'why': 'reopened after it was resolved'}])
+
+    def recheck(self, p, root, disputes=()):
+        """A recheck of the same head that finds pr7-f1 fixed again and resolves its thread."""
+        self.save(self.result_for(p, findings=[{'id': 'pr7-f1', 'status': 'fixed', **({'disputes': list(disputes)} if disputes else {})}],
+                                  draft={'event': 'COMMENT', 'body': 'Still fixed.', 'comments': [],
+                                         'resolves': [{'findingId': 'pr7-f1', 'commentId': root}]}), reason='again')
+
+    def test_a_resolve_a_late_reply_deferred_resolves_once_the_next_recheck_judges_the_reply(self):
+        root = self.fixed()
+        self.reply(root, 990, 'Done in 3c4880797')
+        self.assertEqual(self.marks(self.post()), [('deferred', 'new replies since its recheck')])
+        self.gh.submit(self.rid())
+        p = self.prepare()
+        self.assertEqual(self.due(), {'pr7-f1': {'replied': False}})
+        snap = self.tmp / 'threads.json'
+        self.call(threads, ['--pr', str(PR), '--repo', REPO, '--out', str(snap)])
+        show = ['show', '--pr', str(PR), '--repo', REPO, '--threads', str(snap), '--head', self.head]
+        got = self.call(ledger, show)['disputes']
+        self.assertEqual([(d['findingId'], [r['id'] for r in d['replies']]) for d in got], [('pr7-f1', [990])],
+                         "the reply on a due resolve's thread is the recheck's to judge")
+        d = got[0]
+        self.recheck(p, root, [{'key': d['key'], 'replies': d['replies'], 'judgedHead': self.head, 'threadsFile': str(snap),
+                                'state': 'fixed', 'reason': 'r'}])
+        self.assertEqual((self.marks(self.post()), self.adds()), ([('resolved', None)], []), 'resolved for the replies it judged, no note')
+        self.assertTrue(self.gh.threads[0]['isResolved'])
+        self.gh.submit(self.rid())
+        self.prepare()
+        self.assertEqual((self.due(), self.show()['heldThreads']), ({}, []))
+
+    def test_a_root_edited_on_a_fixed_finding_resolves_once_the_next_recheck_judges_its_text(self):
+        root = self.fixed()
+        next(c for c in self.gh.inline if c['id'] == root)['body'] = 'b may be uninitialised'
+        self.assertEqual(self.marks(self.post()), [('deferred', 'our comment was edited since its recheck')])
+        self.gh.submit(self.rid())
+        p = self.prepare()
+        self.assertEqual(p['reconciled'], [{'findingId': 'pr7-f1', 'commentId': root, 'change': 'edited'}])
+        self.assertEqual(self.review()['findings'][0]['published'], 'b may be uninitialised', 'the recheck reads the text the PR shows')
+        self.assertEqual(self.prepare()['reconciled'], [], 'once recorded, nothing changes again')
+        self.recheck(p, root)
+        self.assertEqual(self.marks(self.post()), [('resolved', None)])
+        self.assertTrue(self.gh.threads[0]['isResolved'])
+
 
 class Pushback(PostCase):
     """Our review posted on the head, then replies on its thread."""

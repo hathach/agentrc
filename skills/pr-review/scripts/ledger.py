@@ -58,7 +58,8 @@ muted one whose group's text the human deleted, edited, dropped or contested, or
 existed, is held `unmapped`, and one in a review saved before `lead` existed is grouped only through a listed claim.
 
 The disputes join the threads.py snapshot to the findings whose inline comment our
-own verified review posted (commentId, recorded by post.py from its read-back):
+own verified review posted (commentId, recorded by post.py from its read-back), standing or
+due to be resolved (resolve_due(), whose resolve post.py sends only for the replies a recheck judged):
 on each such thread, the replies by anyone but us or a bot after our last
 verified answer there are pushback to judge (pushback()). A dispute's key is the ordered reply ids and body digests; a key
 already judged on this head is not listed again, and an edited reply is a new
@@ -533,10 +534,12 @@ def disputes(led, snapshot, head):
     by_id = {c['id']: c for c in snapshot.get('comments', [])}
     known = answered_ids(led)
     roots = thread_roots(snapshot)
+    # A settled finding whose resolve is due too: post.py resolves its thread only for the replies its recheck judged.
+    due = resolve_due(led, snapshot)[0]
     out = []
     for f in rev.get('findings', []):
         t = roots.get(f.get('commentId'))
-        if f['status'] not in OPEN or not t:
+        if (f['status'] not in OPEN and f['id'] not in due) or not t:
             continue
         thread = [by_id[i] for i in t['commentIds'] if i in by_id]
         replies = pushback(thread[1:], known, viewer)
