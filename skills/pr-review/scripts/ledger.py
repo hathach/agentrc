@@ -25,7 +25,7 @@ excerpt, from the threads snapshot it was judged on, null once edited), the
 recheck's reason and
 the thread's link; --finding prints one finding's whole
 record from those reviews; --draft prints the newest review's saved draft as it
-would be posted (event, body, anchored inline comments, fix notes), with its
+would be posted (event, body, anchored inline comments, the threads it resolves), with its
 status and digest; --pending prints the newest review saved and not yet submitted
 or confirmed (pending, drafted or uncertain: head, status, event, digest) with all its
 findings as show lists them, or null, since show itself lists only reviews that
@@ -308,11 +308,22 @@ def viewer_of(snapshot):
     return viewer
 
 
+def mark_hold(m, t):
+    """Why our last resolve mark `m` (a receipts.resolved entry, or None) keeps its thread (`t`, as a snapshot shows it)
+    from any further resolve, or None: the resolve unconfirmed (sent), the thread reopened after we resolved it or saw it
+    resolved, or a hold post.py's resolve_settled() recorded (held: one of these, possibly on a review the human deleted,
+    whose marks resolve_due never reads, or a repair record's)."""
+    state = (m or {}).get('state')
+    return ('resolve unconfirmed' if state == 'sent' else
+            'reopened after it was resolved' if state in SETTLED and t and not t['resolved'] else
+            m['error'] if state == 'held' else None)
+
+
 def resolve_due(led, snapshot):
     """({finding id: {replied}}, held) for the last review's settled findings whose thread the snapshot shows open.
-    Due: fixed, or closed by a reply of ours since the finding last stood (replied: a published reply that resolves,
-    or a fix note the human edited, still in the thread). Held, never resolved again by itself: one whose last resolve is unconfirmed
-    (sent), that someone reopened after it was resolved, or whose repair note was deleted or edited before its resolve."""
+    Due: fixed, or closed by a reply of ours since the finding last stood (replied: a published reply that resolves).
+    Held, never resolved again by itself: one whose last resolve mark holds it (mark_hold), or whose repair note is
+    unconfirmed, or was deleted or edited before its resolve."""
     rev = last(led)
     if not rev:
         return {}, []
@@ -323,10 +334,10 @@ def resolve_due(led, snapshot):
             rec = p.get('receipts') or {}
             for e in rec.get('staged') or []:
                 live = e.get('replyId') in (roots.get(e['commentId']) or {}).get('commentIds', [])
-                if live and ((e['state'] == 'published' and e['resolve']) or (e['kind'] == 'fixnote' and e['state'] == 'edited')):
+                if live and e['state'] == 'published' and e['resolve']:
                     replied[e['findingId']] = True
             for m in rec.get('resolved') or []:
-                mark[m['findingId']] = m['state']
+                mark[m['findingId']] = m
         for f in r.get('findings', []):
             if f['status'] in OPEN:
                 # Standing again: what closed it earlier no longer does.
@@ -346,12 +357,9 @@ def resolve_due(led, snapshot):
             continue
         if f['status'] in OPEN or not t or t['resolved']:
             continue
-        why = fix and note_hold(fix, bodies)
+        why = (fix and note_hold(fix, bodies)) or mark_hold(mark.get(f['id']), t)
         if why:
             held.append({'findingId': f['id'], 'commentId': f['commentId'], 'why': why})
-        elif mark.get(f['id']) in ('sent', 'resolved', 'observed'):
-            held.append({'findingId': f['id'], 'commentId': f['commentId'],
-                         'why': 'resolve unconfirmed' if mark[f['id']] == 'sent' else 'reopened after it was resolved'})
         elif replied.get(f['id']) or f['status'] == 'fixed':
             due[f['id']] = {'replied': bool(replied.get(f['id']))}
     return due, held
@@ -644,7 +652,7 @@ def add_answers(review, head, answers, auto=False, output=None):
     """Append to `review` the publication of `answers` ((finding id, answer digest) pairs) to its findings;
     `auto` marks the one an auto-post run keeps with its send intent, `output` the discussion it came from."""
     pubs = review.setdefault('answerPublications', [])
-    draft = {'event': None, 'body': '', 'comments': [], 'replies': []}
+    draft = {'event': None, 'body': '', 'comments': []}
     draft['digest'] = digest({'head': head, 'answers': answers, 'n': len(pubs)})
     pubs.append({'head': head, 'answers': [list(a) for a in answers], 'status': 'pending',
                  'draft': draft, 'receipts': {}, 'reviewedAt': now(), **({'auto': True} if auto else {}),
@@ -742,13 +750,16 @@ def save(led, result, reason, output=None):
     except (KeyError, IndexError, TypeError):
         raise Unusable('a draft comment names no finding of the result')
     draft = anchor({**result['draft'], 'comments': comments}, result['mergeBase'], result['head'])
-    draft['digest'] = digest({k: draft[k] for k in ('event', 'body', 'comments', 'replies')})
+    # The resolves stand in the digest, so a second review of a head that differs from the first only by them has a
+    # marker of its own.
+    draft['resolves'] = draft.get('resolves', [])
+    draft['digest'] = digest({k: draft[k] for k in ('event', 'body', 'comments', 'resolves')})
     review = {**result, 'findings': findings, 'draft': draft, 'status': 'pending', 'receipts': {},
               'reason': reason, 'reviewedAt': now(), **({'output': output} if output else {})}
     led['reviews'].append(review)
     return {'saved': True, 'head': result['head'], 'draftDigest': draft['digest'], 'event': draft['event'],
             'inline': len(draft['comments']), 'moved': len(result['draft']['comments']) - len(draft['comments']),
-            'replies': len(draft['replies']), 'findings': len(review['findings'])}
+            'resolves': len(draft['resolves']), 'findings': len(review['findings'])}
 
 
 # What the workflow never reads of show's answer; a carried row's impact and severityReason it would only echo back.
