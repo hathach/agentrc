@@ -1111,12 +1111,11 @@ def _serial_devices(uid: str, filters: list, match) -> tuple:
             sn = usb_observe.udev_serial(bus, num)
             if sn is None and not os.path.lexists(attr):
                 continue                # no serial string: not a probe a roster names by one
-            from_sysfs = sn is None or (match is not raw_match and uid != sn and match(uid, sn))
-            if from_sysfs:
+            if sn is None or (match is not raw_match and uid != sn and match(uid, sn)):
                 sn = usb_observe.read_sysfs(attr)
             if sn is None or usb_observe.enumeration_id(dev['dir']) != dev['ino']:
                 unknown.append(dev['busport'])
-            elif (raw_match if from_sysfs else match)(uid, sn):
+            elif raw_match(uid, sn):
                 found.append(dev)
     return found, unknown
 
