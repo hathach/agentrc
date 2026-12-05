@@ -593,12 +593,21 @@ const summaryDropped = written && written.summary ? (!summary ? 'off its format'
 if (summaryDropped) log(`summary left out: ${summaryDropped}`)
 else if (summary) lines.push(summary, '')
 // The body adds only what no comment carries: blockers and disputes by place, other reviewers' claims we confirmed, and
-// the CI, hardware and coverage facts the verdict rests on. Findings off the diff get their line from ledger.py save.
+// the failed checks, hardware and coverage facts the verdict rests on. Findings off the diff get their line from ledger.py
+// save. A CI state alone (pending, unknown, unobserved, awaiting approval) is stale in minutes and nothing the author
+// fixes: it stays in the verdict's reasons (#612).
 if (blocking.length) lines.push(`Blocking: ${[...new Set(blocking.map(o => o.at))].join(', ')}.`, '')
 if (disputed) lines.push(`Disputed, waiting for a maintainer: ${disputedAt.join(', ')}.`, '')
 if (confirmedClaims.length) lines.push('Confirmed from other reviewers:', ...confirmedClaims.map(c => `- @${c.author} ${c.url ? `[comment](${c.url})` : c.path ? `on ${where(c.path, c.line)}` : `comment ${c.commentId}`}, ` +
   `point ${c.claimId.split('#')[1]}${ourGrade.has(c) ? `; our grade **${ourGrade.get(c).severity}**` : ''}`), '')
-if (ci.state !== 'green') lines.push(`${ciNote}.`, '')
+const FAILED_SHOWN = 10
+const failedChecks = Array.isArray(ci.failed) ? ci.failed.filter(c => c && typeof c.name === 'string' && c.name) : []
+const checkLine = (c) => {
+  const name = c.name.replace(/[\\[\]]/g, '\\$&')
+  return `- ${typeof c.link === 'string' && /^https:\/\//.test(c.link) ? `[${name}](${c.link})` : name}`
+}
+if (failedChecks.length) lines.push('Failing checks:', ...failedChecks.slice(0, FAILED_SHOWN).map(checkLine),
+  ...(failedChecks.length > FAILED_SHOWN ? [`- and ${failedChecks.length - FAILED_SHOWN} more`] : []), '')
 if (hil.choice === 'boards') lines.push(row(['Board', 'HIL', 'Regression']), row(['---', '---', '---']), ...hil.boards.map(b => row([b.board, b.verdict, b.regression])), '')
 if (lost) lines.push(`C${coverageNote.slice(1)}.`, '')
 while (lines.length && !lines[lines.length - 1]) lines.pop()
