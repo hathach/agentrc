@@ -501,8 +501,10 @@ async function run(opts = {}) {
       if (reviews instanceof Error) throw reviews
       const { findings, replies } = await reading(cycleOf(label), prompt)
       const named = readingOf(prompt)
-      // Each finding by its comment's id: the source and digests are the harvest's.
-      return { fingerprint: existsSync(named) ? JSON.parse(readFileSync(named, 'utf8')).fingerprint : '',
+      // Each finding by its comment's id: the source and digests are the harvest's. opts.answerFingerprint rewrites the
+      // fingerprint it read, as a validator that copied it wrongly (#603).
+      const read = existsSync(named) ? JSON.parse(readFileSync(named, 'utf8')).fingerprint : ''
+      return { fingerprint: opts.answerFingerprint ? opts.answerFingerprint(read) : read,
         findings: findings.map(({ source, commentDigest, commentAliases, ...f }) => f), replies }
     }
     // harvest.py --probe: this cycle's reading without its comments, sealed; opts.probe patches it, null a dead relay.
@@ -6090,6 +6092,24 @@ test('a validator that could not read the harvest file, or judged a comment it d
   // harvest.py that could not write the file printed an error line: run once more, then the harvest failed.
   const unwritable = await run({ reviews: { ...oneValid, harvestError: 'cannot create /e/h.js.reading.json: File exists' }, args: { maxCycles: 1 } })
   assert.deepEqual([unwritable.result.reason, unwritable.result.detail], ['harvest-failed', 'cannot create /e/h.js.reading.json: File exists'])
+})
+
+test("a validator that answers only the fingerprint's trailing digest read the harvest; another digest or the prefix did not (#603)", async () => {
+  const fingerprint = `coderabbit,greptile,code-scanning|coderabbit,greptile|${'0123456789abcdef'.repeat(2)}`
+  const tail = fp => fp.slice(fp.lastIndexOf('|') + 1)
+  const digestOnly = await run({ reviews: { ...oneValid, fingerprint }, answerFingerprint: tail, args: { maxCycles: 1 } })
+  assert.notEqual(digestOnly.result.reason, 'review-report-unusable', digestOnly.result.detail)
+  assert.ok(digestOnly.labels.some(l => l.startsWith('fix:')), digestOnly.labels.join(' '))
+  for (const [name, fp, answer] of [
+    ['another digest', fingerprint, () => 'f'.repeat(32)], ['the prefix', fingerprint, fp => fp.slice(0, fp.lastIndexOf('|'))],
+    ['empty', fingerprint, () => ''], ['another prefix', fingerprint, fp => `x|y|${tail(fp)}`], ['the digest in other text', fingerprint, fp => `foo${tail(fp)}`],
+    ['empty, the digest empty too', 'coderabbit|coderabbit|', () => ''],
+  ]) {
+    const wrong = await run({ reviews: { ...oneValid, fingerprint: fp }, answerFingerprint: answer, args: { maxCycles: 1 } })
+    assert.equal(wrong.result.reason, 'review-report-unusable', name)
+    assert.match(wrong.result.detail, /: it did not read the harvest$/, name)
+    assert.equal(wrong.labels.some(l => l.startsWith('fix:')), false, name)
+  }
 })
 
 test('a carried comment CodeRabbit rewrote at its end moves our answer to its current digest, never re-answers it (#393)', async () => {

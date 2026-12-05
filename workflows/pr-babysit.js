@@ -3135,8 +3135,10 @@ const judgeReviews = async (cycle, harvest, owedLastCycle) => {
   }).catch(quiet(`cycle ${cycle}: review validator`))
   if (!judged) return null
   // A guard, not proof of reading: an answer naming another fingerprint, or none (the file gone or unreadable), is no
-  // judgment of this harvest.
-  if (judged.fingerprint !== read.fingerprint) {
+  // judgment of this harvest. The fingerprint's trailing digest alone, which a validator sometimes reports for the
+  // whole `<reviewers>|<auto-run>|<digest>` string, already names this reading (#603).
+  const digest = read.fingerprint.includes('|') ? read.fingerprint.slice(read.fingerprint.lastIndexOf('|') + 1) : ''
+  if (judged.fingerprint !== read.fingerprint && (digest === '' || judged.fingerprint !== digest)) {
     return { unusable: `the validator answered fingerprint ${JSON.stringify(judged.fingerprint)}, not the one in ${readingFile}: it did not read the harvest` }
   }
   const byId = new Map(index.map(c => [c.commentId, c]))
