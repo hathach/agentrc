@@ -527,12 +527,17 @@ def _usb_location(flasher: dict, uid: str) -> list:
 
 
 def _stlink_serial_match(uid: str, serial: str) -> bool:
-    """openocd's stlink.cfg serial match: exact, else stlink_usb_get_alternate_serial's %02X of the low byte
-    of each of the 12 code units an old ST-LINK/V2 DFU sends raw, which the kernel's serial holds as characters,
-    or which udev's record holds as usb_id normalized them when all are printable."""
-    return (uid == serial or (len(serial) == 12 and uid == ''.join(f'{ord(c) & 0xFF:02X}' for c in serial))
+    """openocd's stlink.cfg serial match (_stlink_raw_serial_match), or udev's record of the raw serial
+    as usb_id normalized it when all its characters are printable."""
+    return (_stlink_raw_serial_match(uid, serial)
             or (re.fullmatch(r'[0-9A-F]{24}', uid) is not None
                 and _usb_id_serial(bytes.fromhex(uid).decode('latin-1')) == serial))
+
+
+def _stlink_raw_serial_match(uid: str, serial: str) -> bool:
+    """openocd's stlink.cfg serial match on the kernel's serial: exact, else stlink_usb_get_alternate_serial's
+    %02X of the low byte of each of the 12 code units an old ST-LINK/V2 DFU sends raw, held as characters."""
+    return uid == serial or (len(serial) == 12 and uid == ''.join(f'{ord(c) & 0xFF:02X}' for c in serial))
 
 
 def _usb_id_serial(raw: str) -> str | None:
@@ -1092,7 +1097,10 @@ def _probe_nodes(uid: str, filters: list) -> set:
 def _serial_devices(uid: str, filters: list, match) -> tuple:
     """([usb_devices entry], [bus-port]): the enumerated devices under `filters` whose serial
     `match(uid, serial)` accepts, read from udev's record, else the bounded `serial` read, and those
-    whose serial could not be read. A device without a serial string is neither."""
+    whose serial could not be read. A device without a serial string is neither. A udev serial that
+    `_stlink_serial_match` takes only as an alternate or normalized form is confirmed on the raw `serial`,
+    which only openocd's own compare judges: usb_id's normalization is lossy ('A/B' and 'A_B' both record 'A_B')."""
+    raw_match = _stlink_raw_serial_match if match is _stlink_serial_match else match
     found, unknown = [], []
     for f in filters:
         for dev in usb_observe.usb_devices(**f):
@@ -1101,13 +1109,14 @@ def _serial_devices(uid: str, filters: list, match) -> tuple:
                 unknown.append(dev['busport'])
                 continue
             sn = usb_observe.udev_serial(bus, num)
-            if sn is None:
-                if not os.path.lexists(attr):
-                    continue            # no serial string: not a probe a roster names by one
+            if sn is None and not os.path.lexists(attr):
+                continue                # no serial string: not a probe a roster names by one
+            from_sysfs = sn is None or (match is not raw_match and uid != sn and match(uid, sn))
+            if from_sysfs:
                 sn = usb_observe.read_sysfs(attr)
             if sn is None or usb_observe.enumeration_id(dev['dir']) != dev['ino']:
                 unknown.append(dev['busport'])
-            elif match(uid, sn):
+            elif (raw_match if from_sysfs else match)(uid, sn):
                 found.append(dev)
     return found, unknown
 

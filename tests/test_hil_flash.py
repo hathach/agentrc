@@ -1638,7 +1638,7 @@ class ProbeNodes(unittest.TestCase):
         self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
         self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
         self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: 'ST_LK_V2\\x1'))
-        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', mock.Mock(side_effect=AssertionError)))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a: 'ST/LK  V2\\x1'))
         self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
 
         def location(uid):
@@ -1650,6 +1650,33 @@ class ProbeNodes(unittest.TestCase):
                 location(raw.hex().upper())
         self.assertEqual(hf._usb_id_serial(' a\tb~ '), None)  # a control byte
         self.assertEqual(hf._usb_id_serial('  a  b#+-.:=@_~\\x\\y  '), 'a_b#+-.:=@__\\x_y')
+
+    def test_stlink_location_confirms_a_normalized_udev_match_on_the_raw_serial(self):
+        # usb_id records 'ABCDEFGHIJ_K' for both raw serials; openocd matches the raw one
+        raw = {'9-1.2': 'ABCDEFGHIJ/K', '9-1.3': 'ABCDEFGHIJ_K', '9-1.4': None}
+        devs = [{'busport': bp, 'dir': f'/sys/{bp}', 'ino': 1, 'busnum': 9, 'devnum': n}
+                for n, bp in enumerate(raw, 2)]
+        self.enterContext(mock.patch.object(hf, '_probe_busport', probe_busport))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: 'ABCDEFGHIJ_K'))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs',
+                                            lambda p, *a: raw[os.path.basename(os.path.dirname(p))]))
+        self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
+
+        def location(sn):
+            uid = sn.encode().hex().upper()
+            return hf._usb_location({'name': 'openocd', 'uid': uid, 'args': '-f interface/stlink.cfg'}, uid)
+        for bp in ('9-1.2', '9-1.3'):
+            with self.subTest(bp):
+                self.assertEqual(location(raw[bp]), ['-c', f'adapter usb location {bp}'])
+        del devs[1]                                             # only the '/' probe and the unreadable one left
+        with self.assertRaisesRegex(RuntimeError, r'found none; serial unreadable at 9-1\.4'):
+            location('ABCDEFGHIJ_K')
+        devs[:] = [{**devs[0], 'busport': '9-1.3', 'dir': '/sys/9-1.3'}]
+        self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, num: None))
+        self.enterContext(mock.patch.object(hf.os.path, 'lexists', lambda p: True))
+        with self.assertRaisesRegex(RuntimeError, 'found none'):   # no udev record: sysfs is raw, never normalized
+            location('ABCDEFGHIJ/K')
 
 
 class ProbeUsersLive(unittest.TestCase):
