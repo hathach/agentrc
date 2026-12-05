@@ -578,8 +578,11 @@ const comments = [...items.map((x, i) => {
 })]
 // post.py resolves our thread as it posts the draft, with no reply of ours: a finding this recheck verified fixed, and
 // a due resolve (ledger.py's resolve_due) whose reply of ours is on the thread, reconfirmed settled. A discussion's
-// draft is never posted (ledger.py save merges only its findings), so a finding it judges fixed stays due.
-const settledAway = (i) => rechecked[i] && ['fixed', 'na', 'withdrawn'].includes(carriedOut[i].status)
+// draft is never posted (ledger.py save merges only its findings), so a finding it judges fixed stays due. A finding
+// this recheck answers (a conceded or upheld pushback) is left to that answer: a concession resolves its thread only
+// once the human submits it, never at post time while it is still private.
+const answered = (i) => (carriedOut[i].disputes || []).some(d => d.answer)
+const settledAway = (i) => rechecked[i] && ['fixed', 'na', 'withdrawn'].includes(carriedOut[i].status) && !answered(i)
 const resolves = carried.filter((f, i) => Number.isInteger(f.commentId) && settledAway(i) &&
   (carriedOut[i].status === 'fixed' || (f.resolveDue && f.resolveDue.replied)))
   .map(f => ({ findingId: f.id, commentId: f.commentId }))

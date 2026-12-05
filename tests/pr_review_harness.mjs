@@ -894,6 +894,11 @@ test('pushback on our thread is judged with the replies as evidence and answered
   assert.deepEqual(f1.disputes, [{ key: 'k1', replies: DISPUTE.replies, judgedHead: H, threadsFile: `${BASE.factsDir}/threads-${H}.json`, state: 'withdrawn', reason: 'the IRQ is masked by the caller',
     rootCommentId: 901, answer: { body: 'Agreed, the caller masks the IRQ first.', resolve: true } }])
   assert.deepEqual(result.draft.resolves, [], 'a concession is a thread answer awaiting approval, resolved only once published')
+  const due = { ...LEDGER, open: [{ ...LEDGER.open[0], status: 'fixed', resolveDue: { replied: true } }, LEDGER.open[1]] }
+  const dueConceded = await run(inc, { check: pinned(inc), ledger: due, disputes: { disputes: [DISPUTE] }, recheck })
+  assert.equal(dueConceded.result.findings.find(f => f.id === 'pr7-f1').disputes[0].answer.resolve, true)
+  assert.deepEqual(dueConceded.result.draft.resolves, [],
+    'a due resolve whose pushback is conceded waits for the drafted answer: its submit-time resolve closes the thread')
   assert.equal(result.verdict.event, 'COMMENT', 'withdrawn drops the high finding; the medium one still caps')
   const { rootCommentId, ...rootless } = DISPUTE
   const lossy = await run(inc, { check: pinned(inc), ledger: LEDGER, disputes: { disputes: [rootless] }, recheck })
