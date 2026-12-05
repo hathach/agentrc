@@ -564,7 +564,7 @@ if (args.repo != null && stateRepo && args.repo.toLowerCase() !== stateRepo.toLo
 }
 // Every gh call names the PR's repository (#311): the caller's, the state's, else the one preflight finds the checkout naming alone.
 let repo = args.repo ?? stateRepo
-const maxCycles = args.maxCycles ?? (restored ? restored.maxCycles : 16)
+const maxCycles = args.maxCycles ?? (restored ? restored.maxCycles : 32)
 // The caller's latest word: a launch that names none keeps the state's.
 const reserved = args.reserved ?? (restored && restored.reserved) ?? []
 // findingId -> reason: a finding held for these reserved areas, whatever later holds or verdicts it meets; only the caller

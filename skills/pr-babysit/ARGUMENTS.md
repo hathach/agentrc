@@ -44,7 +44,7 @@ A key not listed here throws before anything runs.
   Every reviewer is reported with its state; only these are waited on, which is
   not a review: a pass lists each reviewer whose state was read and is not a
   review of the head in `unreviewed`. Only a trigger switch makes one required.
-- `maxCycles`: cycle ceiling, default 16, counting a cycle that only waited on
+- `maxCycles`: cycle ceiling, default 32, counting a cycle that only waited on
   CI or bots, but not one that only waited out a CodeRabbit rate limit under
   `coderabbitTrigger`; a resumed launch defaults to its state's.
 - `autoPush` (default false, a dry run: fixes left uncommitted, nothing posted)

@@ -1970,6 +1970,12 @@ test('a resumed launch may raise the cycle ceiling, keeping the cycles used', as
   assert.equal(result.state.maxCycles, 3)
 })
 
+test('a fresh launch that names no cycle ceiling takes the default of 32', async () => {
+  const { result } = await run({ args: { maxCycles: undefined } })
+  assert.equal(result.pass, true)
+  assert.equal(result.state.maxCycles, 32)
+})
+
 test('a dead code-writer withholds the fix', async () => {
   const { result, logs, labels } = await run({ reviews: oneValid, fix: null })
   assert.equal(result.reason, 'fix-verification-failed')
