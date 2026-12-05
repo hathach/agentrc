@@ -374,11 +374,12 @@ class Admit(unittest.TestCase):
             with self.subTest(f=f), self.assertRaises(ValueError):
                 oe.admit(f)
 
-    def test_convoy_safe_only_on_the_ftdi_route(self):
-        self.assertFalse(hf.convoy_safe(BOARD))
-        self.assertFalse(hf.convoy_safe({**BOARD, 'args': '-f interface/esp_usb_jtag.cfg -f target/esp32c3.cfg'}))
-        self.assertFalse(hf.convoy_safe({**BOARD, 'args': '-f board/unknown.cfg'}))
+    def test_convoy_safe_on_an_admitted_route_only(self):
+        self.assertTrue(hf.convoy_safe(BOARD))
+        self.assertTrue(hf.convoy_safe({**BOARD, 'args': '-f interface/esp_usb_jtag.cfg -f target/esp32c3.cfg'}))
         self.assertTrue(hf.convoy_safe(FTDI_BOARD))
+        self.assertFalse(hf.convoy_safe({**BOARD, 'args': '-f board/unknown.cfg'}))
+        self.assertFalse(hf.convoy_safe({**BOARD, 'vid_pid': '0x303a 0x1001'}))
 
 
 class FindOpenocd(unittest.TestCase):
