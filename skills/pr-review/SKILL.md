@@ -299,5 +299,7 @@ carries the earlier findings, replies and receipts.
 - Review comments carry no footer or attribution.
 - The review body repeats no inline comment: at most one direction bullet,
   blocker and dispute places, other reviewers' claims we confirmed by link or
-  place, CI and coverage only when they are not clean, the boards when any
-  ran, and one line per finding off the diff, its comment's first line.
+  place, the failed CI checks by name and link (never a bare CI state:
+  pending or unknown CI is only a verdict reason), coverage when it is not
+  clean, the boards when any ran, and one line per finding off the diff, its
+  comment's first line.

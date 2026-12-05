@@ -604,7 +604,22 @@ class Prepare(Case):
             ([{'name': 'a', 'state': 'SUCCESS'}, {'name': 'b', 'state': 'SOMETHING_NEW'}], 0, 'unknown'),
         ):
             self.gh.checks, self.gh.checks_code = checks, code
-            self.assertEqual(self.prepare()['ci']['state'], want, checks)
+            ci = self.prepare()['ci']
+            self.assertEqual(ci['state'], want, checks)
+            self.assertEqual(ci.get('failed'), [{'name': 'a', 'link': ''}] if want == 'red' else None, checks)
+
+    def test_ci_failed_names_each_failed_check_with_its_workflow_and_link(self):
+        self.commit('src/core/a.c', 'int b;\n', 'b')
+        self.push_pr()
+        link = 'https://github.com/o/r/actions/runs/1/job/2'
+        self.gh.checks, self.gh.checks_code = [
+            {'name': 'arm-gcc (stm32f4)', 'workflow': 'Build', 'state': 'FAILURE', 'link': link},
+            {'name': 'ok', 'workflow': 'Build', 'state': 'SUCCESS', 'link': 'https://x'},
+            {'name': 'hil', 'state': 'TIMED_OUT'},
+            {'name': 'slow', 'workflow': 'Build', 'state': 'IN_PROGRESS', 'link': 'https://y'}], 8
+        ci = self.prepare()['ci']
+        self.assertEqual(ci['state'], 'red')
+        self.assertEqual(ci['failed'], [{'name': 'Build / arm-gcc (stm32f4)', 'link': link}, {'name': 'hil', 'link': ''}])
 
     def test_a_head_whose_actions_runs_wait_for_approval_is_pending_never_green(self):
         # #545: adafruit/Adafruit_TinyUSB_Arduino#591, Build and HIL completed/action_required, only the bots' checks listed.

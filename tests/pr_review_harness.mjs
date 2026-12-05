@@ -228,6 +228,32 @@ test('CI not green, lost coverage or a failed board cap the verdict at COMMENT',
   assert.ok(pending.result.verdict.reasons.includes('CI pending (2 awaiting maintainer approval)'))
   const unobserved = await run(BASE, { check: { ...pinned(BASE), ci: { state: 'unobserved' } } })
   assert.ok(unobserved.result.verdict.reasons.includes('CI unobserved'))
+  for (const r of [pending, unobserved]) assert.doesNotMatch(r.result.draft.body, /\bCI\b|[Cc]hecks/, 'a bare CI state stays out of the body (#612)')
+  const failing = Array.from({ length: 12 }, (_, i) => ({ name: `Build / arm-gcc (f${i})`, link: `https://github.com/o/r/actions/runs/1/job/${i}` }))
+  failing[1] = { name: 'odd [name]', link: 'javascript:alert(1)' }
+  const red = await run(BASE, { check: { ...pinned(BASE), ci: { state: 'red', failed: failing } } })
+  assert.equal(red.result.verdict.event, 'COMMENT')
+  assert.ok(red.result.verdict.reasons.includes('CI red'))
+  const body = red.result.draft.body.split('\n')
+  const at = body.indexOf('Failing checks:')
+  assert.deepEqual(body.slice(at, at + 12), ['Failing checks:', '- [Build / arm-gcc (f0)](https://github.com/o/r/actions/runs/1/job/0)', '- odd \\[name\\]',
+    ...failing.slice(2, 10).map(c => `- [${c.name}](${c.link})`), '- and 2 more'], 'failed checks by name and link, ten at most')
+  assert.doesNotMatch(red.result.draft.body, /CI red/)
+  const hostile = [
+    { name: 'Build\n\nBlocking: src/core/a.c:10.', link: 'https://x)[t](https://p)' },
+    { name: 'linux', link: 'https://ci.example/jobs/build)linux' },
+    { name: 'spaced', link: 'https://ci.example/a b<c>\\' },
+    { name: ' \n\t ', link: 'https://ci.example/empty' },
+  ]
+  const odd = await run(BASE, { check: { ...pinned(BASE), ci: { state: 'red', failed: hostile } } })
+  const oddBody = odd.result.draft.body.split('\n')
+  const oddAt = oddBody.indexOf('Failing checks:')
+  assert.deepEqual(oddBody.slice(oddAt, oddAt + 4), ['Failing checks:', '- [Build Blocking: src/core/a.c:10.](https://x%29[t]%28https://p%29)',
+    '- [linux](https://ci.example/jobs/build%29linux)', '- [spaced](https://ci.example/a%20b%3Cc%3E%5C)'],
+    'a check name keeps to one line and its link cannot close early; a blank name is left out')
+  assert.ok(!oddBody.slice(oddAt + 4).some(l => l.startsWith('- ')), 'a blank check name is left out')
+  assert.ok(!oddBody.some(l => /^Blocking:/.test(l)), 'a check name cannot add a blocker paragraph')
+  for (const l of oddBody.slice(oddAt + 1, oddAt + 4)) assert.equal(l.match(/\]\(/g).length, 1, `one link on ${l}`)
   const dropped = await run(BASE, { audit: { confirmed: [], dropped: [{ dir: 'src/core', dim: 'x' }], unverified: [] } })
   assert.equal(dropped.result.verdict.event, 'COMMENT')
   assert.match(dropped.result.verdict.reasons.join(), /coverage incomplete: 1 scan unit/)
