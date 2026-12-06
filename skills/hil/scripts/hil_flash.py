@@ -714,9 +714,13 @@ def convoy_safe(flasher: dict) -> bool:
       on ci.lan 2026-10-07; with a testusb D-state on the wedged DUT's node, `--rst --go`
       returned 0 in 1.7 s and the holder reaped.
     * openocd over interface/jlink.cfg -- libjaylink opens SEGGER devices only (below).
-    * openocd_esp on an FTDI route -- openocd-esp32 opens only 0403:6010/6014 devices (below).
-      Not its USJ route: esp_usb_jtag_revive_device opens every 303a:1001, the id a wedged
-      Arduino or TinyUSB app on Espressif's default ids, or another wedged USJ, enumerates at.
+    * openocd_esp -- openocd-esp32 opens only its cfg's ids: 0403:6010/6014 on an FTDI route,
+      303a:1001 on a USJ route, whose revive opens every 303a:1001 (below). The wedge this gate
+      guards against is a testusb ioctl on a usbtest-bound node. usbtest binds by its static id
+      table (hil_usbtest: no new_id since 6.12.108), which has neither id, and by its GENERIC
+      `vendor`/`product` module params only when set; the rig loads it with neither (setup.sh,
+      hil_root.py modprobe), so while they stay unset the USJ or an app reusing Espressif's
+      default 303a:1001 is never the wedged node.
     * openocd over interface/stlink.cfg or interface/ti-icdi.cfg -- discovery is VID/PID
       filtered by the cfg's own `adapter usb vid_pid` (below).
     * pyocd with one `vid_pid` pair -- run_pyocd.py makes pyusb drop every other device
@@ -754,13 +758,13 @@ def convoy_safe(flasher: dict) -> bool:
         return True
     if name == 'openocd_esp':
         # openocd-esp32 v0.12.0-esp32-20260703 opens only after jtag_libusb_match_ids against the
-        # cfg's vid_pid list: FTDI, mpsse.c:175-178, 0403:6010/6014 in the FTDI cfgs check_cfgs compares,
-        # so a wedged DUT is never opened. The USJ route's revive (libusb_helper.c:500-540) opens every
-        # 303a:1001 regardless of location, so a wedged DUT or USJ on that id would be.
+        # cfg's vid_pid list (FTDI: mpsse.c:175-178, 0403:6010/6014; USJ: 303a:1001, whose revive,
+        # libusb_helper.c:500-540, opens every such device), ids usbtest never binds (docstring).
         try:
-            return hil_load.load_file('skills/hil/scripts/hil_openocd_esp.py').is_ftdi(flasher)
+            hil_load.load_file('skills/hil/scripts/hil_openocd_esp.py').admit(flasher)
         except ValueError:
             return False
+        return True
     if name == 'pyocd':
         return pyocd_vid_pid(flasher) is not None
     # EXACT, not startswith: rescue_openocd and a harness's flash dispatch both require the

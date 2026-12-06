@@ -17,8 +17,8 @@ would open every 303a:1001 ahead of the board's in libusb order. esp_usb_jtag_re
 (esp_usb_jtag.c:313-350, on a transfer error) finds the device again through
 jtag_libusb_find_device, which opens every 303a:1001 to read its serial and ignores the location
 (libusb_helper.c:500-540). Every open is behind the cfg's VID/PID match, so no device of any
-other id is ever opened, but a wedged app on Espressif's default 303a:1001 or another wedged USJ
-can be, so only the FTDI route is convoy-safe (hil_flash.convoy_safe). A 303a:1001
+other id is ever opened, and usbtest, whose testusb ioctl is the wedge a convoy starts from,
+never binds 303a:1001, so both routes are convoy-safe (hil_flash.convoy_safe). A 303a:1001
 whose serial cannot be read is not ruled out,
 since it may hold the board's serial, unless it has no serial at all and a product that
 is not the USJ's (USJ_PRODUCT): an app on Espressif's default ids, which no serial compare can
