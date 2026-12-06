@@ -76,6 +76,26 @@ class Shipped(Base):
         self.assertEqual(undemonstrated(boards), ['b0', 'b1', 'b2', 'b3', 'b4'])
 
 
+# ci.lan's ESP group (hathach/agentrc#607): probe -> lock name
+ESP_GROUP = {'60:55:F9:F9:91:2C': 'adafruit_metro_esp32p4', '30:ED:A0:E0:C9:02': 'espressif_p4_function_ev',
+             '30:ED:A0:F4:0A:94': 'espressif_s31_function_core', '30:ED:A0:F3:FE:04': 'espressif_s31_korvo_1',
+             '86666369': 'adafruit_metro_esp32s3', 'port:21-1.3': 'espressif_kaluga_1'}
+
+
+class ShippedEspGroup(unittest.TestCase):
+    def test_each_probe_resolves_to_its_board(self):
+        roster = {'boards': [{'name': f'b{i}', 'uid': f'U{i}', 'probe': p} for i, p in enumerate(ESP_GROUP)]}
+        for entry, out in zip(roster['boards'], hb.resolve_roster(roster)['boards']):
+            with self.subTest(entry['probe']):
+                self.assertEqual(hb.lock_name(entry), ESP_GROUP[entry['probe']])
+                self.assertEqual(out['flasher']['uid'], entry['probe'])
+
+    def test_the_retired_esp_wiring_is_gone(self):
+        for probe in ('4ea4f48f6bc3ee11bbb9d00f9e1b1c54', '3ea619acd1cdeb11a0a0b806e93fd3f1'):
+            self.assertNotIn(probe, hb.registry())
+        self.assertNotIn('espressif_s3_devkitm', {e['name'] for e in hb.registry().values()})
+
+
 class Resolve(Base):
     def setUp(self):
         self.path = self.registry(REG)
