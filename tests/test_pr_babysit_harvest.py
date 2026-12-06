@@ -354,6 +354,39 @@ class TransientReads(unittest.TestCase):
                 self.assertEqual((len(calls), waits), (1, []))
 
 
+# hathach/agentrc#614's head (#615): its only CodeRabbit artifact a skipped check run, then our Trigger review tick on
+# summary comment 7442856572, an edit of CodeRabbit's without the notice and one appending it.
+EVENT_614 = '2026-12-05T18:07:00Z'
+SKIP_RUN_614 = {'id': 12, 'name': 'CodeRabbit', 'status': 'completed', 'conclusion': 'skipped', 'started_at': '2026-12-05T18:27:20Z',
+                'completed_at': '2026-12-05T18:27:21Z', 'output': {'title': 'Review skipped: manual review required for this OSS repository'}}
+SUMMARY_614 = harvest.CR_WALKTHROUGH + '\nsummary\n> - [ ] 🔍 Trigger review'
+TICKED_614 = SUMMARY_614.replace('[ ]', '[x]')
+
+
+def limit_notice(countdown='39 minutes', text=TICKED_614):
+    return text + '\n' + harvest.CR_RATE + f'\n> ## Review limit reached\n> **Next included review available in {countdown}.**'
+
+
+def revision(body, at, login='coderabbitai', typename='Bot', deleted=None):
+    """One userContentEdits node as GitHub gives it: diff holds the whole body at that revision."""
+    return {'editedAt': at, 'deletedAt': deleted, 'editor': {'__typename': typename, 'login': login}, 'diff': body}
+
+
+HISTORY_614 = [revision(limit_notice(), '2026-12-05T18:29:55Z'), revision(TICKED_614 + '\nmore', '2026-12-05T18:29:51Z'),
+               revision(TICKED_614, '2026-12-05T18:29:47Z', 'hathach', 'User'), revision(SUMMARY_614, '2026-12-05T18:27:19Z'),
+               revision(SUMMARY_614, '2026-12-05T18:08:00Z')]
+
+
+def summary_614(history=HISTORY_614):
+    """Comment 7442856572 as REST reads it at the newest of HISTORY."""
+    return {**comment('coderabbitai[bot]', history[0]['diff'], at='2026-12-05T18:08:00Z', updated=history[0]['editedAt'], id_=7442856572),
+            'node_id': 'IC_kwDOUTYqXc8AAAABu6D6fA'}
+
+
+def edits_page(nodes, after=None):
+    return {'data': {'node': {'userContentEdits': {'pageInfo': {'hasNextPage': after is not None, 'endCursor': after}, 'nodes': nodes}}}}
+
+
 class FailClosed(unittest.TestCase):
     """What a first review found failing open: each case must end unknown or with the older, provable state."""
 
@@ -424,6 +457,113 @@ class FailClosed(unittest.TestCase):
         tie = comment(bot, harvest.CR_RATE + '\n> ## Review limit reached', at='2026-09-25T09:00:00Z', id_=7)
         self.assertEqual(harvest.coderabbit(HEAD, [at_once], [], [tie], EVENT)['state'], 'unknown', 'one timestamp orders nothing')
         self.assertEqual(harvest.coderabbit(HEAD, [at_once], [], [comment(bot, harvest.CR_PAUSED, at='2026-09-25T09:00:00Z')], EVENT)['state'], 'unknown')
+
+    def test_an_edited_rate_notice_is_dated_by_the_coderabbit_edit_that_introduced_it(self):
+        """#615: the summary edited into a notice after our tick, with no rate-limit status or run, is the head's limit."""
+        r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614()], EVENT_614, lambda c: iter(HISTORY_614))
+        self.assertEqual((r['state'], r['kind'], r['sha'], r['retryAt']), ('settled', 'limited', None, '2026-12-05T19:08:55Z'))
+        self.assertIn('comment 7442856572: notice edited in at 2026-12-05T18:29:55Z, its reset counted from 2026-12-05T18:29:55Z', r['evidence'])
+        self.assertEqual(harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614()], EVENT_614)['state'], 'unknown', 'no history to read: as before')
+        later = [revision(limit_notice() + '\nfooter', '2026-12-05T18:40:00Z'), revision(limit_notice().replace('[x]', '[ ]'), '2026-12-05T18:35:00Z', 'hathach', 'User'),
+                 *HISTORY_614]
+        r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(later)], EVENT_614, lambda c: iter(later))
+        self.assertEqual(r['retryAt'], '2026-12-05T19:08:55Z', 'later edits keeping the countdown, a person\'s included, move no reset')
+        bare = [revision(TICKED_614 + '\n' + harvest.CR_RATE, '2026-12-05T18:29:55Z'), *HISTORY_614[1:]]
+        self.assertEqual(harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(bare)], EVENT_614, lambda c: iter(bare))['retryAt'],
+                         '2026-12-05T19:29:55Z', 'no countdown: an hour after the introduction')
+        posted = [revision(limit_notice('10 minutes'), '2026-12-05T18:50:00Z'), revision(limit_notice(), '2026-12-05T18:30:00Z')]
+        c = dict(summary_614(posted), created_at='2026-12-05T18:30:00Z')
+        self.assertEqual(harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [c], EVENT_614, lambda c: iter(posted))['retryAt'], '2026-12-05T19:00:00Z',
+                         'a comment posted with the notice: introduced at its creation')
+
+    def test_an_edited_notice_is_dated_by_its_current_episode_and_countdown(self):
+        again = [revision(limit_notice('20 minutes'), '2026-12-05T18:50:00Z'), revision(TICKED_614, '2026-12-05T18:45:00Z'), *HISTORY_614]
+        r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(again)], EVENT_614, lambda c: iter(again))
+        self.assertEqual(r['retryAt'], '2026-12-05T19:10:00Z', 'removed, then reintroduced: the second introduction')
+        self.assertIn('comment 7442856572: notice edited in at 2026-12-05T18:50:00Z, its reset counted from 2026-12-05T18:50:00Z', r['evidence'])
+        aba = [revision(limit_notice('39 minutes'), '2026-12-05T18:50:00Z'), revision(limit_notice('5 minutes'), '2026-12-05T18:40:00Z'), *HISTORY_614]
+        r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(aba)], EVENT_614, lambda c: iter(aba))
+        self.assertEqual(r['retryAt'], '2026-12-05T19:29:00Z', 'countdown A, B, A: from the latest A')
+        self.assertIn('notice edited in at 2026-12-05T18:29:55Z, its reset counted from 2026-12-05T18:50:00Z', r['evidence'][-2])
+
+    def test_an_edited_notice_stays_unknown_when_its_history_proves_nothing(self):
+        def read(history, c=None, event=EVENT_614, statuses=()):
+            return harvest.coderabbit(HEAD, list(statuses), [SKIP_RUN_614], [c or summary_614(history)], event, lambda c: iter(history))
+        cases = {
+            'a person changed the countdown': [revision(limit_notice('1 minute'), '2026-12-05T18:40:00Z', 'hathach', 'User'), *HISTORY_614],
+            'a person took the countdown out': [revision(TICKED_614 + '\n' + harvest.CR_RATE, '2026-12-05T18:40:00Z', 'hathach', 'User'),
+                                                *HISTORY_614],
+            'a person introduced it': [revision(limit_notice(), '2026-12-05T18:29:55Z', 'hathach', 'User'), *HISTORY_614[1:]],
+            'a user named like the bot': [revision(limit_notice(), '2026-12-05T18:29:55Z', 'coderabbitai', 'User'), *HISTORY_614[1:]],
+            'a deleted revision in the walk': [revision(limit_notice() + '\nx', '2026-12-05T18:40:00Z'),
+                                               revision(limit_notice(), '2026-12-05T18:35:00Z', deleted='2026-12-05T18:36:00Z'), *HISTORY_614],
+            'a revision with no body': [HISTORY_614[0], dict(HISTORY_614[1], diff=None), *HISTORY_614[2:]],
+            'no boundary: the history ends with the notice': HISTORY_614[:1],
+            'no history at all': [],
+        }
+        for what, history in cases.items():
+            with self.subTest(what):
+                r = read(history, summary_614(history) if history else summary_614())
+                self.assertEqual(r['state'], 'unknown')
+                self.assertIn('cannot be dated', r['reason'])
+        self.assertEqual(read(HISTORY_614, dict(summary_614(), body=limit_notice('38 minutes')))['state'], 'unknown', 'the body moved on since')
+        self.assertEqual(read(HISTORY_614, dict(summary_614(), updated_at='2026-12-05T18:29:56Z'))['state'], 'unknown', 'so did its edit time')
+        tie = [revision(limit_notice() + '\nfooter', '2026-12-05T18:40:00Z'), *HISTORY_614]
+        r = read(tie, statuses=[status('success', 'Review completed', '2026-12-05T18:29:55Z')])
+        self.assertEqual(r['state'], 'unknown', 'introduced at a status\'s second: one timestamp orders nothing')
+        self.assertIn('share one timestamp', r['reason'])
+
+    def test_an_edited_notice_does_not_outrank_what_came_after_it(self):
+        cosmetic = [revision(limit_notice() + '\nfooter', '2026-12-05T18:40:00Z'), *HISTORY_614]
+        done = status('success', 'Review completed', '2026-12-05T18:35:00Z')
+        r = harvest.coderabbit(HEAD, [done], [SKIP_RUN_614], [summary_614(cosmetic)], EVENT_614, lambda c: iter(cosmetic))
+        self.assertEqual(r['state'], 'reviewed', 'a review after its introduction stands, whatever edit came later')
+        r = harvest.coderabbit(HEAD, [], [], [summary_614()], '2026-12-05T18:35:00Z', lambda c: iter(HISTORY_614))
+        self.assertEqual(r['state'], 'absent', 'introduced before the head event: an older push\'s')
+
+    def test_the_edit_history_is_read_only_for_an_edited_notice_nothing_else_dates(self):
+        def never(c):
+            raise AssertionError('the edit history was read')
+        bot = 'coderabbitai[bot]'
+        body = harvest.CR_WALKTHROUGH + '\n' + harvest.CR_RATE + '\n> ## Review limit reached\n> **Next included review available in 51 minutes.**'
+        paired = comment(bot, body, at='2026-09-25T08:54:33Z', updated='2026-09-25T09:04:19Z', id_=3)
+        cases = {'an unedited notice': ([], [], [comment(bot, harvest.CR_RATE, at='2026-09-25T09:30:00Z')], EVENT),
+                 'a notice its status dates': ([status('success', 'Review rate limited', '2026-09-25T09:04:18Z')], [], [paired], EVENT),
+                 'an edited comment with no notice': ([], [SKIP_RUN_614], [dict(summary_614(), body=TICKED_614)], EVENT_614),
+                 'no head event time': ([], [SKIP_RUN_614], [summary_614()], None)}
+        for what, (statuses, checks, issue, event) in cases.items():
+            with self.subTest(what):
+                harvest.coderabbit(HEAD, statuses, checks, issue, event, never)
+        self.assertEqual(harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614()], None, never)['state'], 'unknown')
+
+    def test_the_edit_history_is_read_a_bounded_page_at_a_time(self):
+        key = lambda cursor=None: ('api', 'graphql', '-f', f'query={harvest.EDITS_QUERY}', '-f', 'id=IC_kwDOUTYqXc8AAAABu6D6fA',
+                                   *(['-f', f'c={cursor}'] if cursor else []))
+        def read(answers):
+            calls = []
+            def gh(*argv):
+                calls.append(argv)
+                return answers[argv]
+            with mock.patch.object(harvest, 'gh_json', gh):
+                return harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614()], EVENT_614, harvest.edit_history), calls
+        r, calls = read({key(): edits_page(HISTORY_614[:2], after='p2')})
+        self.assertEqual((r['kind'], r['retryAt'], calls), ('limited', '2026-12-05T19:08:55Z', [key()]),
+                         'more edits than one page, but the page holds the boundary: no older page read')
+        r, calls = read({key(): edits_page(HISTORY_614[:1], after='p2'), key('p2'): edits_page(HISTORY_614[1:])})
+        self.assertEqual((r['retryAt'], calls), ('2026-12-05T19:08:55Z', [key(), key('p2')]))
+        endless = {key(): edits_page(HISTORY_614[:1], after='p2'), key('p2'): edits_page([HISTORY_614[0]], after='p3'),
+                   key('p3'): edits_page([HISTORY_614[0]], after='p4')}
+        r, calls = read(endless)
+        self.assertEqual((r['state'], len(calls)), ('unknown', harvest.EDIT_PAGES), 'no boundary within the bound')
+        for what, answer in (('errors', {'errors': [{'message': 'Something went wrong'}], 'data': edits_page(HISTORY_614)['data']}),
+                             ('no node', {'data': {'node': None}}), ('no cursor', edits_page(HISTORY_614[:1], after=''))):
+            with self.subTest(what):
+                self.assertEqual(read({key(): answer})[0]['state'], 'unknown')
+        with mock.patch.object(harvest, 'gh_json', side_effect=harvest.Unusable('gh api graphql: HTTP 502')):
+            self.assertEqual(harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614()], EVENT_614, harvest.edit_history)['state'], 'unknown')
+        with mock.patch.object(harvest, 'gh_json', side_effect=harvest.RateLimited('limited', {'resetAt': 'x'})):
+            with self.assertRaises(harvest.RateLimited, msg='GitHub\'s own limit is reported as harvest reports it, never unknown'):
+                harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614()], EVENT_614, harvest.edit_history)
 
     def test_a_rate_limit_status_dates_the_notice_it_edits(self):
         """#82: CodeRabbit edited its walkthrough into a rate-limit notice a second after its "Review rate limited" status."""

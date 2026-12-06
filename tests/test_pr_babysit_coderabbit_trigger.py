@@ -4,6 +4,7 @@ import json
 import sys
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -15,6 +16,7 @@ spec.loader.exec_module(trigger)
 import harvest  # noqa: E402  the script's GET helpers, which call facts.run through harvest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from helpers import guard_survivors  # noqa: E402
+from test_pr_babysit_harvest import EVENT_614, HISTORY_614, SKIP_RUN_614, edits_page, summary_614, threads_page  # noqa: E402
 
 HEAD = 'a' * 40
 BOX = '> - [ ] <!-- {"checkboxId":"e9bb8d72-00e8-4f67-9cb2-caf3b22574fe"} --> 🔍 Trigger review'
@@ -424,6 +426,45 @@ class Request(unittest.TestCase):
         self.assertEqual(self.run_with(retry := RequestRig(comments=[mine]))[1]['outcome'], 'already', 'a retry still finds a standing request first')
         self.assertEqual(retry.posts, [])
         self.assertNotIn('phase', self.run_with(RequestRig())[1], 'only a failed line has a phase')
+
+
+class LimitDatedByItsEditHistory(unittest.TestCase):
+    """#615 through harvest.observe: hathach/agentrc#614's edited notice is asked about only past its reset plus a minute."""
+
+    class Clock(datetime):
+        at = None
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.at
+
+    class Rig(RequestRig):
+        """RequestRig's POST and read-back, with the reads harvest.observe makes of hathach/agentrc#614's head."""
+
+        def run(self, *argv, ok=(0,)):
+            args, path = argv[1:], argv[-1]
+            if args[:2] == ('api', 'graphql'):
+                return 0, json.dumps(edits_page(HISTORY_614) if args[3] == f'query={harvest.EDITS_QUERY}' else threads_page([]))
+            if args[:2] == ('pr', 'view'):
+                return 0, json.dumps({'headRefOid': HEAD, 'headRefName': 'fix', 'headRepository': {'name': 'r'}, 'author': {'login': 'alice'}})
+            pages = {'/statuses?': [], '/check-runs?': {'check_runs': [SKIP_RUN_614]}, '/issues/7/comments?': [summary_614()],
+                     '/pulls/7/reviews?': [], '/pulls/7/comments?': []}
+            got = next((v for k, v in pages.items() if k in path), None)
+            return (0, json.dumps([got])) if got is not None else super().run(*argv, ok=ok)
+
+    def test_the_request_is_posted_after_the_deadline_and_never_before(self):
+        for now, outcome in (('2026-12-05T19:09:54Z', 'notDue'), ('2026-12-05T19:10:00Z', 'requested')):
+            with self.subTest(now):
+                rig = self.Rig()
+                self.Clock.at = datetime.fromisoformat(now.replace('Z', '+00:00'))
+                out = io.StringIO()
+                with mock.patch.object(harvest, 'run', rig.run), mock.patch.object(trigger, 'attempt', rig.attempt), \
+                        mock.patch.object(harvest, 'head_event', return_value=(EVENT_614, 'run 1')), \
+                        mock.patch.object(harvest, 'datetime', self.Clock), redirect_stdout(out):
+                    code = trigger.report(trigger.collect, ['--pr', '7', '--head', HEAD, '--repo', 'o/r', '--request'], seal=True)
+                got = json.loads(out.getvalue())
+                self.assertEqual((code, got['outcome'], got['retryAt']), (0, outcome, '2026-12-05T19:08:55Z'), got)
+                self.assertEqual(len(rig.posts), outcome == 'requested')
 
 
 if __name__ == '__main__':
