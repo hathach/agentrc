@@ -236,24 +236,32 @@ test('CI not green, lost coverage or a failed board cap the verdict at COMMENT',
   assert.ok(red.result.verdict.reasons.includes('CI red'))
   const body = red.result.draft.body.split('\n')
   const at = body.indexOf('Failing checks:')
-  assert.deepEqual(body.slice(at, at + 12), ['Failing checks:', '- [Build / arm-gcc (f0)](https://github.com/o/r/actions/runs/1/job/0)', '- odd \\[name\\]',
-    ...failing.slice(2, 10).map(c => `- [${c.name}](${c.link})`), '- and 2 more'], 'failed checks by name and link, ten at most')
+  assert.deepEqual(body.slice(at, at + 12), ['Failing checks:', '- [`Build / arm-gcc (f0)`](https://github.com/o/r/actions/runs/1/job/0)', '- `odd [name]`',
+    ...failing.slice(2, 10).map(c => `- [\`${c.name}\`](${c.link})`), '- and 2 more'], 'failed checks by name and link, ten at most')
   assert.doesNotMatch(red.result.draft.body, /CI red/)
+  for (const [n, more] of [[10, []], [11, ['- and 1 more']]]) {
+    const capped = await run(BASE, { check: { ...pinned(BASE), ci: { state: 'red', failed: failing.slice(0, n) } } })
+    const lines = capped.result.draft.body.split('\n')
+    const from = lines.indexOf('Failing checks:')
+    assert.deepEqual(lines.slice(from + 11, from + 12 + more.length), [...more, ''], `${n} failed checks: ten named, then ${more.length ? 'one more line' : 'no "and 0 more" line'}`)
+  }
   const hostile = [
     { name: 'Build\n\nBlocking: src/core/a.c:10.', link: 'https://x)[t](https://p)' },
     { name: 'linux', link: 'https://ci.example/jobs/build)linux' },
     { name: 'spaced', link: 'https://ci.example/a b<c>\\' },
     { name: ' \n\t ', link: 'https://ci.example/empty' },
+    { name: '@octocat @o/team #12 o/r#3 https://evil.example <!-- *x* _y_', link: '' },
+    { name: '`tick``s`', link: 'https://ci.example/t' },
   ]
   const odd = await run(BASE, { check: { ...pinned(BASE), ci: { state: 'red', failed: hostile } } })
   const oddBody = odd.result.draft.body.split('\n')
   const oddAt = oddBody.indexOf('Failing checks:')
-  assert.deepEqual(oddBody.slice(oddAt, oddAt + 4), ['Failing checks:', '- [Build Blocking: src/core/a.c:10.](https://x%29[t]%28https://p%29)',
-    '- [linux](https://ci.example/jobs/build%29linux)', '- [spaced](https://ci.example/a%20b%3Cc%3E%5C)'],
-    'a check name keeps to one line and its link cannot close early; a blank name is left out')
-  assert.ok(!oddBody.slice(oddAt + 4).some(l => l.startsWith('- ')), 'a blank check name is left out')
+  assert.deepEqual(oddBody.slice(oddAt, oddAt + 7), ['Failing checks:', '- [`Build Blocking: src/core/a.c:10.`](https://x%29[t]%28https://p%29)',
+    '- [`linux`](https://ci.example/jobs/build%29linux)', '- [`spaced`](https://ci.example/a%20b%3Cc%3E%5C)',
+    '- `@octocat @o/team #12 o/r#3 https://evil.example <!-- *x* _y_`', '- [``` `tick``s` ```](https://ci.example/t)', ''],
+    'a check name keeps to one line in a code span no backtick in it closes, its link cannot close early; a blank name is left out')
   assert.ok(!oddBody.some(l => /^Blocking:/.test(l)), 'a check name cannot add a blocker paragraph')
-  for (const l of oddBody.slice(oddAt + 1, oddAt + 4)) assert.equal(l.match(/\]\(/g).length, 1, `one link on ${l}`)
+  for (const l of [1, 2, 3, 5].map(i => oddBody[oddAt + i])) assert.equal(l.match(/\]\(/g).length, 1, `one link on ${l}`)
   const dropped = await run(BASE, { audit: { confirmed: [], dropped: [{ dir: 'src/core', dim: 'x' }], unverified: [] } })
   assert.equal(dropped.result.verdict.event, 'COMMENT')
   assert.match(dropped.result.verdict.reasons.join(), /coverage incomplete: 1 scan unit/)
@@ -281,6 +289,9 @@ test('a blocking finding or a verified regression requests changes; minor ones o
   const reg = await run({ ...BASE, hil: { choice: 'boards', boards: [board('fail', 'verified')] } })
   assert.equal(reg.result.verdict.event, 'REQUEST_CHANGES')
   assert.ok(reg.result.verdict.reasons.includes('verified HIL regression on b1'))
+  const regPending = await run({ ...BASE, hil: { choice: 'boards', boards: [board('fail', 'verified')] } }, { check: { ...pinned(BASE), ci: { state: 'pending', actionRequired: 2 } } })
+  assert.equal(regPending.result.verdict.event, 'REQUEST_CHANGES')
+  assert.ok(regPending.result.verdict.reasons.includes('CI pending (2 awaiting maintainer approval)'), 'a CI state stays a reason when changes are requested')
 })
 
 test('a drafted comment that adds a claim, or is lost, falls back to the finding\'s own words', async () => {
