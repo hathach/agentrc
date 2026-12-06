@@ -539,6 +539,8 @@ class FailClosed(unittest.TestCase):
         done = status('success', 'Review completed', '2026-12-05T18:35:00Z')
         r = harvest.coderabbit(HEAD, [done], [SKIP_RUN_614], [summary_614(cosmetic)], EVENT_614, lambda c: iter(cosmetic))
         self.assertEqual(r['state'], 'reviewed', 'a review after its introduction stands, whatever edit came later')
+        r = harvest.coderabbit(HEAD, [done], [SKIP_RUN_614], [summary_614(cosmetic)], '2026-12-05T18:29:55Z', lambda c: iter(cosmetic))
+        self.assertEqual(r['state'], 'reviewed', 'introduced at the head event\'s second: a later review still stands')
         r = harvest.coderabbit(HEAD, [], [], [summary_614()], '2026-12-05T18:35:00Z', lambda c: iter(HISTORY_614))
         self.assertEqual(r['state'], 'absent', 'introduced before the head event: an older push\'s')
 

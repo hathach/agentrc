@@ -281,7 +281,7 @@ def coderabbit(head, statuses, checks, issue, event_at, history=None):
             return record('coderabbit', 'unknown', f'a rate-limit notice in an edited comment cannot be dated ({e})', [*ev, f"comment {c['id']}"])
         if latest_at is not None and stamp(notice['created_at']) == latest_at:
             return record('coderabbit', 'unknown', CR_TIED, [*ev, said])
-        if stamp(notice['created_at']) == stamp(event_at):
+        if stamp(notice['created_at']) == stamp(event_at) and (latest_at is None or stamp(notice['created_at']) > latest_at):
             return record('coderabbit', 'unknown', 'a notice was introduced in the head event\'s second', [*ev, said])
         # Placed by its introduction: no later edit, a new countdown included, makes an older notice this head's.
         if applies(notice['created_at'], event_at) and (latest_at is None or stamp(notice['created_at']) > latest_at):
