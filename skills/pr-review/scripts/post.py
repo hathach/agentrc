@@ -24,10 +24,13 @@ settled (resolve_settled(): the draft's resolves, a finding the recheck verified
 with no reply and nothing added to the review, whatever the human later does with it: while the PR is open on the
 draft's head, the thread is open, its root comment reads as the recheck judged it, nobody pushed back since the
 replies the recheck judged (none, when it judged none), and no resolve mark or repair record of ours holds it; a
-finding withdrawn or na, not fixed, also needs a published reply of ours on the thread. Each is marked in
-receipts.resolved once per review, as below; one deferred is due again on the next review (ledger.py's resolve_due), and
-one held (an earlier resolve of ours unconfirmed or reopened since, a review the human deleted included, or a repair
-record's hold) is never resolved again by itself. The output's `resolved` lists the review's marks. A draft saved
+finding withdrawn or na, not fixed, also needs a published reply of ours on the thread. The thread and the PR are read
+again just before each resolve, deferring it on a reply, a push or a close since. Each is marked in receipts.resolved
+once per review, as below; one deferred is due again on the next review (ledger.py's resolve_due), and one held (an
+earlier resolve of ours unconfirmed or reopened since, a review the human deleted included, unless its finding stood
+again on the PR since: ledger.py's resolve_marks; or a repair record's hold) is never resolved again by itself. A run
+that stops before its resolves leaves them to the next (ledger.py's resolves_left, which ledger.py next posts again
+for), an --auto rerun on a review handed over included. The output's `resolved` lists the review's marks. A draft saved
 while reviews still drafted fix notes keeps them in draft.replies: none is posted, each note's thread is resolved the
 same way; a pending review an older run made with fix notes resolves each published note's thread once submitted, as
 below, unless a resolve mark holds it (the review's own from its post, or another publication's).
@@ -99,8 +102,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ledger import (DRAFTS, ONLINE, OPEN, SETTLED, UNSETTLED, add_answers, answer_root, answered_ids, answers_of, claim,  # noqa: E402
                     holder, last, live_digest, mark_hold, note_hold, read_digest, open_answers, owner_of, publications, published_at,
-                    pushback, reached, receipted, repair_hold, repairs, stale, submitted_last, thread_roots, digest as ledger_digest,
-                    ledger_path, load, locked, repo_of, store)
+                    pushback, reached, receipted, repair_hold, repairs, resolve_marks, resolves_left, stale, submitted_last,
+                    thread_roots, digest as ledger_digest, ledger_path, load, locked, repo_of, store)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'pr-babysit' / 'scripts'))
 from facts import FULL_SHA, Parser, Unusable, attempt  # noqa: E402
@@ -112,6 +115,8 @@ EVENT = {v: k for k, v in STATE.items()}
 ADD_REPLY = ('mutation($r:ID!,$t:ID!,$b:String!){addPullRequestReviewThreadReply('
              'input:{pullRequestReviewId:$r,pullRequestReviewThreadId:$t,body:$b}){comment{databaseId}}}')
 RESOLVE = 'mutation($t:ID!){resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}'
+THREAD = ('query($t:ID!){node(id:$t){...on PullRequestReviewThread{isResolved comments(first:100){nodes{databaseId}}'
+          'pullRequest{headRefOid state}}}}')
 
 
 def marker(review):
@@ -347,13 +352,6 @@ def stage(repo, pr, led, review, login, persist):
     return staged
 
 
-def resolves_of(review):
-    """(finding id, root comment id) of each thread the draft resolves as it is posted: the workflow's resolves, and in
-    a draft saved while reviews still drafted fix notes, each note's thread (draft.replies), its note never posted."""
-    d = review['draft']
-    return list(dict.fromkeys((x['findingId'], x['commentId']) for x in [*d.get('resolves', []), *d.get('replies', [])]))
-
-
 def resolve(thread_id):
     """(True, None) once GitHub answers the thread resolved, else (False, why)."""
     data, err = graphql(RESOLVE, t=thread_id)
@@ -363,7 +361,9 @@ def resolve(thread_id):
 
 def settle_why(led, review, f, root, t, snap, head, shut, earlier):
     """('observed' | 'held' | 'deferred', why) for a resolve resolve_settled() may not send, else (None, None)."""
-    if not f or f['status'] in OPEN:
+    if not f:
+        return 'deferred', 'the review holds no such finding'
+    if f['status'] in OPEN:
         return 'deferred', 'the finding stands in this review'
     if not t:
         return 'deferred', 'no review thread holds the comment'
@@ -391,24 +391,41 @@ def settle_why(led, review, f, root, t, snap, head, shut, earlier):
     return ('deferred', why) if why else (None, None)
 
 
+def thread_now(t, head):
+    """settle_why()'s answer for thread `t` read again just before its resolve: a reply, a push or a close since the
+    snapshot defers it (GitHub's resolve takes no precondition, so this only narrows the window to one round trip)."""
+    data, err = graphql(THREAD, t=t['threadId'])
+    node = (data or {}).get('node') or {}
+    pr = node.get('pullRequest') or {}
+    if not node or not pr:
+        return 'deferred', f"the thread could not be read again: {err or 'no thread in the answer'}"
+    if pr.get('state') != 'OPEN':
+        return 'deferred', f"the PR is {str(pr.get('state')).lower()}"
+    if pr.get('headRefOid') != head:
+        return 'deferred', f"the PR head moved to {pr.get('headRefOid')} since the review"
+    if node.get('isResolved'):
+        return 'observed', None
+    ids = [c.get('databaseId') for c in (node.get('comments') or {}).get('nodes') or []]
+    return ('deferred', 'new replies since its recheck') if ids != t['commentIds'] else (None, None)
+
+
 def resolve_settled(repo, pr, led, review, login, persist):
-    """Resolve each thread of resolves_of(review), with no reply of ours, as its review is posted: once per review, while
-    the guards settle_why() reads afresh pass. Returns the review's marks in receipts.resolved."""
+    """Resolve each thread ledger.py's resolves_left(review) names, with no reply of ours, as its review is posted: once
+    per review, while the guards settle_why() reads afresh pass, and the thread and the PR read again just before
+    (thread_now()). Returns the review's marks in receipts.resolved."""
     marks = review['receipts'].setdefault('resolved', [])
-    done = {(m['findingId'], m['commentId']) for m in marks}
-    want = [x for x in resolves_of(review) if x not in done]
+    want = resolves_left(review)
     if not want:
         return marks
     snap = snapshot(repo, pr, login, receipted(led))
     head, shut = head_if_open(repo, pr)
     roots, by_id = thread_roots(snap), {f['id']: f for f in review['findings']}
-    # Our last resolve mark on each thread from any other publication, a review the human deleted included: its resolve
-    # stands on GitHub all the same.
-    earlier = {(m['findingId'], m['commentId']): m for p, _ in publications(led) if p is not review
-               for m in (p.get('receipts') or {}).get('resolved') or []}
+    earlier = resolve_marks(led, skip=review)
     for fid, root in want:
         t = roots.get(root)
         state, why = settle_why(led, review, by_id.get(fid), root, t, snap, head, shut, earlier)
+        if state is None:
+            state, why = thread_now(t, review['head'])
         mark = {'findingId': fid, 'commentId': root, 'state': state or 'sent', 'error': why}
         marks.append(mark)
         if state is None:
@@ -435,8 +452,7 @@ def resolve_threads(repo, pr, led, review, want, login, persist):
     bodies = {c['id']: c.get('body') or '' for c in public}
     own = {(m['findingId'], m['commentId']): m for m in marks}
     # Not for an answer: a concession may answer a finding that stood again since, which an earlier resolve never holds.
-    earlier = {(m['findingId'], m['commentId']): m for p, _ in publications(led) if p is not review
-               for m in (p.get('receipts') or {}).get('resolved') or []}
+    earlier = resolve_marks(led, skip=review)
     for f, root, kind in want:
         t = by_root.get(root)
         replies = live_thread(public, root)
@@ -656,10 +672,10 @@ def publish_auto(repo, pr, led, review, event, login, recovering, persist, hold=
     earlier = bool((rec.get('review') or {}).get('sent'))
     if not publish_review(repo, pr, review, login, recovering, persist):
         if not rec['review'].get('sent'):
-            return {'status': 'failed', 'review': rec['review'], 'staged': rec.get('staged', [])}
+            return {'status': 'failed', 'review': rec['review'], 'staged': rec.get('staged', []), 'resolved': rec.get('resolved', [])}
         review['status'] = 'uncertain'
         persist()
-        return {'status': 'uncertain', 'review': rec['review'], 'staged': rec.get('staged', [])}
+        return {'status': 'uncertain', 'review': rec['review'], 'staged': rec.get('staged', []), 'resolved': rec.get('resolved', [])}
     review['status'] = 'drafted'
     persist()
     # Resolved whatever becomes of the review: handed over, submitted, or deleted by the human.
@@ -686,10 +702,12 @@ def publish_draft(repo, pr, led, review, login, recovering, persist):
     review['publish'] = 'draft'
     ok = publish_review(repo, pr, review, login, recovering, persist)
     if not ok and not rec['review'].get('sent'):
-        return {'status': 'failed', 'review': rec['review'], 'staged': rec.get('staged', [])}
+        return {'status': 'failed', 'review': rec['review'], 'staged': rec.get('staged', []), 'resolved': rec.get('resolved', [])}
     if ok:
-        # Resolved once the review is on GitHub, whatever the human then does with it; after a push, deferred.
+        # Resolved once the review is on GitHub, whatever the human then does with it; after a push, deferred. Stored
+        # drafted first, so a run that dies before its resolves leaves them to a rerun (ledger.py's resolves_left).
         review['status'] = 'drafted'
+        persist()
         resolve_settled(repo, pr, led, review, login, persist)
     # After a push the review is only found again: answers judged on the old head are not added to it.
     staged = stage(repo, pr, led, review, login, persist) if ok and not recovering else rec.get('staged', [])
@@ -905,6 +923,9 @@ def collect(argv):
         unchecked = first_line_unchecked(review)
         handed = (review['receipts'].get('review') or {}).get('handedOver')
         if a.auto and handed:
+            if review['status'] == 'drafted' and resolves_left(review):
+                # A run that died before its resolves left the review to be handed over: they are made all the same.
+                resolve_settled(repo, a.pr, led, review, gh_json('api', 'user')['login'], persist)
             return {'status': review['status'], 'review': review['receipts']['review'], 'handedOver': handed,
                     'resolved': review['receipts'].get('resolved', []), 'firstLineUnchecked': unchecked}
         mode = 'auto' if a.auto else 'draft'

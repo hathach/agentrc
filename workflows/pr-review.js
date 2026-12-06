@@ -551,13 +551,17 @@ const checked = items.length && written ? await agent(
 // A comment the check flags, lost, unchecked or off its format falls back to the finding's own words, never its
 // verification; its first line is then unverified, which holds auto-post when that line is all the body shows.
 const template = (severity, why) => `**${severity || 'finding'}**: ${why}`
-// A finding an auto-fix repair resolved (post.py --fixed) that the recheck finds still standing is raised again on a
-// new comment: its old thread is resolved, so nothing visible states it. A held thread (reopened since, or its
-// state unconfirmed) is not: the snapshot shows it open or the human settles it.
+// A finding the recheck finds still standing on a thread a resolve of ours closed is raised again on a new comment: its
+// old thread is resolved, so nothing visible states it. That resolve is an auto-fix repair's (post.py --fixed), or a
+// verified fix's as a pending review was posted that the human then deleted (ledger.py's resolvedByUs). A held thread
+// (reopened since, or its state unconfirmed) is not: the snapshot shows it open or the human settles it.
 const repairedOf = (f) => (earlier[f.id] || {}).repair
+const repairClosed = (f) => (repairedOf(f) || {}).resolved
 const heldOf = (f) => (prior.heldThreads || []).some(h => h.findingId === f.id && h.commentId === (earlier[f.id] || {}).commentId)
-const reraised = carriedOut.filter((f, i) => rechecked[i] && ['open', 'upheld'].includes(f.status) && (repairedOf(f) || {}).resolved && !heldOf(f))
-const repairNote = (f) => `The repair in ${repairedOf(f).head.slice(0, 12)} did not fix this; its earlier thread was resolved.`
+const reraised = carriedOut.filter((f, i) => rechecked[i] && ['open', 'upheld'].includes(f.status) &&
+  (repairClosed(f) || (earlier[f.id] || {}).resolvedByUs) && !heldOf(f))
+const repairNote = (f) => repairClosed(f) ? `The repair in ${repairedOf(f).head.slice(0, 12)} did not fix this; its earlier thread was resolved.`
+  : 'An earlier recheck found this fixed and resolved its thread; it still stands.'
 // A comment the human edited is restated as they left it, the repair note below it. A regrade replaces its old grade
 // marker; a heading the human changed stays.
 const regraded = (f, text) => {
@@ -579,8 +583,8 @@ const comments = [...items.map((x, i) => {
 // post.py resolves our thread as it posts the draft, with no reply of ours: a finding this recheck verified fixed, and
 // a due resolve (ledger.py's resolve_due) whose reply of ours is on the thread, reconfirmed settled. A discussion's
 // draft is never posted (ledger.py save merges only its findings), so a finding it judges fixed stays due. A finding
-// this recheck answers (a conceded or upheld pushback) is left to that answer: a concession resolves its thread only
-// once the human submits it, never at post time while it is still private.
+// this recheck withdraws with an answer (a conceded pushback) is left to that answer: a concession resolves its thread
+// only once the human submits it, never at post time while it is still private.
 const answered = (i) => (carriedOut[i].disputes || []).some(d => d.answer)
 const settledAway = (i) => rechecked[i] && ['fixed', 'na', 'withdrawn'].includes(carriedOut[i].status) && !answered(i)
 const resolves = carried.filter((f, i) => Number.isInteger(f.commentId) && settledAway(i) &&

@@ -823,7 +823,8 @@ test('a finding an auto-fix repair noted gets no second fix note, and one still 
   assert.deepEqual([fixed.result.draft.resolves, fixed.result.draft.comments], [[{ findingId: 'pr7-f1', commentId: 901 }], []],
     'only a resolve, which post.py finds done or holds by the repair record')
   const unsure = await run(inc, { ledger: repaired({ ...done, state: 'uncertain', resolved: false }), recheck: () => ({ state: 'fixed', reason: 'guarded now' }), check: pinned(inc) })
-  assert.ok(!('replies' in unsure.result.draft), 'an unconfirmed note is reconciled, never noted twice')
+  assert.deepEqual([unsure.result.draft.resolves, unsure.result.draft.comments], [[{ findingId: 'pr7-f1', commentId: 901 }], []],
+    'an unconfirmed note gets only the resolve, which post.py holds by the repair record, never a second note')
   const still = await run(inc, { ledger: repaired(done), recheck: () => ({ state: 'open', reason: 'still overruns' }), check: pinned(inc) })
   assert.deepEqual(still.result.draft.comments, [{ path: 'src/core/a.c', line: 10, finding: 0,
     body: '**high**: overrun past the buffer end\n- The repair in cccccccccccc did not fix this; its earlier thread was resolved.', firstLineUnchecked: true }],
@@ -856,6 +857,13 @@ test('a finding an auto-fix repair noted gets no second fix note, and one still 
   assert.deepEqual(unedited.result.draft.comments.map(c => [c.body, c.firstLineUnchecked]), [[`**high**: ${wordy(85)}${NOTE}`, true]])
   const visible = await run(inc, { ledger: repaired({ ...done, resolved: false }), recheck: () => ({ state: 'open', reason: 'still' }), check: pinned(inc) })
   assert.deepEqual(visible.result.draft.comments, [], 'its thread is still open, so its comment still states it')
+  const ours = { ...repaired(null), open: [{ ...repaired(null).open[0], resolvedByUs: true }] }
+  const closedByUs = await run(inc, { ledger: ours, recheck: () => ({ state: 'open', reason: 'still overruns' }), check: pinned(inc) })
+  assert.deepEqual(closedByUs.result.draft.comments, [{ path: 'src/core/a.c', line: 10, finding: 0,
+    body: '**high**: overrun past the buffer end\n- An earlier recheck found this fixed and resolved its thread; it still stands.', firstLineUnchecked: true }],
+    'a thread our resolve closed as a review the human then deleted was posted: raised again, as a repair is')
+  const oursHeld = { ...ours, heldThreads: [{ findingId: 'pr7-f1', commentId: 901, why: 'resolve unconfirmed' }] }
+  assert.deepEqual((await run(inc, { ledger: oursHeld, recheck: () => ({ state: 'open', reason: 'still' }), check: pinned(inc) })).result.draft.comments, [])
   const reopenedThread = { ...repaired(done), heldThreads: [{ findingId: 'pr7-f1', commentId: 901, why: 'reopened after it was resolved' }] }
   const restated = await run(inc, { ledger: reopenedThread, recheck: () => ({ state: 'open', reason: 'still' }), check: pinned(inc) })
   assert.deepEqual(restated.result.draft.comments, [], 'reopened since the repair resolved it, its thread states it again')

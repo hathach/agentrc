@@ -24,7 +24,8 @@ out, naming that run's token. It
 first settles the pending reviews of ours on the ledger (post.py
 --sync): what the human submitted or deleted on GitHub is recorded, and one still
 pending, or a post never confirmed, refuses the run. Then it brings the last review's standing
-findings to the PR as it reads now (post.py's reconcile(), which has the rule, reported as `reconciled`); a
+findings, and a settled one's edited inline comment, whose resolve may be due, to the PR as it reads now (post.py's
+reconcile(), which has the rule, reported as `reconciled`); a
 listing it cannot read refuses. It reads the ledger to choose the mode:
 `same` when the head was reviewed already, `incremental` when the last reviewed head is an ancestor
 (scope: last head..head, or after a base merge, which moved the merge base,

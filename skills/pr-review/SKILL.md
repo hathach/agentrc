@@ -138,8 +138,12 @@ creates the review, `post.py` resolves that finding's thread of ours, and the
 thread of a due resolve the recheck reconfirmed, whatever the human then does
 with the review, while the PR is open on the reviewed head, the thread is open,
 our comment reads as the recheck judged it and nobody pushed back since the
-replies it judged; otherwise the resolve is deferred, due again on the next
-review (`post.py`'s docstring has the rules).
+replies it judged, the thread and the head read again just before each resolve;
+otherwise the resolve is deferred, due again on the next review (`post.py`'s
+docstring has the rules). A post that stops before its resolves is run again
+(`ledger.py next`). Should the human delete that review, a finding it resolved
+stands again on the review before; if the next recheck still finds it standing,
+it is raised again on a new comment, as nothing visible states it any more.
 Auto-post, when the request names it: the review is submitted as `COMMENT` or
 `REQUEST_CHANGES`, never `APPROVE`, with the same resolves of our own threads
 whose fix a recheck verified. It is the same pending review, submitted
@@ -275,7 +279,8 @@ only when submitted as drafted; the threads of published concessions are
 resolved unless the head moved or someone replied since, in which case the next
 review rechecks them first (`post.py`'s docstring has the rules). The threads
 of findings found fixed were resolved when the review was created, whether the
-human submits or deletes it. `post.py` reports `uncertain` or `partial` when it cannot prove what landed:
+human submits or deletes it, except those `post.py`'s `resolved` names deferred,
+due again on the next review, or held. `post.py` reports `uncertain` or `partial` when it cannot prove what landed:
 it never sends again blind, and the next run looks for it; reconcile by hand
 what it names. A `handedOver` auto review is the human's pending review, with
 its reason; once they submit it, `post.py --pr N --expected-head SHA` publishes
