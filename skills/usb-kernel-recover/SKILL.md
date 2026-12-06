@@ -333,9 +333,11 @@ Observed: 5 boards missing with a completely clean D-state list, because
   lock (a usbtest `USBDEVFS_IOCTL` wedge) is unmeasured, and one earlier re-bind
   hung and left the controller with **no driver** and every fixture offline.
   Recover that with `pci-bind <addr>` only once that re-bind has ended: a BLOCKER
-  line reading `holding` means its survivor keeps every lock and the host fence,
-  so `pci-bind` cannot take them until `hil_lock.py release --token <token>`, and
-  a survivor that cannot end goes to the contract's terminal recovery.
+  line reading `holding` means the reservation keeps every lock and the host
+  fence, for a survivor of the re-bind or for a fence the ended re-bind could not
+  clear, so run no `pci-bind` until `hil_lock.py release --token <token>`
+  succeeds; a survivor that cannot end or a fence that will not clear goes to the
+  contract's terminal recovery.
 - **Writing `/sys/bus/pci/devices/<addr>/reset`** — a controller without FLR turns
   it into a bus reset behind a live driver: card halted, host power cycle.
 - **Resetting a victim's board.** Two boards were reset innocently before anyone
