@@ -500,6 +500,17 @@ class FailClosed(unittest.TestCase):
                 r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(history)], EVENT_614, lambda c: iter(history))
                 self.assertEqual(r['retryAt'], '2026-12-05T20:08:00Z')
                 self.assertIn('notice edited in at 2026-12-05T18:29:55Z, its reset counted from 2026-12-05T19:31:00Z', r['evidence'][-2])
+        for between in ('2026-12-05T18:50:00Z', '2026-12-05T19:00:00Z'):
+            with self.subTest('a CodeRabbit edit keeping the countdown before the repeat', at=between):
+                history = [revision(limit_notice('37 minutes'), '2026-12-05T19:10:00Z'), revision(limit_notice('37 minutes') + '\nfooter', between),
+                           first, *HISTORY_614[1:]]
+                r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(history)], EVENT_614, lambda c: iter(history))
+                self.assertEqual(r['retryAt'], '2026-12-05T19:47:00Z')
+                self.assertIn('notice edited in at 2026-12-05T18:29:55Z, its reset counted from 2026-12-05T19:10:00Z', r['evidence'][-2])
+        chained = [revision(limit_notice('37 minutes') + '\nfooter', '2026-12-05T19:40:00Z'), revision(limit_notice('37 minutes'), '2026-12-05T19:10:00Z'),
+                   revision(limit_notice('37 minutes') + '\nfooter', '2026-12-05T19:00:00Z'), first, *HISTORY_614[1:]]
+        r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(chained)], EVENT_614, lambda c: iter(chained))
+        self.assertEqual(r['retryAt'], '2026-12-05T19:47:00Z', 'an edit inside the repeat\'s window starts no limit, though past an earlier edit\'s')
         late = [revision(limit_notice('37 minutes').replace('[x]', '[ ]'), '2026-12-05T19:31:00Z', 'hathach', 'User'), first, *HISTORY_614[1:]]
         r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(late)], EVENT_614, lambda c: iter(late))
         self.assertEqual(r['retryAt'], '2026-12-05T19:06:55Z', 'a person\'s edit after the window starts no new limit')
@@ -541,6 +552,14 @@ class FailClosed(unittest.TestCase):
         self.assertEqual(r['state'], 'reviewed', 'a review after its introduction stands, whatever edit came later')
         r = harvest.coderabbit(HEAD, [done], [SKIP_RUN_614], [summary_614(cosmetic)], '2026-12-05T18:29:55Z', lambda c: iter(cosmetic))
         self.assertEqual(r['state'], 'reviewed', 'introduced at the head event\'s second: a later review still stands')
+        relimit = [revision(limit_notice('37 minutes') + '\nfooter', '2026-12-05T19:35:00Z'), revision(limit_notice('37 minutes'), '2026-12-05T19:31:00Z'),
+                   revision(limit_notice('37 minutes'), '2026-12-05T18:29:55Z'), *HISTORY_614[1:]]
+        for at in ('2026-12-05T19:20:00Z', '2026-12-05T19:31:00Z'):
+            with self.subTest('a re-limit after a newer review', at=at):
+                r = harvest.coderabbit(HEAD, [status('success', 'Review completed', at)], [SKIP_RUN_614], [summary_614(relimit)], EVENT_614,
+                                       lambda c: iter(relimit))
+                self.assertEqual(r['state'], 'unknown')
+                self.assertIn('counted again after a newer status or run', r['reason'])
         r = harvest.coderabbit(HEAD, [], [], [summary_614()], '2026-12-05T18:35:00Z', lambda c: iter(HISTORY_614))
         self.assertEqual(r['state'], 'absent', 'introduced before the head event: an older push\'s')
 

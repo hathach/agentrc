@@ -281,10 +281,13 @@ def coderabbit(head, statuses, checks, issue, event_at, history=None):
             return record('coderabbit', 'unknown', f'a rate-limit notice in an edited comment cannot be dated ({e})', [*ev, f"comment {c['id']}"])
         if latest_at is not None and stamp(notice['created_at']) == latest_at:
             return record('coderabbit', 'unknown', CR_TIED, [*ev, said])
-        if stamp(notice['created_at']) == stamp(event_at) and (latest_at is None or stamp(notice['created_at']) > latest_at):
+        newer = latest_at is None or stamp(notice['created_at']) > latest_at
+        if stamp(notice['created_at']) == stamp(event_at) and newer:
             return record('coderabbit', 'unknown', 'a notice was introduced in the head event\'s second', [*ev, said])
+        if applies(notice['created_at'], event_at) and not newer and latest_at <= stamp(notice['updated_at']):
+            return record('coderabbit', 'unknown', 'a rate-limit notice was counted again after a newer status or run', [*ev, said])
         # Placed by its introduction: no later edit, a new countdown included, makes an older notice this head's.
-        if applies(notice['created_at'], event_at) and (latest_at is None or stamp(notice['created_at']) > latest_at):
+        if applies(notice['created_at'], event_at) and newer:
             dated.append(notice)
             ev = [*ev, said]
     if rate and event_at is None:
@@ -343,8 +346,7 @@ def dated_notice(c, revisions):
     if not newest or not whole(newest) or newest['diff'] != c['body'] or stamp(newest['editedAt']) != stamp(c['updated_at']):
         raise Unusable('its newest revision is not the comment as read')
     by_cr = lambda r: ((r.get('editor') or {}).get('__typename'), (r.get('editor') or {}).get('login')) == CR_EDITOR
-    start = counted = newest
-    later_cr = newest if by_cr(newest) else None
+    start, run = newest, [newest]
     current, same = countdown(newest['diff']), True
     for r in revisions:
         if not whole(r):
@@ -352,17 +354,19 @@ def dated_notice(c, revisions):
         if CR_RATE not in r['diff']:
             break
         same = same and countdown(r['diff']) == current
-        ended = same and later_cr and retry_at({'body': r['diff'], 'updated_at': r['editedAt']})
-        if ended and stamp(ended) <= stamp(later_cr['editedAt']):
-            # CodeRabbit repeating the text after the window ran out posted a new limit (PR #598).
-            same, counted = False, later_cr
-        counted = r if same else counted
-        later_cr = r if same and by_cr(r) else later_cr
+        run += [r] if same else []
         start = r
     else:
         # The oldest revision is the body the comment was posted with.
         if stamp(start['editedAt']) != stamp(c['created_at']):
             raise Unusable('its history ends before the edit that introduced it')
+    counted = run[-1]
+    for r in reversed(run[:-1]):
+        # CodeRabbit repeating the text after the window ran out posted a new limit (PR #598); oldest first, so an
+        # edit inside a window is never read as one.
+        ended = retry_at({'body': counted['diff'], 'updated_at': counted['editedAt']})
+        if ended and by_cr(r) and stamp(ended) <= stamp(r['editedAt']):
+            counted = r
     if not by_cr(start):
         raise Unusable(f"the edit at {start['editedAt']} that introduced it is not CodeRabbit's")
     if not by_cr(counted):
