@@ -294,7 +294,8 @@ def coderabbit(head, statuses, checks, issue, event_at, history=None):
         return record('coderabbit', 'unknown', 'a rate-limit notice, and the head event time is unknown', [*ev, f"comment {rate[0]['id']}"])
     fresh = [c for c in rate if c['created_at'] == c['updated_at'] and applies(c['created_at'], event_at)] + dated
     if fresh:
-        limited, why = newest_reading(fresh, 'created_at', retry_at)
+        # Ordered by when each limit was proven: a dated notice's updated_at is its renewal, its created_at only placed it.
+        limited, why = newest_reading(fresh, 'updated_at', retry_at)
         return limited_record('rate-limited after the head event', limited or fresh[0], why, ev, None)
     if s and run_ and s_at == run_at:
         a, b = coderabbit_status(s, ev, head), coderabbit_run(run_, ev, head, stickies)

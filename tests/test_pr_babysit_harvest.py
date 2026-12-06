@@ -511,6 +511,13 @@ class FailClosed(unittest.TestCase):
                    revision(limit_notice('37 minutes') + '\nfooter', '2026-12-05T19:00:00Z'), first, *HISTORY_614[1:]]
         r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(chained)], EVENT_614, lambda c: iter(chained))
         self.assertEqual(r['retryAt'], '2026-12-05T19:47:00Z', 'an edit inside the repeat\'s window starts no limit, though past an earlier edit\'s')
+        renewed = [revision(limit_notice('37 minutes'), '2026-12-05T19:10:00Z'), first, *HISTORY_614[1:]]
+        between = comment('coderabbitai[bot]', harvest.CR_RATE + '\n> ## Review limit reached\n> **Next included review available in 17 minutes.**',
+                          at='2026-12-05T18:50:00Z', id_=99)
+        for issue in ([summary_614(renewed), between], [between, summary_614(renewed)]):
+            with self.subTest('an unedited notice between its introduction and its repeat', first=issue[0]['id']):
+                r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], issue, EVENT_614, lambda c: iter(renewed))
+                self.assertEqual(r['retryAt'], '2026-12-05T19:47:00Z', 'the newest proven limit decides, not the newest introduction')
         late = [revision(limit_notice('37 minutes').replace('[x]', '[ ]'), '2026-12-05T19:31:00Z', 'hathach', 'User'), first, *HISTORY_614[1:]]
         r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(late)], EVENT_614, lambda c: iter(late))
         self.assertEqual(r['retryAt'], '2026-12-05T19:06:55Z', 'a person\'s edit after the window starts no new limit')
