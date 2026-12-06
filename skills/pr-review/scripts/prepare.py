@@ -39,7 +39,7 @@ their diff before building anything. `ci` summarises the head's checks:
 (lib/check_runs.py's gated_runs, the approval gate on a fork PR): such a run registers no check, so it makes the state
 `pending` unless red, counts in `actionRequired` and is named in `blocker`; runs that cannot be read leave `unknown`
 unless red or pending, `blocker` saying why. `blocker` is absent otherwise. `failed` lists the checks that failed,
-errored or timed out (a cancelled or stale one makes the state red but is not listed), each {name: its workflow and
+errored, timed out or were cancelled (a stale one makes the state red but is not listed), each {name: its workflow and
 check name, link}; it is absent when none did. It is all the review body says of CI: a `Failing checks:` list naming
 the first ten, each linked, then `- and N more` for the rest.
 
@@ -103,8 +103,8 @@ TOOLING = re.compile(r'(^|/)(CMakeLists\.txt|Makefile|[^/]+\.(cmake|mk|py|sh|ps1
 PASSED = {'SUCCESS', 'SKIPPED', 'NEUTRAL'}
 PENDING = {'PENDING', 'QUEUED', 'IN_PROGRESS', 'WAITING', 'REQUESTED', 'EXPECTED', 'ACTION_REQUIRED'}
 FAILED = {'FAILURE', 'ERROR', 'TIMED_OUT', 'STARTUP_FAILURE', 'CANCELLED', 'STALE'}
-# Red, but nothing in the PR to fix: a cancelled or stale check is left out of `failed`.
-BROKEN = FAILED - {'CANCELLED', 'STALE'}
+# Red, but nothing in the PR to fix: GitHub marks a check run stale when it stays incomplete for 14 days.
+BROKEN = FAILED - {'STALE'}
 RUN_LOCK = re.compile(r'pr-review (\d+) running ([0-9a-f]+)')
 WRITE = ('admin', 'maintain', 'push')
 MAX_GROUPS = 6

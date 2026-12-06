@@ -301,7 +301,7 @@ carries the earlier findings, replies and receipts.
 - The review body repeats no inline comment: at most one direction bullet,
   blocker and dispute places, other reviewers' claims we confirmed by link or
   place, the failed CI checks by name and link (the first ten, then
-  `- and N more`; a cancelled or stale check is not listed), coverage when it
+  `- and N more`; a stale check is not listed), coverage when it
   is not clean, the boards when any ran, and one line per finding off the diff, its
   comment's first line. Never a bare CI state: red, pending, unknown or
   unobserved CI and the count awaiting approval are verdict reasons only,

@@ -621,10 +621,11 @@ class Prepare(Case):
             {'name': 'old', 'state': 'STALE'}], 8
         ci = self.prepare()['ci']
         self.assertEqual(ci['state'], 'red')
-        self.assertEqual(ci['failed'], [{'name': 'Build / arm-gcc (stm32f4)', 'link': link}, {'name': 'hil', 'link': ''}])
-        self.gh.checks = [{'name': 'superseded', 'state': 'CANCELLED'}, {'name': 'old', 'state': 'STALE'}]
+        self.assertEqual(ci['failed'], [{'name': 'Build / arm-gcc (stm32f4)', 'link': link}, {'name': 'hil', 'link': ''},
+                                        {'name': 'Build / superseded', 'link': 'https://z'}])
+        self.gh.checks = [{'name': 'old', 'state': 'STALE'}]
         ci = self.prepare()['ci']
-        self.assertEqual((ci['state'], ci.get('failed')), ('red', None), 'cancelled or stale is red with nothing to list')
+        self.assertEqual((ci['state'], ci.get('failed')), ('red', None), 'stale is red with nothing to list')
 
     def test_a_head_whose_actions_runs_wait_for_approval_is_pending_never_green(self):
         # #545: adafruit/Adafruit_TinyUSB_Arduino#591, Build and HIL completed/action_required, only the bots' checks listed.
