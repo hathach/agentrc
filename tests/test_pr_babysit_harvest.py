@@ -512,6 +512,9 @@ class FailClosed(unittest.TestCase):
         r = read(tie, statuses=[status('success', 'Review completed', '2026-12-05T18:29:55Z')])
         self.assertEqual(r['state'], 'unknown', 'introduced at a status\'s second: one timestamp orders nothing')
         self.assertIn('share one timestamp', r['reason'])
+        r = read(tie, event='2026-12-05T18:29:55Z')
+        self.assertEqual(r['state'], 'unknown', 'introduced at the head event\'s second: one timestamp orders nothing')
+        self.assertIn('head event\'s second', r['reason'])
 
     def test_an_edited_notice_does_not_outrank_what_came_after_it(self):
         cosmetic = [revision(limit_notice() + '\nfooter', '2026-12-05T18:40:00Z'), *HISTORY_614]
