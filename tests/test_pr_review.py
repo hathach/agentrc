@@ -1895,6 +1895,21 @@ class Draft(PostCase):
         self.gh.threads[0]['isResolved'] = False
         self.assertEqual([o['resolvedByUs'] for o in self.show()['open']], [False], 'reopened: the thread states it again')
 
+    def test_a_later_deleted_recheck_that_found_the_thread_resolved_keeps_our_resolve_attributed(self):
+        root = self.fixed()
+        self.post()
+        self.gh.delete(self.rid())
+        p = self.prepare()
+        self.recheck(p, root)
+        self.assertEqual(self.marks(self.post()), [('observed', None)])
+        self.gh.delete(self.rid())
+        p = self.prepare()
+        self.assertEqual([(o['id'], o['resolvedByUs']) for o in self.show()['open']], [('pr7-f1', True)],
+                         'the later post sent no resolve: the thread stays closed by ours')
+        self.gh.threads[0]['isResolved'] = False
+        self.recheck(p, root)
+        self.assertEqual(self.marks(self.post()), [('held', 'reopened after it was resolved')])
+
     def test_a_finding_standing_again_after_a_deleted_review_resolved_it_is_resolved_once_fixed_again(self):
         root = self.fixed()
         self.post()
@@ -2957,6 +2972,17 @@ class ResolveDue(unittest.TestCase):
                          'its resolve stands on GitHub whatever became of the review')
         led['reviews'].append({'status': 'posted', 'receipts': {}, 'findings': [{'id': 'f1', 'commentId': 9, 'status': 'open'}]})
         self.assertEqual(ledger.resolve_marks(led), {}, 'standing again on the PR: the mark no longer counts')
+
+    def test_a_concession_resolve_deferred_after_our_resolve_was_reopened_is_due_again(self):
+        ours = {'resolved': [{'findingId': 'f1', 'commentId': 9, 'state': 'resolved'}]}
+        conceded = {'staged': [{'kind': 'answer', 'findingId': 'f1', 'commentId': 9, 'replyId': 10, 'state': 'published', 'resolve': True}],
+                    'resolved': [{'findingId': 'f1', 'commentId': 9, 'state': 'deferred', 'error': 'the PR is closed'}]}
+        self.assertEqual(self.due(('fixed', ours), ('withdrawn', conceded)), ({'f1': {'replied': True}}, []),
+                         'the deferred mark replaces our reopened resolve: due again, not held')
+        conceded['resolved'][0].update(state='observed', error=None)
+        self.assertEqual(self.due(('fixed', ours), ('withdrawn', conceded)),
+                         ({}, [{'findingId': 'f1', 'commentId': 9, 'why': 'reopened after it was resolved'}]),
+                         'an observed mark leaves our resolve the last: reopened since, it is held')
 
 
 class Lock(unittest.TestCase):

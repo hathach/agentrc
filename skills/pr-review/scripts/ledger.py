@@ -325,12 +325,18 @@ def mark_hold(m, t):
 def resolve_marks(led, skip=None):
     """{(finding id, root comment id): our last resolve mark on that thread} over every publication but `skip`, in
     ledger order, a review the human deleted included: post.py resolves as it posts a review, and that resolve stands on
-    GitHub whatever becomes of the review. A finding standing again in a later review on the PR drops its marks."""
+    GitHub whatever becomes of the review. A later observed mark (the thread already resolved) never replaces a sent or
+    resolved one, so the resolve stays ours; any other later mark does, a deferred one making the resolve due again. A
+    finding standing again in a later review on the PR drops its marks."""
     marks = {}
     for r in led['reviews']:
         for p in (r, *r.get('answerPublications', [])):
-            if p is not skip:
-                marks.update(((m['findingId'], m['commentId']), m) for m in (p.get('receipts') or {}).get('resolved') or [])
+            if p is skip:
+                continue
+            for m in (p.get('receipts') or {}).get('resolved') or []:
+                k = (m['findingId'], m['commentId'])
+                if m['state'] != 'observed' or (marks.get(k) or {}).get('state') not in ('sent', 'resolved'):
+                    marks[k] = m
         if r['status'] in REACHED:
             standing = {f['id'] for f in r.get('findings', []) if f['status'] in OPEN}
             marks = {k: m for k, m in marks.items() if k[0] not in standing}
