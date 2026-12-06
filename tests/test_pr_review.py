@@ -626,6 +626,11 @@ class Prepare(Case):
         self.gh.checks = [{'name': 'old', 'state': 'STALE'}]
         ci = self.prepare()['ci']
         self.assertEqual((ci['state'], ci.get('failed')), ('red', None), 'stale is red with nothing to list')
+        # A fail-fast matrix: the failing leg cancels its siblings, which gh may list first.
+        self.gh.checks = [{'name': f'leg {i}', 'state': 'CANCELLED'} for i in range(11)] + [
+            {'name': 'leg x', 'state': 'FAILURE'}, {'name': 'leg y', 'state': 'CANCELLED'}, {'name': 'hil', 'state': 'ERROR'}]
+        self.assertEqual([c['name'] for c in self.prepare()['ci']['failed']],
+                         ['leg x', 'hil'] + [f'leg {i}' for i in range(11)] + ['leg y'], 'cancelled ones last, else in order')
 
     def test_a_head_whose_actions_runs_wait_for_approval_is_pending_never_green(self):
         # #545: adafruit/Adafruit_TinyUSB_Arduino#591, Build and HIL completed/action_required, only the bots' checks listed.

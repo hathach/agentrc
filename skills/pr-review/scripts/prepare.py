@@ -40,8 +40,8 @@ their diff before building anything. `ci` summarises the head's checks:
 `pending` unless red, counts in `actionRequired` and is named in `blocker`; runs that cannot be read leave `unknown`
 unless red or pending, `blocker` saying why. `blocker` is absent otherwise. `failed` lists the checks that failed,
 errored, timed out or were cancelled (a stale one makes the state red but is not listed), each {name: its workflow and
-check name, link}; it is absent when none did. It is all the review body says of CI: a `Failing checks:` list naming
-the first ten, each linked, then `- and N more` for the rest.
+check name, link}, the cancelled ones last; it is absent when none did. It is all the review body says of CI: a
+`Failing checks:` list naming the first ten, each linked, then `- and N more` for the rest.
 
 --auto-fix adds `repair`: whether an auto-fix run's repairs can be pushed to the PR's head branch (headRepo,
 headBranch), {state, why}: `available` with push access to the head repository, or for a cross-repository PR allowing
@@ -306,8 +306,9 @@ def ci_summary(repo, pr, head):
         blocker = f"{len(gated)} Actions run(s) wait for maintainer approval: " + ', '.join(f"{r.get('name') or r.get('path')} (run {r.get('id')})" for r in gated)
     state = ('red' if any(s in FAILED for s in states) else 'pending' if gated or any(s in PENDING for s in states)
              else 'unknown' if gated is None else 'unobserved' if not checks else 'green' if all(s in PASSED for s in states) else 'unknown')
+    # Cancelled last: a fail-fast matrix's cancelled legs must not push its failure out of the body's first ten.
     failed = [{'name': ' / '.join(x for x in (c.get('workflow'), c.get('name')) if x), 'link': c.get('link') or ''}
-              for c, s in zip(checks, states) if s in BROKEN]
+              for c, s in sorted(zip(checks, states), key=lambda cs: cs[1] == 'CANCELLED') if s in BROKEN]
     return {'state': state, 'counts': counts, 'actionRequired': counts.get('ACTION_REQUIRED', 0) + len(gated or []),
             **({'blocker': blocker} if blocker else {}), **({'failed': failed} if failed else {})}, checks
 
