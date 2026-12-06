@@ -1028,11 +1028,12 @@ def recheck_step(led, facts, live, cmd, report, review, reading, fixable_now):
     got = launch_of(led, review, head, reviewed, cmd, 'pending' if same else None, live, report)
     if got['step']:
         return got['step']
+    outcome = post_outcome(got['pub']) if got['pub'] else 'nothing to publish'
     if got['pub'] and stopped_post(got['pub'], live, head):
-        mode = 'auto' if got['pub'].get('publish') == 'auto' else 'pending'
+        # A handed-over auto review reads publish 'draft' (post.py's hand_over), yet only post.py --auto reruns it.
+        mode = 'auto' if got['pub'].get('publish') == 'auto' or outcome == 'handed over' else 'pending'
         return step('post', f'the recheck post, {mode}, on {head} stopped before its resolves',
                     cmd('post.py', '--expected-head', head, *POST_FLAGS[mode]), mode)
-    outcome = post_outcome(got['pub']) if got['pub'] else 'nothing to publish'
     if outcome != 'unposted':
         return report(f'recheck post: {outcome}')
     if same:
