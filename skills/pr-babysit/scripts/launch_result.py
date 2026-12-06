@@ -123,9 +123,11 @@ STALLED = {
     'github-rate-limited': 'GitHub refused a call for a rate limit (`rateLimit`): relaunch from the stateRef after its resetAt, '
                            'or after a few minutes for a secondary limit',
     'unactionable': 'the launch found nothing to act on: relaunch only on a named change (a push, a review, a CI result)',
-    'fixes-withheld': 'no writer ran: every open fix needed a path the launch may not change (a protected one) or had no file '
-                      'scope it could determine, each named in `withheld`; nothing is left uncommitted. Fix them yourself under '
-                      'the rules for those paths before relaunching; a review finding left unfixed goes in `deferrals`, a CI '
+    'fixes-withheld': 'the fixes named in `withheld` needed a path the launch may not change (a protected one) or had no file '
+                      'scope it could determine, so no writer got them; the verified fixes beside them, if any, were pushed '
+                      '(`receipts.pushes`) and answered as `receipts.replies` records, never on a comment that also holds a withheld '
+                      'finding, and nothing is left uncommitted. Fix the withheld ones yourself under the rules for those paths '
+                      'before relaunching; a review finding left unfixed goes in `deferrals`, a CI '
                       "failure only in `acceptedFailures`, the user's decision",
     'pending-review': 'the posting account holds a pending review on the PR (`review`, by `login`), and GitHub refuses its replies '
                       'while it does: report it for the human to submit or delete, never submit or delete it yourself, and relaunch '
@@ -155,6 +157,14 @@ REVALIDATE = 'a `reviews` or `both` relaunch with the same stateRef runs the val
 CIRCLECI = 'ci/circleci: '
 RECOLLECT = 'a relaunch with the same stateRef collects its whole log once and judges it again; listed again, report it'
 UNRECOLLECTED = 'a relaunch reads no more of its log: report it'
+
+
+def withheld_blocker(group):
+    """One withheld fix group, by its findings, whatever the stop reason (#608: a dirty checkout was the only blocker)."""
+    ids = ', '.join(map(str, group.get('ids') or [])) or '(no id)'
+    refused = '; '.join(f"{r.get('path')}: {r.get('why')}" for r in group.get('refused') or [] if isinstance(r, dict))
+    return (f"{ids} withheld for the caller, neither fixed nor answered by the launch ({group.get('scope')}): "
+            f"{group.get('why')}" + (f' — {cut(refused)}' if refused else ''))
 
 
 def recollected(failure):
@@ -493,6 +503,7 @@ def summarize(output, output_path, state_ref=None, tree=None, keys=False):
         if result.get('reason') == 'held-awaiting-caller':
             blockers += [f"finding {h.get('findingId')} on comment {h.get('commentId')} is held for the caller, and another launch "
                          f"cannot lift it: {cut(h.get('reason') or '')}" for h in result.get('held') or []]
+        blockers += [withheld_blocker(w) for w in result.get('withheld') or [] if isinstance(w, dict)]
         obs = result.get('observation') or {}
         reviews, ci, actions = obs.get('reviews') or {}, obs.get('ci'), obs.get('actions') or {}
         summary['observation'] = {

@@ -116,6 +116,12 @@ A key not listed here throws before anything runs.
   never committed or published; an adopted chain may carry one only in commits
   the PR already has, in a merge from the base that takes either parent's
   version of it, or as `adoptProtected` or `adoptReviewedProtected` permits.
+  A withheld fix, like one with no file scope, holds back none beside it: the
+  verified rest is built, checked, pushed and answered, except a comment that
+  also holds a withheld finding, which gets no fix note, and the launch stops
+  `fixes-withheld`, the push in that cycle's `history` entry (`reviewPush` or
+  `ciPush`). Any stop of that cycle names the withheld fixes in `withheld`;
+  they are never fixed, answered or held for the caller.
 - `reserved`: `[{ area, paths?, symbols? }]`, design areas the caller keeps
   for its own decision, one entry per `area` (what it covers, in words), with
   any plain repo-relative `paths` and `symbols` in them that help place it. A

@@ -2225,7 +2225,7 @@ test('a review fix needing a protected path is withheld, its other paths include
   assert.equal(result.reason, 'fixes-withheld')
   assert.deepEqual(result.withheld, [{ scope: 'test/hil/tinyusb.json', ids: [result.withheld[0].ids[0]], why: 'a path it needs was refused',
     refused: [{ path: 'test/hil/tinyusb.json', why: "protected, the caller's to change" }] }])
-  assert.ok(logs.some(l => /every review-lane fix withheld for the caller — nothing left uncommitted/.test(l)), logs.join('\n'))
+  assert.ok(logs.some(l => /no review-lane fix pushed; the withheld ones left for the caller — nothing left uncommitted/.test(l)), logs.join('\n'))
   assert.equal(logs.some(l => /left uncommitted for the caller's review/.test(l)), false)
   assert.equal(labels.some(l => l.startsWith('fix:')), false, 'no fixer may be dispatched for a protected path')
   assert.ok(logs.some(l => /test\/hil\/tinyusb\.json refused — protected, the caller's to change/.test(l)), logs.join('\n'))
@@ -2257,6 +2257,106 @@ test('a review fix needing a protected path is withheld, its other paths include
   const dead = await run({ reviews: oneValid, fix: null })
   assert.equal(dead.result.reason, 'fix-verification-failed')
   assert.ok(dead.logs.some(l => /every writer died, so inspect the checkout for any edit they made/.test(l)), dead.logs.join('\n'))
+})
+
+// #608: one review finding on a protected path beside findings a writer may fix.
+const PROTECTED = { protected: '^test/hil/[^/]+\\.json$' }
+const beside = (...others) => ({ findings: [finding({ commentId: 1, file: 'test/hil/tinyusb.json' }), ...others], replies: [], bots: 'reviewed' })
+const WITHHELD_ONE = [{ scope: 'test/hil/tinyusb.json', ids: ['1#1'], why: 'a path it needs was refused',
+  refused: [{ path: 'test/hil/tinyusb.json', why: "protected, the caller's to change" }] }]
+
+test('verified fixes beside a withheld one are built, checked, pushed and answered; the withheld one is named, never fixed or answered (#608)', async () => {
+  for (const others of [[finding({ commentId: 2, file: 'src/b.c' })], [finding({ commentId: 2, file: 'src/b.c' }), finding({ commentId: 3, file: 'src/c.c' })]]) {
+    const { result, logs, labels, calls } = await run({ args: { ...PROTECTED, maxCycles: 3 }, reviews: beside(...others) })
+    const paths = others.map(f => f.file)
+    assert.equal(result.reason, 'fixes-withheld', logs.join('\n'))
+    assert.deepEqual(result.withheld, WITHHELD_ONE)
+    assert.deepEqual([result.history[0].reviewPush.pass, result.history[0].reviewPush.sha], [true, shaFor(1)])
+    assert.equal(result.uncommitted, undefined, 'nothing is left uncommitted')
+    assert.deepEqual(labels.filter(l => l.startsWith('fix:')), paths.map(p => `fix:${p}`))
+    assert.ok(labels.includes('build#1-review') && labels.includes('compat#1-review'), labels.join(', '))
+    assert.deepEqual(pathLine(calls.find(c => c.label === 'commit#1-review').prompt), paths, 'the commit holds only the verified paths')
+    assert.ok(labels.includes('push#1-review'))
+    assert.deepEqual(manifestOf(calls, 'resolve#1').map(x => x.commentId), others.map(f => f.commentId), 'fix notes for the verified findings only')
+    assert.ok(logs.some(l => /review-lane fixes verified and pushed in [0-9a-f]{8}; the rest withheld for the caller — nothing left uncommitted/.test(l)), logs.join('\n'))
+    assert.equal(logs.some(l => /left uncommitted for the caller's review/.test(l)), false)
+    assert.equal(labels.some(l => /#2/.test(l)), false, 'no further cycle: it would withhold the same fix again')
+    const rows = rowsOf(summaries(logs)[0])
+    assert.match(rows.find(r => r[1].includes('test/hil/tinyusb.json'))[3], /^withheld/)
+    for (const p of paths) assert.match(rows.find(r => r[1].includes(p))[3], /^fixed \+ pushed/)
+    assert.equal(result.state.expectedHead, shaFor(1))
+    assert.deepEqual(result.state.holds, [], 'a withheld finding is no caller hold: a launch with another scope may fix it')
+  }
+})
+
+test('a comment holding a verified and a withheld finding gets no fix note, its thread left open (#608)', async () => {
+  const { result, labels } = await run({ args: PROTECTED, reviews: beside(finding({ commentId: 1, file: 'src/b.c', line: 2 })) })
+  assert.equal(result.reason, 'fixes-withheld')
+  assert.ok(labels.includes('push#1-review'), 'the verified fix is still published')
+  assert.deepEqual(labels.filter(l => l.startsWith('resolve#')), [], 'no "Fixed" reply resolves a thread still owing the withheld fix')
+  assert.deepEqual(result.withheld.map(w => w.ids), [['1#1']])
+})
+
+test('beside a withheld fix, an eligible fix that fails its build or compatibility, or a dead writer, publishes nothing and names both (#608)', async () => {
+  for (const [what, over, reason] of [
+    ['build', { fix: { buildOk: false } }, 'fix-verification-failed'],
+    ['compat', { compat: { compatible: false, evidence: 'breaks the caller in src/d.c' } }, 'fix-verification-failed'],
+    ['verify', { verify: { addresses: false, reason: 'misses the point' } }, 'fix-verification-failed'],
+    ['dead writer', { fix: null }, 'fix-verification-failed'],
+    ['unbuildable', { buildPlan: null }, 'build-unverifiable'],
+  ]) {
+    const { result, labels } = await run({ args: PROTECTED, reviews: beside(finding({ commentId: 2, file: 'src/b.c' })), ...over })
+    assert.equal(result.reason, reason, what)
+    assert.deepEqual(result.withheld, WITHHELD_ONE, what)
+    assert.deepEqual(result.uncommitted, ['src/b.c'], what)
+    assert.equal(labels.some(l => /^(commit#|push#|resolve#)/.test(l)), false, `${what}: ${labels.join(', ')}`)
+  }
+})
+
+test('beside a withheld fix, a dry run, a push failure and a person\'s comment keep their own stop and carry the withheld one (#608)', async () => {
+  const reviews = beside(finding({ commentId: 2, file: 'src/b.c' }))
+  const dry = await run({ args: { ...PROTECTED, autoPush: false }, reviews })
+  assert.deepEqual([dry.result.reason, dry.result.withheld], ['dry-run', WITHHELD_ONE])
+  assert.equal(dry.labels.some(l => /^(commit#|push#|resolve#)/.test(l)), false, dry.labels.join(', '))
+  const refused = await run({ args: PROTECTED, reviews, push: null })
+  assert.deepEqual([refused.result.reason, refused.result.withheld], ['push-failed', WITHHELD_ONE])
+  assert.equal(refused.labels.some(l => l.startsWith('resolve#')), false)
+  // A person's comment read after the push, before the fix note: the push stands, the note waits, the hold's reason stops.
+  const trace = []
+  const held = await run({ args: PROTECTED, reviews, trace,
+    humans: () => trace.some(c => c.label.startsWith('push#')) ? [{ kind: 'inline', id: 46, author: 'HiFiPhile', url: 'https://github.com/o/r/pull/1#discussion_r46',
+      path: 'src/b.c', line: 1, createdAt: at(0), digest: 'a1b2c3d4e5f6' }] : [] })
+  assert.deepEqual([held.result.reason, held.result.withheld], ['human-review-pending', WITHHELD_ONE])
+  assert.ok(held.labels.includes('push#1-review'))
+  assert.deepEqual(held.labels.filter(l => l.startsWith('resolve#')), [])
+  assert.equal(held.result.state.expectedHead, shaFor(1), 'the publication is kept')
+})
+
+test('a launch resumed after the verified fixes were published repairs none of them again (#608)', async () => {
+  const first = await run({ args: { ...PROTECTED, maxCycles: 4 }, reviews: beside(finding({ commentId: 2, file: 'src/b.c' })) })
+  assert.equal(first.result.reason, 'fixes-withheld')
+  const state = first.result.state
+  const after = beside(finding({ commentId: 2, file: 'src/b.c', verdict: 'stale', fixedBy: shaFor(1) }))
+  const { result, labels } = await run({ reviews: after, preflight: { head: state.expectedHead, prHead: state.expectedHead },
+    args: { ...PROTECTED, maxCycles: 4, state } })
+  assert.equal(labels.some(l => /^(fix:|commit#|push#|resolve#|replies#)/.test(l)), false, labels.join(', '))
+  assert.deepEqual([result.reason, result.withheld], ['fixes-withheld', WITHHELD_ONE])
+})
+
+test('a CI fix beside one with no file scope is pushed, and the lane stops naming the withheld one (#608)', async () => {
+  const { result, labels, logs } = await run({
+    args: { maxCycles: 3 }, scope: [],
+    ci: { status: 'red', infraRerun: [], realFailures: [
+      { check: 'build / arm', firstError: 'error in src/a.c', files: ['src/a.c'], verdict: 'real' },
+      { check: 'lint', firstError: 'something failed', files: [], verdict: 'real' },
+    ] },
+  })
+  assert.equal(result.reason, 'fixes-withheld', logs.join('\n'))
+  assert.deepEqual(result.withheld, [{ scope: 'lint', ids: ['ci:1:lint'], why: 'no file scope determinable' }])
+  assert.deepEqual([result.history[0].ciPush.pass, result.history[0].ciPush.sha], [true, shaFor(1)])
+  assert.deepEqual(labels.filter(l => l.startsWith('fix:')), ['fix:src/a.c'])
+  assert.ok(labels.includes('push#1-ci'))
+  assert.equal(labels.some(l => /#2/.test(l)), false, 'no further cycle')
 })
 
 test('the publisher stages exactly the owned paths, never a protected one', async () => {
@@ -2772,6 +2872,9 @@ test('an inventory whose status or head contradicts its checks is never read as 
 })
 
 // The evidence read waits until the review lane has ended at `label`.
+// Waits for a test's own flag, as afterReviewLane waits for a dispatched call.
+const waitFor = async (done) => { for (let i = 0; i < 1000 && !done(); i++) await tick() }
+
 const afterReviewLane = (label) => async (calls) => {
   for (let i = 0; i < 1000 && !calls.some(c => c.label.startsWith(label)); i++) await tick()
   for (let i = 0; i < 20; i++) await tick()
@@ -8409,6 +8512,35 @@ test('a person\'s comment the CI judge\'s read finds while the review lane check
   assert.equal(result.state.pending, null)
 })
 
+// #608: a person's comment the CI judge records outranks fixes-withheld, the withheld fixes and any publication named.
+test('a person\'s comment the CI judge\'s read finds while fix notes beside a withheld fix are posted stops human-review-pending (#608)', async () => {
+  const trace = []
+  const { result, labels } = await run({ args: { ...PROTECTED, maxCycles: 2 }, reviews: beside(finding({ commentId: 2, file: 'src/b.c' })),
+    ci: redWith(RIG).ci, judge: rerunAll, trace,
+    humans: async (label) => {
+      if (!label.startsWith('humans#1-judge')) return []
+      await afterReviewLane('resolve#1')(trace)
+      return [OBJECTION]
+    } })
+  const why = labels.join(', ')
+  const push = result.history[0].reviewPush
+  assert.deepEqual([result.reason, result.humanWaiting, result.withheld, push.pass, push.sha],
+    ['human-review-pending', [OBJECTION], WITHHELD_ONE, true, shaFor(1)], why)
+  assert.ok(labels.includes('push#1-review') && labels.includes('resolve#1'), `${why}: the publication stands`)
+  assert.equal(result.state.expectedHead, shaFor(1), why)
+  assert.deepEqual(labels.filter(l => l.startsWith('ci:judge#')), [], why)
+})
+
+test('a person\'s comment the CI judge\'s read finds while a fix scope beside a withheld fix is checked names the withheld fix (#608)', async () => {
+  const { result, labels } = await run({ args: { ...PROTECTED, maxCycles: 2 }, reviews: beside(finding({ commentId: 2, file: 'src/b.c' })),
+    ci: redWith(RIG).ci, judge: rerunAll, scopeWait: afterReviewLane('humans#1-judge'),
+    humans: (label) => label.startsWith('humans#1-judge') ? [OBJECTION] : [] })
+  const why = labels.join(', ')
+  assert.deepEqual([result.reason, result.humanWaiting, result.withheld], ['human-review-pending', [OBJECTION], WITHHELD_ONE], why)
+  assert.ok(labels.indexOf('scope:check') >= 0 && labels.indexOf('scope:check') < labels.indexOf('humans#1-judge'), why)
+  assert.deepEqual(labels.filter(l => WRITES.test(l) || /^(check:|build|commit#)/.test(l)), [], `${why}: nothing edited, built or committed`)
+})
+
 test('a person\'s comment the CI judge\'s read finds while a review push reads the people\'s comments holds the push (#591)', async () => {
   const trace = []
   let judged = false
@@ -8586,23 +8718,21 @@ test('a person\'s comment the CI judge\'s read finds before or during a refutati
     for (const when of ['during', 'before']) {
       const trace = []
       let judged = false
-      const untilJudged = async () => { for (let i = 0; i < 1000 && !judged; i++) await tick() }
       const { result, labels } = await run({ ...opts, ci: redWith(RIG).ci, judge: rerunAll, args: { autoPush: true, maxCycles: 2, ...opts.args }, trace,
         // The judge's read comes back held while the PR state read just before the batch's gate is out (before), or while the
         // batch's own read is out (during); either read then comes back clear. Held any earlier, the lane stops before its gate.
         humans: async (label) => {
           if (label.startsWith('humans#1-judge')) {
-            const step = when === 'before' ? `prstate#1-${what}` : `humans#1-${what}`
-            for (let i = 0; i < 1000 && !trace.some(c => c.label.startsWith(step)); i++) await tick()
+            await afterReviewLane(when === 'before' ? `prstate#1-${what}` : `humans#1-${what}`)(trace)
             judged = true
             return [OBJECTION]
           }
-          if (label.startsWith(`humans#1-${what}`)) await untilJudged()
+          if (label.startsWith(`humans#1-${what}`)) await waitFor(() => judged)
           for (let i = 0; i < 20; i++) await tick()
           return []
         },
         prState: async (label) => {
-          if (when === 'before' && label.startsWith(`prstate#1-${what}`)) await untilJudged()
+          if (when === 'before' && label.startsWith(`prstate#1-${what}`)) await waitFor(() => judged)
           return 'OPEN'
         } })
       const why = `${what}, ${when}: ${labels.join(', ')}`
@@ -9886,19 +10016,18 @@ test('a person\'s comment the CI judge\'s read records while the refutation is p
   for (const when of ['posting', 'prstate']) {
     const trace = []
     let judged = false
-    const untilJudged = async () => { for (let i = 0; i < 1000 && !judged; i++) await tick() }
     // posting: the hold is recorded before settleSonar reads the PR state; prstate: while that read is out.
     const step = when === 'posting' ? 'replies#1' : 'prstate#1-sonar'
     const first = await run({ reviews: scanRefuted, ci: redWith(RIG).ci, judge: rerunAll, args: { autoPush: true, markSonar: true, maxCycles: 2 }, trace,
       humans: async (label) => {
         if (!label.startsWith('humans#1-judge')) return []
-        for (let i = 0; i < 1000 && !trace.some(c => c.label.startsWith(step)); i++) await tick()
+        await afterReviewLane(step)(trace)
         judged = true
         return [OBJECTION]
       },
-      posting: async (label) => { if (label.startsWith(step)) await untilJudged() },
+      posting: async (label) => { if (label.startsWith(step)) await waitFor(() => judged) },
       prState: async (label) => {
-        if (label.startsWith(step)) await untilJudged()
+        if (label.startsWith(step)) await waitFor(() => judged)
         return 'OPEN'
       } })
     const why = `${when}: ${first.labels.join(', ')}`
