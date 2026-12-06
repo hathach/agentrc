@@ -616,10 +616,15 @@ class Prepare(Case):
             {'name': 'arm-gcc (stm32f4)', 'workflow': 'Build', 'state': 'FAILURE', 'link': link},
             {'name': 'ok', 'workflow': 'Build', 'state': 'SUCCESS', 'link': 'https://x'},
             {'name': 'hil', 'state': 'TIMED_OUT'},
-            {'name': 'slow', 'workflow': 'Build', 'state': 'IN_PROGRESS', 'link': 'https://y'}], 8
+            {'name': 'slow', 'workflow': 'Build', 'state': 'IN_PROGRESS', 'link': 'https://y'},
+            {'name': 'superseded', 'workflow': 'Build', 'state': 'CANCELLED', 'link': 'https://z'},
+            {'name': 'old', 'state': 'STALE'}], 8
         ci = self.prepare()['ci']
         self.assertEqual(ci['state'], 'red')
         self.assertEqual(ci['failed'], [{'name': 'Build / arm-gcc (stm32f4)', 'link': link}, {'name': 'hil', 'link': ''}])
+        self.gh.checks = [{'name': 'superseded', 'state': 'CANCELLED'}, {'name': 'old', 'state': 'STALE'}]
+        ci = self.prepare()['ci']
+        self.assertEqual((ci['state'], ci.get('failed')), ('red', None), 'cancelled or stale is red with nothing to list')
 
     def test_a_head_whose_actions_runs_wait_for_approval_is_pending_never_green(self):
         # #545: adafruit/Adafruit_TinyUSB_Arduino#591, Build and HIL completed/action_required, only the bots' checks listed.
