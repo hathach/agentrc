@@ -548,7 +548,8 @@ async function run(opts = {}) {
       }
     }
     if (label.startsWith('replies#') || label.startsWith('resolve#') || label.startsWith('defer#')) {
-      if (opts.posting === null || (typeof opts.posting === 'function' && opts.posting(label) === null)) return null // a dead posting agent
+      // opts.posting(label) null is a dead posting agent; it may be async, to hold a post until another lane has acted.
+      if (opts.posting === null || (typeof opts.posting === 'function' && await opts.posting(label) === null)) return null
       // reply.py --replay-only: the receipt an earlier run saved there, else its error; it never posts.
       if (/ --replay-only`/.test(String(prompt))) {
         const path = String(prompt).match(/--receipt '([^']+)'/)[1]
@@ -8585,20 +8586,27 @@ test('a person\'s comment the CI judge\'s read finds before or during a refutati
     for (const when of ['during', 'before']) {
       const trace = []
       let judged = false
+      const untilJudged = async () => { for (let i = 0; i < 1000 && !judged; i++) await tick() }
       const { result, labels } = await run({ ...opts, ci: redWith(RIG).ci, judge: rerunAll, args: { autoPush: true, maxCycles: 2, ...opts.args }, trace,
-        // during: the judge's read comes back held while the batch's own read is out, which then comes back clear.
-        ...(when === 'before' ? { reviewsWait: afterReviewLane('humans#1-judge') } : {}),
+        // The judge's read comes back held while the PR state read just before the batch's gate is out (before), or while the
+        // batch's own read is out (during); either read then comes back clear. Held any earlier, the lane stops before its gate.
         humans: async (label) => {
           if (label.startsWith('humans#1-judge')) {
-            if (when === 'during') for (let i = 0; i < 1000 && !trace.some(c => c.label.startsWith(`humans#1-${what}`)); i++) await tick()
+            const step = when === 'before' ? `prstate#1-${what}` : `humans#1-${what}`
+            for (let i = 0; i < 1000 && !trace.some(c => c.label.startsWith(step)); i++) await tick()
             judged = true
             return [OBJECTION]
           }
-          if (label.startsWith(`humans#1-${what}`)) for (let i = 0; i < 1000 && !judged; i++) await tick()
+          if (label.startsWith(`humans#1-${what}`)) await untilJudged()
           for (let i = 0; i < 20; i++) await tick()
           return []
+        },
+        prState: async (label) => {
+          if (when === 'before' && label.startsWith(`prstate#1-${what}`)) await untilJudged()
+          return 'OPEN'
         } })
       const why = `${what}, ${when}: ${labels.join(', ')}`
+      assert.ok(judged && labels.includes(`prstate#1-${what}`), `${why}: the batch reached its gate`)
       assert.deepEqual([result.reason, result.humanWaiting], ['human-review-pending', [OBJECTION]], why)
       assert.deepEqual(labels.filter(l => /^(replies|defer|resolve)#/.test(l)), [], `${why}: nothing posted over it`)
       assert.equal(labels.includes(`humans#1-${what}`), when === 'during', `${why}: a hold already recorded needs no read`)
@@ -9871,6 +9879,49 @@ test('a later launch with markSonar marks what an earlier one left owed', async 
   const sonar = again.calls.find(c => c.label.startsWith('sonar#'))
   assert.ok(sonar, again.calls.map(c => c.label).join(', '))
   assert.equal(stagedOf(sonar.prompt).items[0].commentId, 3)
+  assert.deepEqual(sonarOf(again.result.state), [])
+})
+
+test('a person\'s comment the CI judge\'s read records while the refutation is posted or the PR state is read holds the mark (#599)', async () => {
+  for (const when of ['posting', 'prstate']) {
+    const trace = []
+    let judged = false
+    const untilJudged = async () => { for (let i = 0; i < 1000 && !judged; i++) await tick() }
+    // posting: the hold is recorded before settleSonar reads the PR state; prstate: while that read is out.
+    const step = when === 'posting' ? 'replies#1' : 'prstate#1-sonar'
+    const first = await run({ reviews: scanRefuted, ci: redWith(RIG).ci, judge: rerunAll, args: { autoPush: true, markSonar: true, maxCycles: 2 }, trace,
+      humans: async (label) => {
+        if (!label.startsWith('humans#1-judge')) return []
+        for (let i = 0; i < 1000 && !trace.some(c => c.label.startsWith(step)); i++) await tick()
+        judged = true
+        return [OBJECTION]
+      },
+      posting: async (label) => { if (label.startsWith(step)) await untilJudged() },
+      prState: async (label) => {
+        if (label.startsWith(step)) await untilJudged()
+        return 'OPEN'
+      } })
+    const why = `${when}: ${first.labels.join(', ')}`
+    assert.ok(judged && first.labels.includes('replies#1') && first.labels.includes('prstate#1-sonar'), why)
+    assert.deepEqual([first.result.reason, first.result.humanWaiting], ['human-review-pending', [OBJECTION]], why)
+    assert.deepEqual(first.labels.filter(l => l.startsWith('sonar#')), [], `${why}: nothing marked over it`)
+    assert.deepEqual(sonarOf(first.result.state), [[3, 'Not injectable: a list argv.']], `${why}: the issue stays owed`)
+    const again = await run({ args: { ...YIELD, markSonar: true, state: first.result.state } })
+    assert.ok(again.labels.some(l => l.startsWith('sonar#')), `${when}: ${again.labels.join(', ')}`)
+    assert.deepEqual(sonarOf(again.result.state), [], when)
+  }
+})
+
+test('a person\'s comment the CI judge\'s read records holds the mark the CI lane owes (#599)', async () => {
+  const owed = (await run({ reviews: scanRefuted, args: { ...YIELD } })).result.state
+  const { result, labels } = await run({ ci: redWith(RIG).ci, judge: rerunAll, args: { ...YIELD, markSonar: true, state: owed },
+    humans: (label) => /^humans#\d+-judge/.test(label) ? [OBJECTION] : [] })
+  assert.ok(labels.some(l => /^humans#\d+-judge/.test(l)), labels.join(', '))
+  assert.deepEqual([result.reason, result.humanWaiting], ['human-review-pending', [OBJECTION]], labels.join(', '))
+  assert.deepEqual(labels.filter(l => l.startsWith('sonar#')), [], labels.join(', '))
+  assert.deepEqual(sonarOf(result.state), [[3, 'Not injectable: a list argv.']])
+  const again = await run({ args: { ...YIELD, markSonar: true, state: result.state } })
+  assert.ok(again.labels.some(l => l.startsWith('sonar#')), again.labels.join(', '))
   assert.deepEqual(sonarOf(again.result.state), [])
 })
 

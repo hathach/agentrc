@@ -2422,12 +2422,13 @@ const publishReplies = async (label, drafts, how, cycle, digestOf) => {
 }
 
 // SonarCloud keeps its gate red until an issue is resolved: mark the issue behind each answered code-scanning comment false positive.
-// ended: the caller's PR-state check, read before writing; the caller stops on it.
-const settleSonar = async (cycle, entry, ended) => {
+// ended: the caller's PR-state check, read before writing; the caller stops on it. held: the CI judge's hold on the people's
+// comments, recorded before that read or during it, which leaves the issues owed (#599).
+const settleSonar = async (cycle, entry, ended, held) => {
   const items = [...answeredWith].filter(([, a]) => a.sonar)
     .map(([commentId, a]) => ({ commentId, commentDigest: (a.sonarOf || a).digest, how: (a.sonarOf || a).how, note: a.sonar, digest: fnv1a(a.sonar) }))
   if (!markSonar || sonarDown || entry.sonar || items.length === 0) return 0
-  if (await ended('sonar')) return 0
+  if (await ended('sonar') || held()) return 0
   const label = `sonar#${cycle}`
   // One receipt per request and cycle: the CI lane after the review lane's line was lost, or a resumed relay, replays the run that marked (#55).
   const receipt = `${pinned.receipts.trim()}/sonar-${cycle}-${fnv1a(JSON.stringify({ head: expectedHead, items }))}.json`
@@ -3012,7 +3013,8 @@ const ciLaneRun = async (cycle, lanes, entry) => {
 // Returns null to re-arm, or the final result.
 const runCycle = async (cycle, entry) => {
   // prState: 'merged' or 'closed' once read so, 'unread' when a read before a write failed; the review lane then stops at its next step.
-  // humansHeld: a review-lane push or post held by its read of the people's comments, which holds the CI judge too (#591).
+  // humansHeld: a review-lane push or post held for the people's comments, by its own read or by the CI judge's recorded hold;
+  // it holds the CI judge too (#591).
   // judgeHumans: the CI judge's own read, when it did not come back clear.
   const lanes = { reviewDone: false, reviewPublishing: false, ended: false, prState: null, humansHeld: false, judgeHumans: null }
   const verdict = await runLanes(cycle, entry, lanes)
@@ -3617,7 +3619,7 @@ const runLanes = async (cycle, entry, lanes) => {
       const waits = await heldBefore('replies')
       if (waits !== undefined) return waits
       entry.refutedPosts = await publishReplies(`replies#${cycle}`, freshReplies, 'refutation', cycle, digestOf)
-      entry.sonarMarked = await settleSonar(cycle, entry, ended)
+      entry.sonarMarked = await settleSonar(cycle, entry, ended, () => lanes.judgeHumans)
       if (lanes.prState) return prEnded(cycle, lanes.prState)
     }
     const deferralReplies = [...ledger.keys()]
@@ -3751,7 +3753,7 @@ const runLanes = async (cycle, entry, lanes) => {
     }
     if (c.status === 'awaiting-approval') return awaitingApproval()
     // A mark may clear the SonarCloud gate this run failed on: read CI again rather than fix it.
-    const marked = (entry.sonarMarked || 0) + await settleSonar(cycle, entry, ended)
+    const marked = (entry.sonarMarked || 0) + await settleSonar(cycle, entry, ended, () => lanes.judgeHumans)
     if (lanes.prState) return prEnded(cycle, lanes.prState)
     if (marked > 0 && c.realFailures.some(rf => gateOf(rf) === 'sonarGate')) {
       log(`cycle ${cycle}: ${marked} SonarCloud issue(s) marked false positive — re-arming to read the SonarCloud check again`)
