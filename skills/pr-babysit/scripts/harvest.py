@@ -342,7 +342,9 @@ def dated_notice(c, revisions):
     whole = lambda r: r.get('deletedAt') is None and isinstance(r.get('diff'), str) and bool(stamp(r.get('editedAt')))
     if not newest or not whole(newest) or newest['diff'] != c['body'] or stamp(newest['editedAt']) != stamp(c['updated_at']):
         raise Unusable('its newest revision is not the comment as read')
+    by_cr = lambda r: ((r.get('editor') or {}).get('__typename'), (r.get('editor') or {}).get('login')) == CR_EDITOR
     start = counted = newest
+    later_cr = newest if by_cr(newest) else None
     current, same = countdown(newest['diff']), True
     for r in revisions:
         if not whole(r):
@@ -350,13 +352,17 @@ def dated_notice(c, revisions):
         if CR_RATE not in r['diff']:
             break
         same = same and countdown(r['diff']) == current
+        ended = same and later_cr and retry_at({'body': r['diff'], 'updated_at': r['editedAt']})
+        if ended and stamp(ended) <= stamp(later_cr['editedAt']):
+            # CodeRabbit repeating the text after the window ran out posted a new limit (PR #598).
+            same, counted = False, later_cr
         counted = r if same else counted
+        later_cr = r if same and by_cr(r) else later_cr
         start = r
     else:
         # The oldest revision is the body the comment was posted with.
         if stamp(start['editedAt']) != stamp(c['created_at']):
             raise Unusable('its history ends before the edit that introduced it')
-    by_cr = lambda r: ((r.get('editor') or {}).get('__typename'), (r.get('editor') or {}).get('login')) == CR_EDITOR
     if not by_cr(start):
         raise Unusable(f"the edit at {start['editedAt']} that introduced it is not CodeRabbit's")
     if not by_cr(counted):

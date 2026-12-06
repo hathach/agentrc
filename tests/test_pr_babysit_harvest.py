@@ -486,6 +486,24 @@ class FailClosed(unittest.TestCase):
         self.assertEqual(r['retryAt'], '2026-12-05T19:29:00Z', 'countdown A, B, A: from the latest A')
         self.assertIn('notice edited in at 2026-12-05T18:29:55Z, its reset counted from 2026-12-05T18:50:00Z', r['evidence'][-2])
 
+    def test_a_coderabbit_edit_repeating_an_ended_countdown_is_a_new_limit(self):
+        """PR #598 comment 7184321114: separate limits an hour apart, each "37 minutes"."""
+        first = revision(limit_notice('37 minutes'), '2026-12-05T18:29:55Z')
+        cases = {
+            'a re-limit after the window': [revision(limit_notice('37 minutes'), '2026-12-05T19:31:00Z'), first, *HISTORY_614[1:]],
+            'a person\'s edit between them': [revision(limit_notice('37 minutes'), '2026-12-05T19:31:00Z'),
+                                              revision(limit_notice('37 minutes').replace('[x]', '[ ]'), '2026-12-05T19:00:00Z', 'hathach', 'User'),
+                                              first, *HISTORY_614[1:]],
+        }
+        for what, history in cases.items():
+            with self.subTest(what):
+                r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(history)], EVENT_614, lambda c: iter(history))
+                self.assertEqual(r['retryAt'], '2026-12-05T20:08:00Z')
+                self.assertIn('notice edited in at 2026-12-05T18:29:55Z, its reset counted from 2026-12-05T19:31:00Z', r['evidence'][-2])
+        late = [revision(limit_notice('37 minutes').replace('[x]', '[ ]'), '2026-12-05T19:31:00Z', 'hathach', 'User'), first, *HISTORY_614[1:]]
+        r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(late)], EVENT_614, lambda c: iter(late))
+        self.assertEqual(r['retryAt'], '2026-12-05T19:06:55Z', 'a person\'s edit after the window starts no new limit')
+
     def test_an_edited_notice_stays_unknown_when_its_history_proves_nothing(self):
         def read(history, c=None, event=EVENT_614, statuses=()):
             return harvest.coderabbit(HEAD, list(statuses), [SKIP_RUN_614], [c or summary_614(history)], event, lambda c: iter(history))
