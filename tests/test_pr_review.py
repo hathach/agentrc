@@ -136,7 +136,10 @@ class FakeGitHub:
             return 0, json.dumps({'data': {'resolveReviewThread': {'thread': {'isResolved': True}}}})
         if 'node(id:' in f['query']:
             t = next(t for t in self.threads if t['id'] == f['t'])
-            return 0, json.dumps({'data': {'node': {**t, 'pullRequest': {'headRefOid': self.head, 'state': self.state}}}})
+            body = {c['id']: c['body'] for c in self.inline}
+            nodes = [{**c, 'body': body.get(c['databaseId'])} for c in t['comments']['nodes']]
+            return 0, json.dumps({'data': {'node': {**t, 'comments': {'nodes': nodes},
+                                                    'pullRequest': {'headRefOid': self.head, 'state': self.state}}}})
         return 0, json.dumps({'data': {'repository': {'pullRequest': {'reviewThreads': {
             'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': self.threads}}}}})
 
@@ -2000,6 +2003,27 @@ class Draft(PostCase):
         self.assertEqual((self.marks(out), self.adds()), ([('resolved', None)], []), 'only the replies the recheck judged: resolved, no note')
         self.assertTrue(self.gh.threads[0]['isResolved'])
 
+    def test_a_judged_reply_edited_after_the_snapshot_defers_the_resolve(self):
+        self.save(self.result_for(self.p))
+        self.post('--auto')
+        root = self.review()['findings'][0]['commentId']
+        self.reply(root, 990, 'Done in 3c4880797')
+        snap = self.tmp / 'threads.json'
+        self.call(threads, ['--pr', str(PR), '--repo', REPO, '--out', str(snap)])
+        d = self.call(ledger, ['show', '--pr', str(PR), '--repo', REPO, '--threads', str(snap), '--head', self.head])['disputes'][0]
+        judged = {'key': d['key'], 'replies': d['replies'], 'judgedHead': self.head, 'threadsFile': str(snap), 'state': 'fixed', 'reason': 'r'}
+        draft = {'event': 'COMMENT', 'body': 'Fixed.', 'comments': [], 'resolves': [{'findingId': 'pr7-f1', 'commentId': root}]}
+        self.save(self.result_for(self.p, findings=[{'id': 'pr7-f1', 'status': 'fixed', 'disputes': [judged]}], draft=draft), reason='fixed')
+        orig = self.gh.graphql
+
+        def late_edit(argv):
+            if any('node(id:' in a for a in argv):
+                next(c for c in self.gh.inline if c['id'] == 990)['body'] = 'Not done after all'
+            return orig(argv)
+        self.gh.graphql = late_edit
+        self.assertEqual(self.marks(self.post()), [('deferred', 'a comment on the thread was edited since its recheck')])
+        self.assertEqual((self.resolves(), self.gh.threads[0]['isResolved']), (0, False))
+
     def test_a_root_edited_since_the_recheck_defers_the_resolve(self):
         root = self.fixed()
         next(c for c in self.gh.inline if c['id'] == root)['body'] = 'b may be uninitialised'
@@ -2140,7 +2164,7 @@ class Draft(PostCase):
 
     def test_a_reply_or_a_push_after_the_snapshot_defers_the_resolve(self):
         for late, why in (('reply', 'new replies since its recheck'), ('push', f"the PR head moved to {'f' * 40} since the review"),
-                          ('close', 'the PR is closed')):
+                          ('close', 'the PR is closed'), ('edit', 'a comment on the thread was edited since its recheck')):
             with self.subTest(late):
                 self.setUp()
                 root = self.fixed()
@@ -2152,6 +2176,8 @@ class Draft(PostCase):
                             self.reply(root, 990, 'not fixed on RP2040')
                         elif late == 'push':
                             self.gh.head = 'f' * 40
+                        elif late == 'edit':
+                            next(c for c in self.gh.inline if c['id'] == root)['body'] = 'b may be uninitialised'
                         else:
                             self.gh.state = 'CLOSED'
                     return orig(argv)
@@ -3883,6 +3909,12 @@ TRANSITIONS = [
     ('auto-post: a handed-over post that stopped before its resolves runs again',
      {'publish': 'auto-post', 'review': FULL, 'reviews': [{**STOPPED, 'publish': 'draft', 'receipts': {'review': {'verified': True, 'handedOver': 'x'}}}]},
      ('post', 'auto', POST + [R, '--auto'])),
+    ('auto-post: a stopped post the human then submitted is not posted again',
+     {'publish': 'auto-post', 'review': FULL, 'reviews': [{**STOPPED, 'status': 'posted', 'publish': 'auto', 'receipts': {
+         'review': {'verified': True, 'handedOver': 'x', 'submitted': True}}}]}, ('report', None, None)),
+    ('auto-post: a stopped post the human then deleted is not posted again',
+     {'publish': 'auto-post', 'review': FULL, 'reviews': [{**STOPPED, 'status': 'declined', 'publish': 'auto', 'receipts': {
+         'review': {'verified': True, 'handedOver': 'x'}}}]}, ('report', None, None)),
     ('a post whose resolves are all marked is done', {'review': FULL, 'reviews': [
         {**STOPPED, 'receipts': {'review': {'verified': True}, 'resolved': [{'findingId': 'pr7-f1', 'commentId': 9, 'state': 'deferred'}]}}]},
      ('report', None, None)),
@@ -3972,6 +4004,12 @@ TRANSITIONS = [
     ('recheck: show --fixable refuses', {'publish': 'auto-fix', 'recheck': R, 'head': N, 'live': N, 'reading': reading(),
                                          'mode': 'incremental', 'review': RECHECK, 'reviews': [pub(), pub(N, 'pending', RECHECK)],
                                          'fixable': facts.Unusable('rerun threads.py')}, ('blocked', None, None)),
+    ('recheck: an auto post that stopped before its resolves runs again',
+     {'publish': 'auto-fix', 'recheck': R, 'head': N, 'live': N, 'reading': reading(), 'mode': 'incremental', 'review': RECHECK,
+      'reviews': [pub(), {**STOPPED, 'head': N, 'output': RECHECK['path'], 'publish': 'auto'}]}, ('post', 'auto', POST + [N, '--auto'])),
+    ('recheck: a pending post that stopped before its resolves runs again',
+     {'publish': 'auto-fix', 'recheck': R, 'head': N, 'live': N, 'reading': reading(), 'mode': 'incremental', 'review': RECHECK,
+      'reviews': [pub(), {**STOPPED, 'head': N, 'output': RECHECK['path'], 'publish': 'draft'}]}, ('post', 'pending', POST + [N])),
     ('recheck: posted', {'publish': 'auto-fix', 'recheck': R, 'head': N, 'live': N, 'reading': reading(), 'mode': 'incremental',
                          'review': RECHECK, 'reviews': [pub(), pub(N, review=RECHECK)]}, ('report', None, None)),
     ('recheck on the same head: no new reply', {'publish': 'auto-fix', 'recheck': R, 'reading': reading(R), 'mode': 'same',

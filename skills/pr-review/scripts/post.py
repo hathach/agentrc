@@ -25,12 +25,13 @@ with no reply and nothing added to the review, whatever the human later does wit
 draft's head, the thread is open, its root comment reads as the recheck judged it, nobody pushed back since the
 replies the recheck judged (none, when it judged none), and no resolve mark or repair record of ours holds it; a
 finding withdrawn or na, not fixed, also needs a published reply of ours on the thread. The thread and the PR are read
-again just before each resolve, deferring it on a reply, a push or a close since. Each is marked in receipts.resolved
-once per review, as below; one deferred is due again on the next review (ledger.py's resolve_due), and one held (an
-earlier resolve of ours unconfirmed or reopened since, a review the human deleted included, unless its finding stood
-again on the PR since: ledger.py's resolve_marks; or a repair record's hold) is never resolved again by itself. A run
-that stops before its resolves leaves them to the next (ledger.py's resolves_left, which ledger.py next posts again
-for), an --auto rerun on a review handed over included. The output's `resolved` lists the review's marks. A draft saved
+again just before each resolve, deferring it on a reply, an edit of a comment on the thread, a push or a close since.
+Each is marked in receipts.resolved once per review, as below; one deferred is due again on the next review (ledger.py's
+resolve_due), and one held (an earlier resolve of ours unconfirmed or reopened since, a review the human deleted
+included, unless its finding stood again on the PR since: ledger.py's resolve_marks; or a repair record's hold) is never
+resolved again by itself. A run that stops before its resolves leaves them to the next while the review is still
+pending (ledger.py's resolves_left, which ledger.py next posts again for, a recheck's too), an --auto rerun on a review
+handed over included. The output's `resolved` lists the review's marks. A draft saved
 while reviews still drafted fix notes keeps them in draft.replies: none is posted, each note's thread is resolved the
 same way; a pending review an older run made with fix notes resolves each published note's thread once submitted, as
 below, unless a resolve mark holds it (the review's own from its post, or another publication's).
@@ -115,7 +116,7 @@ EVENT = {v: k for k, v in STATE.items()}
 ADD_REPLY = ('mutation($r:ID!,$t:ID!,$b:String!){addPullRequestReviewThreadReply('
              'input:{pullRequestReviewId:$r,pullRequestReviewThreadId:$t,body:$b}){comment{databaseId}}}')
 RESOLVE = 'mutation($t:ID!){resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}'
-THREAD = ('query($t:ID!){node(id:$t){...on PullRequestReviewThread{isResolved comments(first:100){nodes{databaseId}}'
+THREAD = ('query($t:ID!){node(id:$t){...on PullRequestReviewThread{isResolved comments(first:100){nodes{databaseId body}}'
           'pullRequest{headRefOid state}}}}')
 
 
@@ -391,9 +392,10 @@ def settle_why(led, review, f, root, t, snap, head, shut, earlier):
     return ('deferred', why) if why else (None, None)
 
 
-def thread_now(t, head):
-    """settle_why()'s answer for thread `t` read again just before its resolve: a reply, a push or a close since the
-    snapshot defers it (GitHub's resolve takes no precondition, so this only narrows the window to one round trip)."""
+def thread_now(t, head, before):
+    """settle_why()'s answer for thread `t` read again just before its resolve: a reply, an edit of a comment on it
+    (`before`, the snapshot's [id, digest] of each), a push or a close since the snapshot defers it (GitHub's resolve
+    takes no precondition, so this only narrows the window to one round trip)."""
     data, err = graphql(THREAD, t=t['threadId'])
     node = (data or {}).get('node') or {}
     pr = node.get('pullRequest') or {}
@@ -405,8 +407,10 @@ def thread_now(t, head):
         return 'deferred', f"the PR head moved to {pr.get('headRefOid')} since the review"
     if node.get('isResolved'):
         return 'observed', None
-    ids = [c.get('databaseId') for c in (node.get('comments') or {}).get('nodes') or []]
-    return ('deferred', 'new replies since its recheck') if ids != t['commentIds'] else (None, None)
+    now = [[c.get('databaseId'), digest(c.get('body'))] for c in (node.get('comments') or {}).get('nodes') or []]
+    if [i for i, _ in now] != t['commentIds']:
+        return 'deferred', 'new replies since its recheck'
+    return ('deferred', 'a comment on the thread was edited since its recheck') if now != before else (None, None)
 
 
 def resolve_settled(repo, pr, led, review, login, persist):
@@ -421,11 +425,12 @@ def resolve_settled(repo, pr, led, review, login, persist):
     head, shut = head_if_open(repo, pr)
     roots, by_id = thread_roots(snap), {f['id']: f for f in review['findings']}
     earlier = resolve_marks(led, skip=review)
+    digests = {c['id']: c['digest'] for c in snap['comments'] if c['kind'] == 'review'}
     for fid, root in want:
         t = roots.get(root)
         state, why = settle_why(led, review, by_id.get(fid), root, t, snap, head, shut, earlier)
         if state is None:
-            state, why = thread_now(t, review['head'])
+            state, why = thread_now(t, review['head'], [[i, digests.get(i)] for i in t['commentIds']])
         mark = {'findingId': fid, 'commentId': root, 'state': state or 'sent', 'error': why}
         marks.append(mark)
         if state is None:

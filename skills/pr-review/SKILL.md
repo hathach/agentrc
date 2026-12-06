@@ -140,10 +140,11 @@ with the review, while the PR is open on the reviewed head, the thread is open,
 our comment reads as the recheck judged it and nobody pushed back since the
 replies it judged, the thread and the head read again just before each resolve;
 otherwise the resolve is deferred, due again on the next review (`post.py`'s
-docstring has the rules). A post that stops before its resolves is run again
-(`ledger.py next`). Should the human delete that review, a finding it resolved
-stands again on the review before; if the next recheck still finds it standing,
-it is raised again on a new comment, as nothing visible states it any more.
+docstring has the rules). A post that stops before its resolves, a recheck's
+too, is run again while its review is still pending (`ledger.py next`). Should
+the human delete that review, a finding it resolved stands again on the review
+before; if the next recheck still finds it standing, it is raised again on a
+new comment, as nothing visible states it any more.
 Auto-post, when the request names it: the review is submitted as `COMMENT` or
 `REQUEST_CHANGES`, never `APPROVE`, with the same resolves of our own threads
 whose fix a recheck verified. It is the same pending review, submitted

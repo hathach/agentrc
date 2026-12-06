@@ -83,8 +83,9 @@ blocked; argv the exact command when the step is one (report's is the lock relea
 pending for a step that posts. It reads the ledger, the PR's live head and state, and the files the run has so far:
 --review-output (this phase's pr-review launch), --manifest (the auto-fix repair's --fixed manifest) and
 --babysit-reading (launch_result.py's JSON line for pr-babysit's latest launch). A post that stopped before its
-resolves (resolves_left) is a post step again while the head is the one reviewed. A state the recipe does not settle is
-`blocked`, with why, never a guess. next_step() is the transition, pure, so one table test reads it whole.
+resolves (resolves_left), a recheck's too, is a post step again while its review is still pending (drafted) and the head
+is the one reviewed (stopped_post). A state the recipe does not settle is `blocked`, with why, never a guess.
+next_step() is the transition, pure, so one table test reads it whole.
 
 stdout ends with one JSON line; {"error": ...} and exit 2 when the ledger or
 the output cannot be read, or they disagree.
@@ -844,6 +845,12 @@ def post_outcome(pub):
     return 'handed over' if got.get('handedOver') else pub['status']
 
 
+def stopped_post(pub, live, head):
+    """Whether post.py, run again, makes the resolves a post of `pub` stopped before: only while its review is still
+    pending on GitHub (a submitted or deleted one is no pending draft to post) and the PR is on its head."""
+    return pub['status'] == 'drafted' and live['head'] == head and bool(resolves_left(pub))
+
+
 def deferred_bundle(rev):
     """The answers post.py --auto --defer-answers kept unsent on our review, or None."""
     return next((a for a in rev.get('answerPublications', []) if a.get('auto') and a['status'] == 'pending'
@@ -893,7 +900,7 @@ def next_step(led, facts, live, publish, cmd, review=None, manifest=None, readin
     if outcome == 'unposted':
         what = 'the discussion\'s answers' if same else 'the review'
         return step('post', f'{mode} post of {what} saved on {head}', cmd('post.py', '--expected-head', head, *POST_FLAGS[mode]), mode)
-    if outcome in ('drafted', 'handed over') and live['head'] == head and resolves_left(got['pub']):
+    if got['pub'] and stopped_post(got['pub'], live, head):
         return step('post', f'the {mode} post on {head} stopped before its resolves', cmd('post.py', '--expected-head', head, *POST_FLAGS[mode]), mode)
     if publish != 'auto-fix':
         return report(f'post: {outcome}')
@@ -1021,6 +1028,10 @@ def recheck_step(led, facts, live, cmd, report, review, reading, fixable_now):
     got = launch_of(led, review, head, reviewed, cmd, 'pending' if same else None, live, report)
     if got['step']:
         return got['step']
+    if got['pub'] and stopped_post(got['pub'], live, head):
+        mode = 'auto' if got['pub'].get('publish') == 'auto' else 'pending'
+        return step('post', f'the recheck post, {mode}, on {head} stopped before its resolves',
+                    cmd('post.py', '--expected-head', head, *POST_FLAGS[mode]), mode)
     outcome = post_outcome(got['pub']) if got['pub'] else 'nothing to publish'
     if outcome != 'unposted':
         return report(f'recheck post: {outcome}')
