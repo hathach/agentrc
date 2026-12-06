@@ -274,15 +274,19 @@ python3 <hil skill dir>/scripts/hil_reserve.py run pci-bind <pciaddr> \
     --roster <roster> ... --reason "pci-bind <pciaddr>"     # only if it ends up driverless
 ```
 
-On a successful rebind every fixture re-enumerates, and **it renumbers every bus that controller owns** (observed: buses
-17 and 18 came back as 1 and 2), so re-derive busports afterwards from the bus map the reservation prints. Every fixture
+On a successful rebind every fixture re-enumerates, and **the controller's bus numbers may change** (observed both ways:
+buses 17 and 18 once came back as 1 and 2, while on 2026-11-24 controller 06's buses 19 and 20 held through all four of
+its rebinds), so re-derive busports afterwards from the bus map the reservation prints. Every fixture
 on the controller goes down with it, so it runs only under that reservation, given every roster on the host, and only
 where the contract's Reservation allows it; `pci-bind` under the same reservation recovers a controller left driverless.
 Prerequisites: every project on the host pinned at or after the agentrc whose `hil_lock` checks the host fence, and the
 rig's root-owned `/usr/local/sbin/usb_recover`, which the reservation prefers, refreshed by `hil-farm-setup`.
 `hil_reserve.py --help` has what it checks, holds and judges.
 
-Do NOT reach for it while a device-lock convoy is live — see Common mistakes.
+Measured on ci.lan (uPD720201, Linux 6.12.113, agentrc#236): no rebind stranded its controller in 8 of 8 attempts, 3 of
+them with a live synchronous usbfs bulk URB in D state on that controller, which the unbind ended with `ESHUTDOWN`;
+every node came back. A holder that keeps the device lock (a usbtest `USBDEVFS_IOCTL` wedge) is unmeasured, so do NOT
+reach for it while a device-lock convoy is live — see Common mistakes.
 
 ## 4. If nothing is in D state
 
@@ -324,9 +328,11 @@ Observed: 5 boards missing with a completely clean D-state list, because
   takes the parent hub's lock (`need_parent_lock`), so it is strictly worse; it was
   removed from `usb_recover.sh` for that reason.
 - **`pci-rebind` for a wedged DEVICE.** It is the cure for a dead CONTROLLER (see
-  above), not for a device-lock convoy: with a live D-state URB the re-bind can
-  hang and leave the controller with **no driver** and every fixture offline
-  (observed once). Recover that with `pci-bind <addr>`.
+  above), not for a device-lock convoy. A usbfs URB that drops the device lock
+  while it waits did not strand it (§3b), but a holder that keeps the
+  lock (a usbtest `USBDEVFS_IOCTL` wedge) is unmeasured, and one earlier re-bind
+  hung and left the controller with **no driver** and every fixture offline.
+  Recover that with `pci-bind <addr>`.
 - **Writing `/sys/bus/pci/devices/<addr>/reset`** — a controller without FLR turns
   it into a bus reset behind a live driver: card halted, host power cycle.
 - **Resetting a victim's board.** Two boards were reset innocently before anyone
@@ -346,9 +352,9 @@ Observed: 5 boards missing with a completely clean D-state list, because
   counts the subtree restored only from sysfs reads afterwards, never from that record.
 - `hil_reserve.py run root-cycle` has not been run against a real wedge; its
   hardware trial is agentrc#149.
-- `hil_reserve.py run pci-rebind` and `pci-bind` have not been run on hardware, and
-  when a rebind strands its controller is still unmeasured; the experiment that settles
-  the Common-mistakes entry above is agentrc#236.
+- `hil_reserve.py run pci-rebind` is measured only as §3b records; the case that
+  settles the Common-mistakes entry above stays open in agentrc#236. `pci-bind` has
+  not been run on hardware.
 - `sudo` runs a user-owned script from a user-writable checkout: the existing trust
   boundary of the install, not widened by this skill.
 - Which hubs and controllers a host has, whether a port cycle cuts power there, and
