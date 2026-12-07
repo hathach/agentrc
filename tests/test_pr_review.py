@@ -135,7 +135,10 @@ class FakeGitHub:
             t['isResolved'] = True
             return 0, json.dumps({'data': {'resolveReviewThread': {'thread': {'isResolved': True}}}})
         if 'node(id:' in f['query']:
-            t = next(t for t in self.threads if t['id'] == f['t'])
+            t = next((t for t in self.threads if t['id'] == f['t']), None)
+            if t is None:
+                # GitHub's answer for an id that names nothing, a thread deleted with its comments included.
+                return 0, json.dumps({'data': {'node': None}, 'errors': [{'message': f"Could not resolve to a node with the global id of '{f['t']}'"}]})
             body = {c['id']: c['body'] for c in self.inline}
             nodes = [{**c, 'body': body.get(c['databaseId'])} for c in t['comments']['nodes']]
             return 0, json.dumps({'data': {'node': {**t, 'comments': {'nodes': nodes},
@@ -1369,6 +1372,37 @@ class Post(PostCase):
         self.assertEqual([(m['commentId'], m['state']) for m in out['resolved']], [(5010, 'resolved')], 'its resolves made all the same')
         self.assertEqual(ledger.resolves_left(self.review()), [])
 
+    def test_a_rerun_after_a_post_died_between_two_resolves_sends_only_the_one_no_mark_settles(self):
+        for at, left, marks in (('resolveReviewThread', [], ['resolved', 'sent']), ('node(id:', [('pr7-f2',)], ['sent', 'resolved'])):
+            with self.subTest(at):
+                self.setUp()
+                one = self.result_for(self.p)['findings'][0]
+                draft = {**self.result_for(self.p)['draft'], 'comments': [{'path': 'src/core/a.c', 'line': 21, 'body': 'one', 'finding': 0},
+                                                                          {'path': 'src/core/a.c', 'line': 21, 'body': 'two', 'finding': 1}]}
+                self.save(self.result_for(self.p, findings=[one, {**one, 'why': 'second'}], draft=draft))
+                self.post('--auto')
+                roots = [f['commentId'] for f in self.review()['findings']]
+                fixed = {'event': 'COMMENT', 'body': 'Fixed.', 'comments': [],
+                         'resolves': [{'findingId': f'pr7-f{k}', 'commentId': r} for k, r in enumerate(roots, 1)]}
+                self.save(self.result_for(self.p, findings=[{'id': 'pr7-f1', 'status': 'fixed'}, {'id': 'pr7-f2', 'status': 'fixed'}],
+                                          draft=fixed), reason='fix')
+                orig = self.gh.graphql
+
+                def crash(argv, at=at, second=f't=T{roots[1]}', orig=orig):
+                    if any(at in a for a in argv) and second in argv:
+                        raise KeyboardInterrupt
+                    return orig(argv)
+                self.gh.graphql = crash
+                with self.assertRaises(KeyboardInterrupt):
+                    self.post('--auto')
+                self.gh.graphql = orig
+                self.assertEqual(ledger.resolves_left(self.review()), [(*x, roots[1]) for x in left])
+                out = self.post('--auto')
+                self.assertEqual([(m['findingId'], m['state']) for m in out['resolved']], list(zip(('pr7-f1', 'pr7-f2'), marks)),
+                                 'a mark settles its own pair only: the one left is made, none is sent again')
+                resolves = [m['t'] for m in self.gh.mutations if 'resolveReviewThread' in m['query']]
+                self.assertEqual(resolves, [f'T{roots[0]}'] + ([f'T{roots[1]}'] if left else []))
+
     def test_a_run_that_dies_in_the_submit_is_handed_to_the_human_never_submitted_again(self):
         self.save(self.result_for(self.p))
         self.gh.submit_fails = True
@@ -1829,9 +1863,10 @@ class Draft(PostCase):
         self.save(self.result_for(self.p))
         self.post()
         self.gh.submit(self.rid())
+        self.assertEqual(self.post()['status'], 'posted', 'reported as the sync found it, never an error')
+        self.assertEqual((self.review()['status'], len(self.gh.posts)), ('posted', 1))
         with self.assertRaisesRegex(facts.Unusable, 'no pending draft'):
             self.post()
-        self.assertEqual((self.review()['status'], len(self.gh.posts)), ('posted', 1))
 
     def test_a_dismissed_review_is_recorded_as_submitted(self):
         self.save(self.result_for(self.p))
@@ -1875,7 +1910,7 @@ class Draft(PostCase):
         root = self.fixed()
         out = self.post()
         self.assertEqual((out['status'], out['staged'], self.adds()), ('drafted', [], []), 'the pending review carries no fix note')
-        self.assertEqual(out['resolved'], [{'findingId': 'pr7-f1', 'commentId': root, 'state': 'resolved', 'error': None}])
+        self.assertEqual(out['resolved'], [{'findingId': 'pr7-f1', 'commentId': root, 'state': 'resolved', 'error': None, 'seq': 1}])
         self.assertTrue(self.gh.threads[0]['isResolved'], 'resolved before the human submits')
         self.assertEqual(self.post()['resolved'], out['resolved'], 'a rerun resolves nothing again')
         self.assertEqual(self.resolves(), 1)
@@ -2199,6 +2234,111 @@ class Draft(PostCase):
                 self.gh.graphql = late_read
                 self.assertEqual(self.marks(self.post()), [('deferred', why)], 'read again just before the resolve')
                 self.assertEqual((self.resolves(), self.gh.threads[0]['isResolved']), (0, False))
+
+    def test_a_thread_resolved_gone_or_unread_at_its_read_again_is_observed_or_deferred(self):
+        unread = (0, json.dumps({'data': None, 'errors': [{'message': 'Something went wrong'}]}))
+        for late, mark in (('resolved', ('observed', None)),
+                           ('gone', ('deferred', "the thread could not be read again: Could not resolve to a node with the global id of 'T5010'")),
+                           ('unread', ('deferred', 'the thread could not be read again: Something went wrong'))):
+            with self.subTest(late):
+                self.setUp()
+                self.fixed()
+                orig = self.gh.graphql
+
+                def late_read(argv, late=late, orig=orig):
+                    if any('node(id:' in a for a in argv):
+                        if late == 'unread':
+                            return unread
+                        if late == 'resolved':
+                            self.gh.threads[0]['isResolved'] = True
+                        else:
+                            self.gh.threads.clear()
+                    return orig(argv)
+                self.gh.graphql = late_read
+                self.assertEqual(self.marks(self.post()), [mark])
+                self.assertEqual(self.resolves(), 0, 'nothing resolved: one someone else resolved is never ours')
+
+    def stop_before_resolves(self):
+        """A pending post of fixed()'s review that dies once it is read back, before any resolve mark."""
+        root = self.fixed()
+        orig = self.gh.graphql
+
+        def crash(argv):
+            if len(self.gh.posts) == 2 and any('reviewThreads' in a for a in argv):
+                raise KeyboardInterrupt
+            return orig(argv)
+        self.gh.graphql = crash
+        with self.assertRaises(KeyboardInterrupt):
+            self.post()
+        self.gh.graphql = orig
+        return root
+
+    def test_a_pending_post_that_dies_before_its_resolves_is_drafted_and_a_rerun_makes_them(self):
+        root = self.stop_before_resolves()
+        rev = self.review()
+        self.assertEqual((rev['status'], ledger.resolves_left(rev)), ('drafted', [('pr7-f1', root)]), 'stored drafted before the resolves')
+        self.assertTrue(ledger.stopped_post(rev, {'head': self.head}, self.head), 'next names the post again')
+        out = self.post()
+        self.assertEqual((out['status'], self.marks(out), len(self.gh.posts)), ('drafted', [('resolved', None)], 2))
+        self.assertTrue(self.gh.threads[0]['isResolved'])
+
+    def test_a_stopped_post_the_human_finished_since_is_reported_as_synced_never_an_error(self):
+        for finish, status in (('submit', 'posted'), ('delete', 'declined')):
+            with self.subTest(finish):
+                self.setUp()
+                self.stop_before_resolves()
+                getattr(self.gh, finish)(self.rid())
+                with mock.patch('builtins.print') as printed:
+                    code = self.call(mock.Mock(collect=post.main), ['--pr', str(PR), '--repo', REPO, '--expected-head', self.head])
+                out = json.loads(printed.call_args[0][0])
+                self.assertEqual((code, out['status'], out['resolved'], len(self.gh.posts)), (0, status, [], 2))
+                self.assertEqual((self.review()['status'], self.resolves()), (status, 0), 'its resolves are left to the next review')
+                self.assertFalse(ledger.stopped_post(self.review(), {'head': self.head}, self.head))
+
+    def test_a_thread_resolved_with_no_confirmed_resolve_of_ours_is_not_resolved_by_us(self):
+        refused = (0, json.dumps({'data': {'resolveReviewThread': None}, 'errors': [{'message': 'no'}]}))
+        for how in ('human', 'observed', 'sent'):
+            with self.subTest(how):
+                self.setUp()
+                if how == 'human':
+                    self.save(self.result_for(self.p))
+                    self.post('--auto')
+                else:
+                    self.fixed()
+                    orig = self.gh.graphql
+                    if how == 'observed':
+                        self.gh.threads[0]['isResolved'] = True
+                    else:
+                        self.gh.graphql = lambda argv, orig=orig: refused if any('resolveReviewThread' in a for a in argv) else orig(argv)
+                    self.assertEqual(self.marks(self.post()), [(how, None if how == 'observed' else 'resolve unconfirmed: no')])
+                    self.gh.graphql = orig
+                    self.gh.delete(self.rid())
+                    self.prepare()
+                self.gh.threads[0]['isResolved'] = True
+                self.assertEqual([(o['id'], o['status'], o['resolvedByUs']) for o in self.show()['open']], [('pr7-f1', 'open', False)],
+                                 'resolved, but by no resolve of ours that GitHub confirmed: nothing to raise again')
+
+    def test_an_auto_recheck_raising_a_finding_again_on_a_thread_reopened_since_goes_to_the_human(self):
+        for reopened in (False, True):
+            with self.subTest(reopened=reopened):
+                self.setUp()
+                self.fixed()
+                self.post()
+                self.gh.delete(self.rid())
+                self.prepare()
+                again = {'path': 'src/core/a.c', 'line': 21, 'finding': 0,
+                         'body': '**high**: b is never initialised\n- An earlier recheck found this fixed and resolved its thread; it still stands.'}
+                self.save(self.result_for(self.p, findings=[{'id': 'pr7-f1', 'status': 'open'}],
+                                          draft={'event': 'COMMENT', 'body': 'Again.', 'comments': [again]}), reason='again')
+                # Reopened after the recheck read it resolved, before the post.
+                self.gh.threads[0]['isResolved'] = not reopened
+                submits = list(self.gh.submits)
+                out = self.post('--auto')
+                if reopened:
+                    self.assertEqual((out['status'], out['handedOver'], self.gh.submits),
+                                     ('drafted', 'findings raised again whose earlier thread was reopened since (pr7-f1)', submits))
+                else:
+                    self.assertEqual((out['status'], 'handedOver' in out), ('posted', False))
 
     def test_a_resolve_naming_no_finding_of_the_review_is_deferred_as_such(self):
         root = self.fixed()
@@ -2983,6 +3123,18 @@ class ResolveDue(unittest.TestCase):
         self.assertEqual(self.due(('fixed', ours), ('withdrawn', conceded)),
                          ({}, [{'findingId': 'f1', 'commentId': 9, 'why': 'reopened after it was resolved'}]),
                          'an observed mark leaves our resolve the last: reopened since, it is held')
+
+    def test_marks_are_read_in_the_order_they_were_made_not_the_ledger_order(self):
+        """A concession on review A resolved after a later review B of the same head, which the human deleted, deferred."""
+        conceded = {'staged': [{'kind': 'answer', 'findingId': 'f1', 'commentId': 9, 'replyId': 10, 'state': 'published', 'resolve': True}],
+                    'resolved': [{'findingId': 'f1', 'commentId': 9, 'state': 'sent', 'error': None, 'seq': 2}]}
+        led = {'reviews': [{'status': 'posted', 'receipts': {}, 'findings': [{'id': 'f1', 'commentId': 9, 'status': 'withdrawn'}],
+                            'answerPublications': [{'status': 'posted', 'receipts': conceded}]},
+                           {'status': 'declined', 'findings': [{'id': 'f1', 'commentId': 9, 'status': 'fixed'}],
+                            'receipts': {'resolved': [{'findingId': 'f1', 'commentId': 9, 'state': 'deferred', 'error': 'x', 'seq': 1}]}}]}
+        self.assertEqual(ledger.resolve_due(led, self.SNAP), ({}, [{'findingId': 'f1', 'commentId': 9, 'why': 'resolve unconfirmed'}]),
+                         'the later unconfirmed resolve holds the thread, never tried again')
+        self.assertEqual(ledger.next_seq(led), 3)
 
 
 class Lock(unittest.TestCase):

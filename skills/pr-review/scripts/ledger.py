@@ -17,8 +17,8 @@ disputed: id, file, line, severity with its P0-P4 priority, the grading
 behind it, its claim and its comment as the human edited it (published, carried to a comment raising it again), the
 number of the defect it shares with other findings of that review, if any, and
 the repair note post.py --fixed put on its thread (repair: head, state,
-resolved), or null, and resolvedByUs, true when a threads snapshot shows its thread resolved by a resolve of ours sent
-since it last stood (resolved_by_us())), ordered by
+resolved), or null, and resolvedByUs, true when a threads snapshot shows its thread resolved by a resolve of ours
+confirmed since it last stood (resolved_by_us())), ordered by
 severity, and the thread answers
 drafted and not yet published, each
 with the replies it answers (author,
@@ -83,8 +83,8 @@ blocked; argv the exact command when the step is one (report's is the lock relea
 pending for a step that posts. It reads the ledger, the PR's live head and state, and the files the run has so far:
 --review-output (this phase's pr-review launch), --manifest (the auto-fix repair's --fixed manifest) and
 --babysit-reading (launch_result.py's JSON line for pr-babysit's latest launch). A post that stopped before its
-resolves (resolves_left), a recheck's too, is a post step again while its review is still pending (drafted) and the head
-is the one reviewed (stopped_post). A state the recipe does not settle is `blocked`, with why, never a guess.
+resolves (resolves_left), a recheck's too, is a post step again while the ledger holds its review pending (drafted) and
+the head is the one reviewed (stopped_post). A state the recipe does not settle is `blocked`, with why, never a guess.
 next_step() is the transition, pure, so one table test reads it whole.
 
 stdout ends with one JSON line; {"error": ...} and exit 2 when the ledger or
@@ -323,24 +323,30 @@ def mark_hold(m, t):
 
 
 def resolve_marks(led, skip=None):
-    """{(finding id, root comment id): our last resolve mark on that thread} over every publication but `skip`, in
-    ledger order, a review the human deleted included: post.py resolves as it posts a review, and that resolve stands on
-    GitHub whatever becomes of the review. A later observed mark (the thread already resolved) never replaces a sent or
-    resolved one, so the resolve stays ours; any other later mark does, a deferred one making the resolve due again. A
-    finding standing again in a later review on the PR drops its marks."""
-    marks = {}
-    for r in led['reviews']:
-        for p in (r, *r.get('answerPublications', [])):
-            if p is skip:
-                continue
-            for m in (p.get('receipts') or {}).get('resolved') or []:
-                k = (m['findingId'], m['commentId'])
-                if m['state'] != 'observed' or (marks.get(k) or {}).get('state') not in ('sent', 'resolved'):
-                    marks[k] = m
+    """{(finding id, root comment id): our last resolve mark on that thread} over every publication but `skip`, in the
+    order they were made (seq: an answer publication on a review may resolve after a later review did), a review the
+    human deleted included: post.py resolves as it posts a review, and that resolve stands on GitHub whatever becomes
+    of the review. A later observed mark (the thread already resolved) never replaces a sent or resolved one, so the
+    resolve stays ours; any other later mark does, a deferred one making the resolve due again. A finding standing
+    again in a later review on the PR drops the marks of that review and those before it."""
+    found, stood = [], {}
+    for i, r in enumerate(led['reviews']):
+        found += [(i, m) for p in (r, *r.get('answerPublications', [])) if p is not skip
+                  for m in (p.get('receipts') or {}).get('resolved') or []]
         if r['status'] in REACHED:
-            standing = {f['id'] for f in r.get('findings', []) if f['status'] in OPEN}
-            marks = {k: m for k, m in marks.items() if k[0] not in standing}
+            stood |= {f['id']: i for f in r.get('findings', []) if f['status'] in OPEN}
+    marks = {}
+    # A stable sort: marks made before seq existed keep ledger order, ahead of every later one.
+    for i, m in sorted(found, key=lambda x: x[1].get('seq', 0)):
+        k = (m['findingId'], m['commentId'])
+        if i > stood.get(k[0], -1) and (m['state'] != 'observed' or (marks.get(k) or {}).get('state') not in ('sent', 'resolved')):
+            marks[k] = m
     return marks
+
+
+def next_seq(led):
+    """The seq of a resolve mark made now: one past every mark on the ledger."""
+    return 1 + max((m.get('seq', 0) for p, _ in publications(led) for m in (p.get('receipts') or {}).get('resolved') or []), default=0)
 
 
 def resolves_of(pub):
@@ -357,12 +363,13 @@ def resolves_left(pub):
 
 
 def resolved_by_us(led, snapshot):
-    """The last review's standing findings whose thread the snapshot shows resolved by a resolve of ours sent since they
-    last stood: a verified fix's, as a review the human then deleted was posted. Nothing visible on the PR states them."""
+    """The last review's standing findings whose thread the snapshot shows resolved by a resolve of ours confirmed since
+    they last stood: a verified fix's, as a review the human then deleted was posted. Nothing visible on the PR states
+    them. One left sent may never have landed, the thread closed by someone else: it is not ours to raise again."""
     rev, roots, marks = last(led), thread_roots(snapshot), resolve_marks(led)
     return {f['id'] for f in (rev or {}).get('findings', []) if f['status'] in OPEN
             and (roots.get(f.get('commentId')) or {}).get('resolved')
-            and (marks.get((f['id'], f.get('commentId'))) or {}).get('state') in ('sent', 'resolved')}
+            and (marks.get((f['id'], f.get('commentId'))) or {}).get('state') == 'resolved'}
 
 
 def resolve_due(led, snapshot):
@@ -852,8 +859,9 @@ def post_outcome(pub):
 
 
 def stopped_post(pub, live, head):
-    """Whether post.py, run again, makes the resolves a post of `pub` stopped before: only while its review is still
-    pending on GitHub (a submitted or deleted one is no pending draft to post) and the PR is on its head."""
+    """Whether post.py, run again, makes the resolves a post of `pub` stopped before: while the ledger holds its review
+    pending (drafted) and the PR is on its head. One the human submitted or deleted since, post.py's sync settles and
+    reports (posted or declined), leaving the resolves to the next review."""
     return pub['status'] == 'drafted' and live['head'] == head and bool(resolves_left(pub))
 
 

@@ -151,7 +151,8 @@ whose fix a recheck verified. It is the same pending review, submitted
 by `post.py` once its head checks out and no text is held (a body
 line whose first line no check verified, or a standing finding whose text on
 the PR no longer reads as the ledger holds it: edited or deleted since the
-prepare, in a review body edited since, or never placed); otherwise it is
+prepare, in a review body edited since, or never placed, or a finding raised
+again whose earlier thread someone reopened since the recheck read it); otherwise it is
 handed to the human as a pending review (`handedOver`, exit 1), its resolves
 made all the same. Answers to
 pushback (a concession or a rebuttal) are never submitted: they go into a
