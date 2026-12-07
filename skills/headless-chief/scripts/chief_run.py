@@ -505,12 +505,14 @@ def detached_launch(a):
 
 
 def read_rule(path):
-    """A Read allow rule for everything under `path`: `//` anchors it at the filesystem root, and Windows drives match
-    in POSIX form (`C:\\x` as `/c/x`)."""
+    """A Read allow rule for everything under `path`: `//` anchors it at the filesystem root, Windows drives match
+    in POSIX form (`C:\\x` as `/c/x`), and the path is a gitignore pattern, so its `*` and brackets are escaped."""
     posix = Path(path).as_posix()
     if re.match(r'[A-Za-z]:/', posix):
         posix = f'/{posix[0].lower()}{posix[2:]}'
-    return f'Read(/{posix.rstrip("/")}/**)'
+    # `?` stays a wildcard and `\` literal: claude matches a literal `?` by neither `\?` nor `[?]`, and reads `\\` as two
+    literal = re.sub(r'([][*])', r'\\\1', posix.rstrip('/'))
+    return f'Read(/{literal}/**)'
 
 
 def chief_reads(worktree):

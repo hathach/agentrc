@@ -192,13 +192,18 @@ class ChiefRun(unittest.TestCase):
         self.assertFalse(lead.keys() & env.keys(), 'none of the lead session\'s identity reaches chief')
         self.assertEqual(env['CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'], '0')
 
-    def read_dirs(self):
-        """The directories chief's Read allow rules cover, resolved; never a writable --add-dir."""
+    def read_dirs(self, *dirs):
+        """Which of `dirs`, resolved, chief's Read allow rules cover, by either spelling (an unmatched rule as is);
+        never a writable --add-dir."""
+        spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
+        chief_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chief_run)
         argv = json.loads((self.fake / 'argv.json').read_text())
         self.assertNotIn('--add-dir', argv)
         rules = argv[argv.index('--allowedTools') + 1:argv.index('--permission-mode')]
         self.assertTrue(all(re.fullmatch(r'Read\(//.+/\*\*\)', r) for r in rules), rules)
-        return list(dict.fromkeys(Path(r[6:-4]).resolve() for r in rules))
+        return list(dict.fromkeys(next((d.resolve() for d in dirs if r in map(chief_run.read_rule, (d, d.resolve()))), r)
+                                  for r in rules))
 
     def test_chief_may_read_the_workflows_and_the_emit_dir_of_a_linked_worktrees_git_common_dir(self):
         repo = self.root / 'repo'
@@ -218,8 +223,9 @@ class ChiefRun(unittest.TestCase):
             self.skipTest('no symlinks here')
         self.stream(init(), result())
         self.assertEqual(self.run_it('--permission-mode', 'auto', worktree=linked).returncode, 0)
-        emit = (repo / '.git' / 'agentrc-emit').resolve()
-        self.assertEqual(self.read_dirs(), [installed.resolve(), elsewhere.resolve(), emit])
+        emit = repo / '.git' / 'agentrc-emit'
+        self.assertEqual(self.read_dirs(installed, elsewhere, emit),
+                         [installed.resolve(), elsewhere.resolve(), emit.resolve()])
         self.assertFalse(emit.exists(), 'a rule needs no directory: facts.py makes it')
 
     def test_no_rule_reaches_what_agentrcs_hooks_import(self):
@@ -231,7 +237,7 @@ class ChiefRun(unittest.TestCase):
             self.skipTest('no symlinks here')
         self.stream(init(), result())
         self.assertEqual(self.run_it('--permission-mode', 'auto').returncode, 0)
-        dirs = self.read_dirs()
+        dirs = self.read_dirs(installed, SCRIPT.parents[3] / 'workflows')
         self.assertEqual(dirs, [installed.resolve(), (SCRIPT.parents[3] / 'workflows').resolve()])
         for code in ('hooks', 'lib', 'skills'):   # the hooks import lib and skills' scripts by path
             target = (SCRIPT.parents[3] / code).resolve()
@@ -247,7 +253,7 @@ class ChiefRun(unittest.TestCase):
             self.skipTest('no symlinks here')
         self.stream(init(), result())
         self.assertEqual(self.run_it('--permission-mode', 'auto').returncode, 0)
-        self.assertEqual(self.read_dirs(), [installed.resolve()])
+        self.assertEqual(self.read_dirs(installed), [installed.resolve()])
 
     def test_a_windows_drive_matches_in_posix_form(self):
         spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
@@ -255,6 +261,12 @@ class ChiefRun(unittest.TestCase):
         spec.loader.exec_module(chief_run)
         self.assertEqual(chief_run.read_rule('C:/Users/a/.claude/workflows'), 'Read(//c/Users/a/.claude/workflows/**)')
         self.assertEqual(chief_run.read_rule('/home/a/repo/.git/agentrc-emit'), 'Read(//home/a/repo/.git/agentrc-emit/**)')
+
+    def test_a_rule_matches_its_path_literally(self):
+        spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
+        chief_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chief_run)
+        self.assertEqual(chief_run.read_rule('/home/a[1]/b*c (2)/d?e'), r'Read(//home/a\[1\]/b\*c (2)/d?e/**)')
 
     def test_chief_runs_with_this_runs_credit_guard_tag(self):
         self.stream(init(), result())
