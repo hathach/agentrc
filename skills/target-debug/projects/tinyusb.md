@@ -199,12 +199,13 @@ records the raw stream on the rig before the board's final park, and `sysview_ci
 - Resolve the board's family from `hw/bsp/*/boards/<board>` before selecting the debug backend;
   `ls -d hw/bsp/*/boards/<board>` must identify one board directory. carried over from TinyUSB's `target-debugger`
   agent.
-- Boards: `espressif_kaluga_1` (S2), `espressif_s3_devkitc` / `espressif_s3_devkitm` (S3), `espressif_p4_function_ev`
-  (P4; `-DMA` variant), `espressif_s31_function_core` (S31, BSP 4536bb27b #4228; slave and DMA variants by flags); build
-  and flash through the project's contracts. The Metro ESP32-S3 has no BSP: the `espressif_s3_devkitc` build runs on it
-  (LED and button pins differ). That BSP puts the MAX3421 host shield's SCK and MOSI on GPIO39/42, the JTAG pads (host
-  builds with `CFG_TUH_MAX3421` only, `family.c`); the `adafruit_feather_esp32s3` BSP puts them on 36/35. verified
-  2026-10-15 htpc, ea1d867ce. `espressif_s3_devkitc` and tinyuf2's `espressif_esp32s3_devkitc_1` are one board in two
+- Boards: `espressif_kaluga_1` (S2), `espressif_s3_devkitc` / `espressif_s3_devkitm` / `adafruit_metro_esp32s3` (S3),
+  `espressif_p4_function_ev` (`-DMA` variant) / `adafruit_metro_esp32p4` (P4), `espressif_s31_function_core` (BSP
+  4536bb27b #4228; slave and DMA variants by flags) / `espressif_s31_korvo_1` (S31); the Metro and Korvo BSPs came with
+  c6dff4b5a #4639. Build and flash through the project's contracts. The `espressif_s3_devkitc` BSP puts the MAX3421
+  host shield's SCK and MOSI on GPIO39/42, the JTAG pads (host builds with `CFG_TUH_MAX3421` only, `family.c`); the
+  `adafruit_feather_esp32s3` BSP puts them on 36/35. verified 2026-10-15 htpc, ea1d867ce. The `adafruit_metro_esp32s3`
+  BSP defines no MAX3421 pins. `espressif_s3_devkitc` and tinyuf2's `espressif_esp32s3_devkitc_1` are one board in two
   rosters whose holds do not exclude each other: hold it under both names in the shared lock store, and stop if both
   holds cannot be acquired. P4 units with chip v0.1 and v1.0 both exist on the benches: build for the detected revision.
 - The espressif BSP installs no UART driver, so UART0 log writes take the polled VFS path (`espressif.md`, "Console
