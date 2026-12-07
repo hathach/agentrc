@@ -2315,11 +2315,14 @@ class Draft(PostCase):
                     self.gh.delete(self.rid())
                     self.prepare()
                 self.gh.threads[0]['isResolved'] = True
-                self.assertEqual([(o['id'], o['status'], o['resolvedByUs']) for o in self.show()['open']], [('pr7-f1', 'open', False)],
+                shown = self.show()
+                self.assertEqual([(o['id'], o['status'], o['resolvedByUs']) for o in shown['open']], [('pr7-f1', 'open', False)],
                                  'resolved, but by no resolve of ours that GitHub confirmed: nothing to raise again')
+                self.assertEqual(shown['heldThreads'], [{'findingId': 'pr7-f1', 'commentId': 5010, 'why': 'resolve unconfirmed'}] if how == 'sent' else [],
+                                 'standing on a thread our unconfirmed resolve may have closed: named for the human')
 
     def test_an_auto_recheck_raising_a_finding_again_on_a_thread_reopened_since_goes_to_the_human(self):
-        for reopened in (False, True):
+        for reopened in (False, 'before', 'during'):
             with self.subTest(reopened=reopened):
                 self.setUp()
                 self.fixed()
@@ -2330,8 +2333,15 @@ class Draft(PostCase):
                          'body': '**high**: b is never initialised\n- An earlier recheck found this fixed and resolved its thread; it still stands.'}
                 self.save(self.result_for(self.p, findings=[{'id': 'pr7-f1', 'status': 'open'}],
                                           draft={'event': 'COMMENT', 'body': 'Again.', 'comments': [again]}), reason='again')
-                # Reopened after the recheck read it resolved, before the post.
-                self.gh.threads[0]['isResolved'] = not reopened
+                # Reopened after the recheck read it resolved: before the post, or once its pending review is made.
+                self.gh.threads[0]['isResolved'] = reopened != 'before'
+                orig, posts = self.gh.graphql, len(self.gh.posts)
+
+                def reopen(argv, orig=orig, posts=posts):
+                    if reopened == 'during' and len(self.gh.posts) > posts:
+                        self.gh.threads[0]['isResolved'] = False
+                    return orig(argv)
+                self.gh.graphql = reopen
                 submits = list(self.gh.submits)
                 out = self.post('--auto')
                 if reopened:

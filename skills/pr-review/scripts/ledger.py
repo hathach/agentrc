@@ -32,7 +32,8 @@ or confirmed (pending, drafted or uncertain: head, status, event, digest) with a
 findings as show lists them, or null, since show itself lists only reviews that
 reached the PR. With --threads, a threads.py snapshot, it also lists each
 settled finding whose thread is still open and due to be resolved (resolveDue,
-resolve_due()), and in heldThreads those it never resolves again by itself;
+resolve_due()), and in heldThreads those it never resolves again by itself, and each standing one whose resolved
+thread an unconfirmed resolve of ours may have closed;
 it marks inBody each finding the snapshot shows as a line of our review body,
 unedited, so a later review states it again only once that line is gone;
 --head adds the disputes on that head.
@@ -376,7 +377,9 @@ def resolve_due(led, snapshot):
     """({finding id: {replied}}, held) for the last review's settled findings whose thread the snapshot shows open.
     Due: fixed, or closed by a reply of ours since the finding last stood (replied: a published reply that resolves).
     Held, never resolved again by itself: one whose last resolve mark (resolve_marks) holds it (mark_hold), or whose
-    repair note is unconfirmed, or was deleted or edited before its resolve."""
+    repair note is unconfirmed, or was deleted or edited before its resolve. Held too, for the human to see: a standing
+    finding whose thread is resolved and whose last mark is sent, a resolve of ours that may have closed it unconfirmed,
+    so it is not raised again (resolved_by_us)."""
     rev = last(led)
     if not rev:
         return {}, []
@@ -404,9 +407,13 @@ def resolve_due(led, snapshot):
         if why:
             held.append({'findingId': f['id'], 'commentId': f['commentId'], 'why': why})
             continue
+        m = mark.get((f['id'], f.get('commentId')))
+        if f['status'] in OPEN and t and t['resolved'] and (m or {}).get('state') == 'sent':
+            held.append({'findingId': f['id'], 'commentId': f['commentId'], 'why': 'resolve unconfirmed'})
+            continue
         if f['status'] in OPEN or not t or t['resolved']:
             continue
-        why = (fix and note_hold(fix, bodies)) or mark_hold(mark.get((f['id'], f['commentId'])), t)
+        why = (fix and note_hold(fix, bodies)) or mark_hold(m, t)
         if why:
             held.append({'findingId': f['id'], 'commentId': f['commentId'], 'why': why})
         elif replied.get(f['id']) or f['status'] == 'fixed':

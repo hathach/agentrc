@@ -44,9 +44,8 @@ head is still the draft's, a submit with the draft's event (its intent stored fi
 settling as a human's submit. Held text (that body line, or a standing finding of the last
 review on the PR whose text no longer reads as the ledger holds it, ledger.py's stale: edited or deleted since the
 prepare reconciled it, or never placed, so the recheck judged other text; or a finding the draft raises again on a new
-comment whose earlier thread is open again, reopened since the recheck read it, so it already states it), a moved
-head, a pending review an
-earlier run left (only the human sees it, so it may have changed) or a submit whose outcome cannot be read hands the
+comment whose earlier thread is open again as the submit is about to be sent, reopened since the recheck read it, so it
+already states it), a moved head, a pending review an earlier run left (only the human sees it, so it may have changed) or a submit whose outcome cannot be read hands the
 pending review to the human instead (handedOver, exit 1), who finishes it like any draft; a later post.py run then
 publishes its answers. Thread answers are never submitted: the review's are put in an answer publication on it
 (ledger.py's add_answers), stored with the review's send intent, and the same run publishes that as a pending review for
@@ -638,19 +637,23 @@ def raised_again(review):
     return [f for f in review['findings'] if f['id'] in drafted and f.get('commentId') is not None]
 
 
-def stale_text(repo, pr, led, review, login):
-    """Why an auto post of `review` must go to the human because standing findings its recheck judged no longer read on
-    the PR as the ledger holds them (ledger.py's stale), or a finding it raises again has its earlier thread open again
-    (reopened since the recheck read it, so that thread states it already), or ''."""
-    rev, again = last(led), raised_again(review)
-    if not again and not (rev and any(f['status'] in OPEN for f in rev.get('findings', []))):
-        return ''
-    snap = snapshot(repo, pr, login, receipted(led))
-    held, roots = stale(led, snap), thread_roots(snap)
+def reopened_text(repo, pr, review):
+    """Why an auto post of `review` must go to the human because a finding it raises again has its earlier thread open
+    again, read just before the submit: reopened since the recheck read it, so that thread states it already; or ''."""
+    again = raised_again(review)
+    roots = thread_roots({'threads': threads(repo, pr)}) if again else {}
     reopened = [f['id'] for f in again if (roots.get(f['commentId']) or {}).get('resolved') is False]
-    return '; '.join(x for x in (
-        held and f"standing findings whose text the PR no longer shows as judged ({', '.join(f'{i} {w}' for i, w in held)})",
-        reopened and f"findings raised again whose earlier thread was reopened since ({', '.join(reopened)})") if x)
+    return reopened and f"findings raised again whose earlier thread was reopened since ({', '.join(reopened)})"
+
+
+def stale_text(repo, pr, led, login):
+    """Why an auto post must go to the human because standing findings its recheck judged no longer read on the PR as
+    the ledger holds them (ledger.py's stale), or ''."""
+    rev = last(led)
+    if not rev or not any(f['status'] in OPEN for f in rev.get('findings', [])):
+        return ''
+    held = stale(led, snapshot(repo, pr, login, receipted(led)))
+    return held and f"standing findings whose text the PR no longer shows as judged ({', '.join(f'{i} {w}' for i, w in held)})"
 
 
 def review_state(repo, pr, rid):
@@ -704,8 +707,8 @@ def publish_auto(repo, pr, led, review, event, login, recovering, persist, hold=
     resolve_settled(repo, pr, led, review, login, persist)
     why = ('the PR head moved before the submit' if recovering or pr_head(repo, pr) != review['head'] else
            EARLIER if earlier else None)
-    # Held text goes to the human, and is named first.
-    why = '; '.join(x for x in (hold, why) if x)
+    # Held text goes to the human, and is named first; a reopen is read last, closest to the submit.
+    why = '; '.join(x for x in (hold, why, not recovering and reopened_text(repo, pr, review)) if x)
     if not why:
         state = submit(repo, pr, review, event, persist)
         if state:
@@ -975,7 +978,7 @@ def collect(argv):
         if not a.auto:
             return {**publish_draft(repo, a.pr, led, review, login, recovering, persist), 'firstLineUnchecked': unchecked}
         if not recovering:  # recovery hands the review to the human whatever its text
-            hold = '; '.join(x for x in (hold, stale_text(repo, a.pr, led, review, login)) if x)
+            hold = '; '.join(x for x in (hold, stale_text(repo, a.pr, led, login)) if x)
         out = {**publish_auto(repo, a.pr, led, review, event, login, recovering, persist, hold), 'firstLineUnchecked': unchecked}
         answers = [p for p in review.get('answerPublications', []) if p.get('auto') and p['status'] in DRAFTS]
         if answers and review['status'] == 'posted' and not recovering:
