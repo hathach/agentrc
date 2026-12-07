@@ -555,7 +555,7 @@ const template = (severity, why) => `**${severity || 'finding'}**: ${why}`
 // old thread is resolved, so nothing visible states it. That resolve is an auto-fix repair's (post.py --fixed), or a
 // verified fix's as a pending review was posted that the human then deleted (ledger.py's resolvedByUs). A held thread
 // (reopened since, or its state unconfirmed) is not: the snapshot shows it open or the human settles it. One reopened
-// after the snapshot holds an auto post for the human (post.py's stale_text).
+// after the snapshot holds an auto post for the human (post.py's reopened_text).
 const repairedOf = (f) => (earlier[f.id] || {}).repair
 const repairClosed = (f) => (repairedOf(f) || {}).resolved
 const heldOf = (f) => (prior.heldThreads || []).some(h => h.findingId === f.id && h.commentId === (earlier[f.id] || {}).commentId)
