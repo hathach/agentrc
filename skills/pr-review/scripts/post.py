@@ -430,12 +430,12 @@ def resolve_settled(repo, pr, led, review, login, persist):
     roots, by_id = thread_roots(snap), {f['id']: f for f in review['findings']}
     earlier = resolve_marks(led, skip=review)
     digests = {c['id']: c['digest'] for c in snap['comments'] if c['kind'] == 'review'}
-    for fid, root in want:
+    for seq, (fid, root) in enumerate(want, next_seq(led)):
         t = roots.get(root)
         state, why = settle_why(led, review, by_id.get(fid), root, t, snap, head, shut, earlier)
         if state is None:
             state, why = thread_now(t, review['head'], [[i, digests.get(i)] for i in t['commentIds']])
-        mark = {'findingId': fid, 'commentId': root, 'state': state or 'sent', 'error': why, 'seq': next_seq(led)}
+        mark = {'findingId': fid, 'commentId': root, 'state': state or 'sent', 'error': why, 'seq': seq}
         marks.append(mark)
         if state is None:
             # Stored before the mutation: a resolve not confirmed resolved is never tried again.
@@ -462,7 +462,7 @@ def resolve_threads(repo, pr, led, review, want, login, persist):
     own = {(m['findingId'], m['commentId']): m for m in marks}
     # Not for an answer: a concession may answer a finding that stood again since, which an earlier resolve never holds.
     earlier = resolve_marks(led, skip=review)
-    for f, root, kind in want:
+    for seq, (f, root, kind) in enumerate(want, next_seq(led)):
         t = by_root.get(root)
         replies = live_thread(public, root)
         fix = fixes.get((f['id'], root))
@@ -476,7 +476,7 @@ def resolve_threads(repo, pr, led, review, want, login, persist):
                         'no published reply of ours on the thread' if not any(c['id'] in known for c in replies) else
                         'new replies since our last one' if pushback(replies, known, login) else None))
         mark = {'findingId': f['id'], 'commentId': root, 'state': 'held' if held else 'deferred' if why else 'observed', 'error': why,
-                'seq': next_seq(led)}
+                'seq': seq}
         marks.append(mark)
         if t and not why and not t['resolved']:
             # Stored before the mutation: a resolve not confirmed resolved is never tried again.
