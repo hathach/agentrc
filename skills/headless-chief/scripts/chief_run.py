@@ -504,14 +504,27 @@ def detached_launch(a):
     return launch(a, task)
 
 
-def chief_dirs(worktree):
-    """What chief reaches outside its worktree, refused in any mode but bypass unless added: agentrc's scripts, the
-    workflow root chief launches from (agents/chief.md) with each workflow's resolved directory, since the target of a
-    link is checked too, and the git common dir pr-babysit keeps its emit files in (outside a repository, none)."""
-    dirs = [str(AGENTRC)]
+def read_rule(path):
+    """A Read allow rule for everything under `path`: `//` anchors it at the filesystem root, and Windows drives match
+    in POSIX form (`C:\\x` as `/c/x`)."""
+    posix = Path(path).as_posix()
+    if re.match(r'[A-Za-z]:/', posix):
+        posix = f'/{posix[0].lower()}{posix[2:]}'
+    return f'Read(/{posix.rstrip("/")}/**)'
+
+
+def chief_reads(worktree):
+    """Read allow rules for what the Workflow tool loads, which it takes only from a path the session may read without
+    asking: the workflow root chief launches from (agents/chief.md) with each workflow's resolved directory, since the
+    target of a link is checked too, and the agentrc-emit directory of the git common dir, whose files pr-babysit loads
+    (outside a repository, none). Rules, not --add-dir, which in auto mode would let chief write there unprompted, into
+    what agentrc's hooks import or git runs."""
+    dirs = []
     workflows = Path(os.environ.get('AGENTRC_DIR') or Path.home() / '.claude') / 'workflows'
     if workflows.is_dir():
-        dirs += [str(workflows), *(str(p.resolve().parent) for p in sorted(workflows.glob('*.js')))]
+        # realpath, not resolve: a link loop raises RuntimeError there on 3.12, here it names the link's own directory
+        dirs += [os.path.abspath(workflows),
+                 *(os.path.dirname(os.path.realpath(p)) for p in sorted(workflows.glob('*.js')))]
     if (git := on_path('git', ('.exe',))) is not None:
         try:
             got = subprocess.run([git, '-C', str(worktree), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
@@ -520,15 +533,17 @@ def chief_dirs(worktree):
         except OSError:
             got = None
         if got and not got.returncode and (common := got.stdout.strip()):
-            dirs.append(common)
-    return list(dict.fromkeys(dirs))
+            # both spellings: an allow rule matches a path only when it also matches where the path resolves
+            dirs += [os.path.join(common, 'agentrc-emit'), os.path.join(os.path.realpath(common), 'agentrc-emit')]
+    return list(dict.fromkeys(map(read_rule, dirs)))
 
 
 def launch(a, task):
     # Windows: CreateProcess would try only claude.exe, and the working directory and System32 before PATH
     claude = on_path('claude', ('.exe', '.cmd', '.bat'))
-    cmd = [claude, '-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose',
-           '--add-dir', *chief_dirs(a.worktree)]
+    cmd = [claude, '-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose']
+    if reads := chief_reads(a.worktree):
+        cmd += ['--allowedTools', *reads]
     if a.permission_mode:
         cmd += ['--permission-mode', a.permission_mode]
 

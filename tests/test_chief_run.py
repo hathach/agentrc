@@ -22,7 +22,7 @@ from unittest import mock
 SCRIPT = Path(__file__).resolve().parents[1] / 'skills' / 'headless-chief' / 'scripts' / 'chief_run.py'
 CAPTURE = Path(__file__).resolve().parent / 'data' / 'chief_run' / 'stream.jsonl'
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import console_pids, guard_survivors, make_stub, pid_alive  # noqa: E402
+from helpers import console_pids, git_env, guard_survivors, make_stub, pid_alive  # noqa: E402
 
 FAKE = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys, time
@@ -185,20 +185,28 @@ class ChiefRun(unittest.TestCase):
         self.assertEqual(Path((self.fake / 'cwd').read_text()).resolve(), self.worktree.resolve())
         self.assertEqual(json.loads((self.fake / 'argv.json').read_text()),
                          ['-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose',
-                          '--add-dir', str(SCRIPT.parents[3]), '--permission-mode', 'bypassPermissions'])
+                          '--permission-mode', 'bypassPermissions'])
         env = json.loads((self.fake / 'env.json').read_text())
         self.assertNotIn('CLAUDECODE', env)
         self.assertFalse([k for k in env if k.startswith('HERDR_')], env.keys())
         self.assertFalse(lead.keys() & env.keys(), 'none of the lead session\'s identity reaches chief')
         self.assertEqual(env['CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'], '0')
 
-    def test_chief_gets_agentrc_and_the_git_common_dir_of_a_linked_worktree(self):
+    def read_dirs(self):
+        """The directories chief's Read allow rules cover, resolved; never a writable --add-dir."""
+        argv = json.loads((self.fake / 'argv.json').read_text())
+        self.assertNotIn('--add-dir', argv)
+        rules = argv[argv.index('--allowedTools') + 1:argv.index('--permission-mode')]
+        self.assertTrue(all(re.fullmatch(r'Read\(//.+/\*\*\)', r) for r in rules), rules)
+        return list(dict.fromkeys(Path(r[6:-4]).resolve() for r in rules))
+
+    def test_chief_may_read_the_workflows_and_the_emit_dir_of_a_linked_worktrees_git_common_dir(self):
         repo = self.root / 'repo'
-        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
-        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q',
-                        '--allow-empty', '-m', 'init'], check=True)
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=git_env())
+        subprocess.run(['git', '-C', str(repo), 'commit', '-q', '--allow-empty', '-m', 'init'], check=True,
+                       env=git_env())
         linked = self.root / 'linked'
-        subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-q', str(linked)], check=True)
+        subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-q', str(linked)], check=True, env=git_env())
         installed = self.root / '.claude' / 'workflows'   # HOME's user scope: a link into another agentrc checkout
         installed.mkdir(parents=True)
         elsewhere = self.root / 'other-agentrc' / 'workflows'
@@ -210,10 +218,43 @@ class ChiefRun(unittest.TestCase):
             self.skipTest('no symlinks here')
         self.stream(init(), result())
         self.assertEqual(self.run_it('--permission-mode', 'auto', worktree=linked).returncode, 0)
-        argv = json.loads((self.fake / 'argv.json').read_text())
-        dirs = argv[argv.index('--add-dir') + 1:argv.index('--permission-mode')]
-        self.assertEqual([Path(d).resolve() for d in dirs],
-                         [SCRIPT.parents[3], installed.resolve(), elsewhere.resolve(), (repo / '.git').resolve()])
+        emit = (repo / '.git' / 'agentrc-emit').resolve()
+        self.assertEqual(self.read_dirs(), [installed.resolve(), elsewhere.resolve(), emit])
+        self.assertFalse(emit.exists(), 'a rule needs no directory: facts.py makes it')
+
+    def test_no_rule_reaches_what_agentrcs_hooks_import(self):
+        installed = self.root / '.claude' / 'workflows'   # links into this checkout, as install.py makes them
+        installed.mkdir(parents=True)
+        try:
+            (installed / 'pr-babysit.js').symlink_to(SCRIPT.parents[3] / 'workflows' / 'pr-babysit.js')
+        except OSError:
+            self.skipTest('no symlinks here')
+        self.stream(init(), result())
+        self.assertEqual(self.run_it('--permission-mode', 'auto').returncode, 0)
+        dirs = self.read_dirs()
+        self.assertEqual(dirs, [installed.resolve(), (SCRIPT.parents[3] / 'workflows').resolve()])
+        for code in ('hooks', 'lib', 'skills'):   # the hooks import lib and skills' scripts by path
+            target = (SCRIPT.parents[3] / code).resolve()
+            self.assertFalse([d for d in dirs if d == target or d in target.parents], code)
+
+    def test_a_looping_workflow_link_adds_nothing_and_chief_still_starts(self):
+        installed = self.root / '.claude' / 'workflows'
+        installed.mkdir(parents=True)
+        try:
+            (installed / 'a.js').symlink_to(installed / 'b.js')
+            (installed / 'b.js').symlink_to(installed / 'a.js')
+        except OSError:
+            self.skipTest('no symlinks here')
+        self.stream(init(), result())
+        self.assertEqual(self.run_it('--permission-mode', 'auto').returncode, 0)
+        self.assertEqual(self.read_dirs(), [installed.resolve()])
+
+    def test_a_windows_drive_matches_in_posix_form(self):
+        spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
+        chief_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chief_run)
+        self.assertEqual(chief_run.read_rule('C:/Users/a/.claude/workflows'), 'Read(//c/Users/a/.claude/workflows/**)')
+        self.assertEqual(chief_run.read_rule('/home/a/repo/.git/agentrc-emit'), 'Read(//home/a/repo/.git/agentrc-emit/**)')
 
     def test_chief_runs_with_this_runs_credit_guard_tag(self):
         self.stream(init(), result())
@@ -237,7 +278,9 @@ class ChiefRun(unittest.TestCase):
                 mock.patch.object(chief_run.threading.Thread, 'start', side_effect=RuntimeError('no thread')), \
                 self.assertRaises(RuntimeError), self.task.open('rb') as task:
             chief_run.launch(args, task)
-        self.assertIsNotNone(children[0].poll(), 'chief was stopped and reaped')
+        chief = [c for c in children if '--agent' in c.args]   # chief_reads' git probe goes through Popen too
+        self.assertEqual(len(chief), 1, [c.args for c in children])
+        self.assertIsNotNone(chief[0].poll(), 'chief was stopped and reaped')
 
     def guard_wait(self, name, tag, seen, **more):
         d = self.root / 'config' / 'credit-guard' / 'waits'
