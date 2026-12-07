@@ -266,7 +266,22 @@ class ChiefRun(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
         chief_run = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(chief_run)
-        self.assertEqual(chief_run.read_rule('/home/a[1]/b*c (2)/d?e'), r'Read(//home/a\[1\]/b\*c (2)/d?e/**)')
+        self.assertEqual(chief_run.read_rule('/home/a[1]/b*c (2)/d'), r'Read(//home/a\[1\]/b\*c (2)/d/**)')
+
+    @unittest.skipIf(os.name == 'nt', 'no `?` in a Windows path')
+    def test_a_question_mark_path_gets_no_rule(self):
+        spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
+        chief_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chief_run)
+        installed = self.root / 'agentrc' / 'workflows'
+        installed.mkdir(parents=True)
+        odd = self.root / 'odd?agentrc' / 'workflows'   # a `?` read_rule could only leave a wildcard
+        odd.mkdir(parents=True)
+        (odd / 'pr-babysit.js').write_text('')
+        (installed / 'pr-babysit.js').symlink_to(odd / 'pr-babysit.js')
+        for workflows, rules in ((installed, [chief_run.read_rule(os.path.abspath(installed))]), (odd, [])):
+            with mock.patch.dict(os.environ, {'AGENTRC_DIR': str(workflows.parent)}):
+                self.assertEqual(chief_run.chief_reads(self.worktree), rules, workflows)
 
     def test_chief_runs_with_this_runs_credit_guard_tag(self):
         self.stream(init(), result())

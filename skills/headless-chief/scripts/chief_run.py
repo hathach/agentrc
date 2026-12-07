@@ -510,7 +510,8 @@ def read_rule(path):
     posix = Path(path).as_posix()
     if re.match(r'[A-Za-z]:/', posix):
         posix = f'/{posix[0].lower()}{posix[2:]}'
-    # `?` stays a wildcard and `\` literal: claude matches a literal `?` by neither `\?` nor `[?]`, and reads `\\` as two
+    # `\` stays literal, claude reading `\\` as two, and `?` a wildcard, matched literally by neither `\?` nor `[?]`:
+    # chief_reads skips a `?` path
     literal = re.sub(r'([][*])', r'\\\1', posix.rstrip('/'))
     return f'Read(/{literal}/**)'
 
@@ -537,7 +538,8 @@ def chief_reads(worktree):
         if got and not got.returncode and (common := got.stdout.strip()):
             # both spellings: an allow rule matches a path only when it also matches where the path resolves
             dirs += [os.path.join(common, 'agentrc-emit'), os.path.join(os.path.realpath(common), 'agentrc-emit')]
-    return list(dict.fromkeys(map(read_rule, dirs)))
+    # a `?` path gets no rule, so auto mode asks rather than let its wildcard reach siblings unprompted
+    return list(dict.fromkeys(read_rule(d) for d in dirs if '?' not in d))
 
 
 def launch(a, task):
