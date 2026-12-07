@@ -22,7 +22,7 @@ from unittest import mock
 SCRIPT = Path(__file__).resolve().parents[1] / 'skills' / 'headless-chief' / 'scripts' / 'chief_run.py'
 CAPTURE = Path(__file__).resolve().parent / 'data' / 'chief_run' / 'stream.jsonl'
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import console_pids, guard_survivors, make_stub, pid_alive  # noqa: E402
+from helpers import console_pids, git_env, guard_survivors, make_stub, pid_alive  # noqa: E402
 
 FAKE = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys, time
@@ -193,11 +193,9 @@ class ChiefRun(unittest.TestCase):
         self.assertEqual(env['CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'], '0')
 
     def test_chief_in_a_linked_worktree_gets_the_emit_directories_added(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
         main, linked = self.root / 'main', self.root / 'linked'
-        git = lambda *a: subprocess.run(['git', '-C', str(main), '-c', 'user.name=t', '-c', 'user.email=t@t', *a],
-                                        check=True, env=env, capture_output=True)
-        subprocess.run(['git', 'init', '-q', str(main)], check=True, env=env)
+        git = lambda *a: subprocess.run(['git', '-C', str(main), *a], check=True, env=git_env(), capture_output=True)
+        subprocess.run(['git', 'init', '-q', str(main)], check=True, env=git_env())
         git('commit', '-q', '--allow-empty', '-m', 'x')
         git('worktree', 'add', '-q', str(linked))
         self.stream(init(), result())
