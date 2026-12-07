@@ -24,7 +24,9 @@ NAMES = {'001:001': 'Linux Foundation 2.0 root hub', '001:002': 'Terminus Techno
          '001:011': 'SEGGER J-Link', '001:012': 'Espressif USB JTAG/serial debug unit',
          '001:013': 'Silicon Labs CP210x', '001:014': 'Logitech Keyboard'}
 SERIALS = {(1, 1): '0000:00:14.0', (1, 11): '000681295394', (1, 12): '84:F7:03:C0:84:E4', (1, 13): 'ABC123'}
-BOARDS = {'boards': [{'name': 'esp32s3', 'uid': '84F703C084E4', 'probe': '3ea619acd1cdeb11a0a0b806e93fd3f1'},
+REGISTRY = json.loads((Path(__file__).resolve().parent.parent / 'skills/hil/boards.json').read_text())['boards']
+PROBE = next(probe for probe, e in REGISTRY.items() if e['name'] == 'espressif_s31_function_core')
+BOARDS = {'boards': [{'name': 'esp32s3', 'uid': '84F703C084E4', 'probe': PROBE},
                      {'name': 'stm32h7', 'uid': '1234', 'flasher': {'name': 'jlink', 'uid': '681295394'}}]}
 
 
@@ -100,13 +102,13 @@ class LsusbtTest(unittest.TestCase):
         self.assert_fails(self.invoke(), 'cannot resolve boards')
 
     def test_a_registered_boards_flasher_comes_from_agentrcs_registry(self):
-        (self.sysfs / '1-13' / 'serial').write_text('3ea619acd1cdeb11a0a0b806e93fd3f1\n')   # the S3's registered bridge
-        self.assertIn('        |__ Port 003: Dev 013: [12M] Silicon Labs CP210x [3ea619acd1cdeb11a0a0b806e93fd3f1] '
+        (self.sysfs / '1-13' / 'serial').write_text(f'{PROBE}\n')   # a registered board's probe
+        self.assertIn(f'        |__ Port 003: Dev 013: [12M] Silicon Labs CP210x [{PROBE}] '
                       'esp32s3 flasher', self.run_lsusbt())
 
     def test_a_roster_carrying_a_registered_boards_flasher_fails(self):
         self.json.write_text(json.dumps({'boards': [{'name': 'esp32s3', 'uid': '84F703C084E4',
-                                                     'probe': '3ea619acd1cdeb11a0a0b806e93fd3f1',
+                                                     'probe': PROBE,
                                                      'flasher': {'name': 'esptool', 'uid': 'x'}}]}))
         self.assert_fails(self.invoke(), "come from agentrc's board registry")
 

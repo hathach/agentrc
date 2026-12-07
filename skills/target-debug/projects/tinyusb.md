@@ -206,15 +206,12 @@ records the raw stream on the rig before the board's final park, and `sysview_ci
   builds with `CFG_TUH_MAX3421` only, `family.c`); the `adafruit_feather_esp32s3` BSP puts them on 36/35. verified
   2026-10-15 htpc, ea1d867ce. `espressif_s3_devkitc` and tinyuf2's `espressif_esp32s3_devkitc_1` are one board in two
   rosters whose holds do not exclude each other: hold it under both names in the shared lock store, and stop if both
-  holds cannot be acquired. P4 units with chip v0.1 and v1.0 both exist on the benches: build for the detected revision;
-  the rig roster's "`--force` for v0.1" note predates esptool 5.2.0.
+  holds cannot be acquired. P4 units with chip v0.1 and v1.0 both exist on the benches: build for the detected revision.
 - The espressif BSP installs no UART driver, so UART0 log writes take the polled VFS path (`espressif.md`, "Console
   perturbation").
-- An `esptool` board's probe serial (its `skills/hil/boards.json` key) is whatever port the rig flashes through: the CP2102N **flasher** serial on the S3 and
-  P4 rig boards, never the USB-Serial-JTAG device there; openocd's `adapter serial` is the chip MAC with colons, read
-  from the device. carried over (S3/P4 rig boards). On the S31 the flasher port is the USB-Serial-JTAG CDC itself, so
-  its uid is the chip MAC with colons, the same string openocd takes. verified 2026-10-14 htpc
-  espressif_s31_function_core.
+- An Espressif rig board's probe serial (its `skills/hil/boards.json` key) is the serial of the port the rig flashes
+  through; for a USB-Serial-JTAG that is the chip MAC with colons, the same string openocd's `adapter serial` takes.
+  A serial-less FTDI (the Kaluga's FT2232) cannot be a key, so that board keeps its `port:any` flasher in the roster.
 - Break in app code for symbolized frames: `thbreak tud_task_ext`, armed once the host shows the device configured (it
   also runs the enumeration events, below); a good backtrace reads `tud_task_ext` ← `tud_task` ← `usb_device_task` ←
   `vPortTaskWrapper`. verified 2026-09-16 espressif_p4_function_ev (ci.lan) and 2026-10-15 espressif_p4_function_ev v1.0
