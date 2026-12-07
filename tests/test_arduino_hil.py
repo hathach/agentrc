@@ -1228,6 +1228,9 @@ class ImageIdentity(Base):
         with self.assertRaisesRegex(H.Refused, r"\['echo'\] .*USB-Serial/JTAG MAC .*the USBMode whose uids entry is "
                                                r"MAC"):
             self.admit({'echo': 'default'})
+        self.s3(uid='USJ-SN', no_serial=True, uids=None, debug=None, flasher=self.usj_flasher('USJ-SN'))
+        with self.assertRaisesRegex(H.Refused, r"\['echo'\] .*USB-Serial/JTAG USJ-SN "):   # a serial-less image is no USJ
+            self.admit({'echo': 'default'})
 
     def test_an_independent_probe_flashes_any_image(self):
         for serial, chip, ftdi in (('FTDI-SN', 'esp32s3', True),

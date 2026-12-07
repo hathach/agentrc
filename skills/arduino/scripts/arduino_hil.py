@@ -396,8 +396,9 @@ def admit(record_path, board, roster_path, run_dir, *, manifest=None, experiment
 
 def usj_dropped(name, board, images):
     """'' unless the board's openocd_esp flasher is a USB-Serial/JTAG on the DUT's own PHY (its chip's USJ shares the
-    OTG's, or the roster names that serial as the DUT's) and an image enumerates as another serial: once that image
-    boots its stack takes the PHY, the USJ leaves the bus and no later flash or restore reaches the board."""
+    OTG's, or the roster names that serial as the DUT's) and an image enumerates as another serial, as every image of
+    a no_serial board does (the USJ reports its MAC): once that image boots its stack takes the PHY, the USJ leaves
+    the bus and no later flash or restore reaches the board."""
     fl = board['flasher']
     if fl['name'] != 'openocd_esp' or A.esp().is_ftdi(fl):
         return ''
@@ -405,7 +406,7 @@ def usj_dropped(name, board, images):
     if (B.P.BOARDS[name].get('chip') not in USJ_SHARES_OTG_PHY
             and usj not in {u.lower() for u in [board['uid'], *uids.values()]}):
         return ''
-    off = sorted(n for n, image in images.items() if image['uid'].lower() != usj)
+    off = sorted(n for n, image in images.items() if board.get('no_serial') or image['uid'].lower() != usj)
     if not off:
         return ''
     mode = next((m for m, u in uids.items() if u.lower() == usj), None)
