@@ -447,6 +447,28 @@ class LaunchResultTest(unittest.TestCase):
         for reason in ('yielded', 'pr-merged'):
             self.assertEqual(self.run_it(stopped(reason))[1]['blockers'], [], reason)
 
+    def test_each_withheld_fix_is_a_blocker_naming_its_findings_whatever_the_stop(self):
+        # #608: a stop leaving verified fixes uncommitted printed only that the checkout is dirty.
+        withheld = [{'scope': 'test/hil/tinyusb.json', 'ids': ['4810181421#1'], 'why': 'a path it needs was refused',
+                     'refused': [{'path': 'test/hil/tinyusb.json', 'why': "protected, the caller's to change"}]},
+                    {'scope': 'ci:0:build', 'ids': ['ci:0:build', 'ci:1:lint'], 'why': 'no file scope determinable'}]
+        says = ["4810181421#1 withheld for the caller, neither fixed nor answered by the launch (test/hil/tinyusb.json): "
+                "a path it needs was refused — test/hil/tinyusb.json: protected, the caller's to change",
+                'ci:0:build, ci:1:lint withheld for the caller, neither fixed nor answered by the launch (ci:0:build): '
+                'no file scope determinable']
+        for reason, extra in (('fixes-withheld', {}), ('fix-verification-failed', {'uncommitted': ['src/a.c']}),
+                              ('human-review-pending', {'humanWaiting': []}), ('push-failed', {})):
+            with self.subTest(reason):
+                _, s = self.run_it(output(result={'status': 'blocked', 'reason': reason, 'withheld': withheld, **extra}))
+                self.assertEqual([b for b in s['blockers'] if 'withheld for the caller' in b], says, s['blockers'])
+        _, s = self.run_it(output(result={'status': 'blocked', 'reason': 'fix-verification-failed', 'withheld': withheld}),
+                           '--checkout', self.repo())
+        self.assertTrue(any(b.startswith('the checkout is dirty') for b in s['blockers']), s['blockers'])
+        self.assertTrue(set(says) <= set(s['blockers']), s['blockers'])
+        _, s = self.run_it(output(result={'status': 'blocked', 'reason': 'fixes-withheld', 'withheld': withheld}))
+        self.assertIn(launch_result.STALLED['fixes-withheld'], s['blockers'])
+        self.assertIn('the verified fixes beside them, if any, were pushed', launch_result.STALLED['fixes-withheld'])
+
     def test_an_unreviewed_coderabbit_says_whether_a_relaunch_asks_from_the_runs_record(self):
         # #243: chief relaunched for an ask the run had already spent on the head.
         def stopped(ask):

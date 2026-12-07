@@ -1074,6 +1074,8 @@ const shape = (s, v, at = 'line') => {
 }
 // The first refusal for a GitHub rate limit this cycle: facts.py's rateLimit plus its error (#90).
 let githubLimit = null
+// This cycle's withheld fixes: whatever stop ends the cycle names them, its own reason kept (#608).
+let cycleWithheld = null
 // While a CI wait runs beside the review lane, the file collect.py checks before each GitHub call: a limit the
 // review lane meets ends that wait at its next poll, not at the slice's end. The collector's own limit ends it already.
 let ciStopFile = null
@@ -1491,6 +1493,7 @@ const finish = (verdict, status) => {
   const sonarUnmarked = !markSonar ? [] : [...answeredWith].filter(([, a]) => a.sonar)
     .map(([commentId, a]) => ({ commentId, how: (a.sonarOf || a).how, last: sonarLast.get(commentId) || (sonarDown ? { outcome: 'not asked', detail: sonarDown } : null) }))
   const { reason, pass, cycles, history: cycleHistory, ...rest } = verdict
+  if (cycleWithheld) rest.withheld = cycleWithheld
   const crAsk = !pass && !['pr-merged', 'pr-closed'].includes(reason) ? unreviewedCodeRabbit() : null
   if (crAsk) rest.coderabbitAsk = coderabbitAskOf(crAsk)
   return packed({
@@ -1543,20 +1546,20 @@ const acceptedOnly = (c) => nothingToRepair(c) && c.realFailures.length > 0 && !
 const stop = (cycles, reason, extra) => ({ pass: false, cycles, history, reason, ...extra })
 // A PR no longer open ends the launch whatever else is pending: there is nothing left to babysit.
 const prEnded = (cycles, state) => state === 'merged' ? stop(cycles, 'pr-merged') : state === 'closed' ? stop(cycles, 'pr-closed') : stop(cycles, 'pr-state-unread')
-// No writer ran: every fix was withheld and nothing is left uncommitted (#369); a dry run stops so too.
-const withheldStop = (cycles, lane, withheld) => {
-  log(`cycle ${cycles}: every ${lane}-lane fix withheld for the caller — nothing left uncommitted`)
-  return stop(cycles, 'fixes-withheld', { withheld })
+// No fix was pushed, each withheld or rejected (#369; a dry run stops so too), or the verified rest was published (#608):
+// either way nothing is left uncommitted.
+const withheldStop = (cycles, lane, push = null) => {
+  log(`cycle ${cycles}: ${push ? `${lane}-lane fixes verified and pushed in ${shaOf(push)}; the rest withheld` : `no ${lane}-lane fix pushed; the withheld ones left`} for the caller — nothing left uncommitted`)
+  return stop(cycles, 'fixes-withheld')
 }
 // A writer ran, so its edits are left uncommitted for the caller's review, named in `uncommitted` (#557): the scope its
 // writers were given; one that died may have edited before it did.
 const unverifiedStop = (cycles, lane, verdict) => {
-  const { unverifiable, withheld, fixes, uncommitted } = verdict
+  const { unverifiable, fixes, uncommitted } = verdict
   log(`cycle ${cycles}: ${lane}-lane fixes left uncommitted for the caller's review — not pushing unverified changes` +
     (uncommitted.length ? `: ${uncommitted.join(', ')}` : '') + (fixes.length ? '' : '; every writer died, so inspect the checkout for any edit they made'))
-  const also = { uncommitted, ...(withheld.length ? { withheld } : {}) }
-  return unverifiable ? stop(cycles, 'build-unverifiable', { detail: unverifiable, ...(unverifiable.startsWith(BUILD_TIMED_OUT) ? { timedOut: true } : {}), ...also })
-    : stop(cycles, 'fix-verification-failed', also)
+  return unverifiable ? stop(cycles, 'build-unverifiable', { detail: unverifiable, ...(unverifiable.startsWith(BUILD_TIMED_OUT) ? { timedOut: true } : {}), uncommitted })
+    : stop(cycles, 'fix-verification-failed', { uncommitted })
 }
 // dryRun: the debt was never postable.
 const unresolvedVerdict = (cycles, outstanding, dryRun = false) =>
@@ -1761,7 +1764,8 @@ const checkCompat = async (label, paths, brief) => {
     : null
 }
 
-// ok only if every group was scoped, fixed and verified.
+// ok only if every dispatched group was fixed and verified; a withheld one is named in `withheld` and keeps no other from
+// being built, checked and published (#608).
 // rejectable: a writer may reject an issue with evidence instead of fixing it; the issue is then judged again, never dismissed here (#44).
 // held(): the caller's hold of the people's comments, read once the scope is checked; it stops the batch before any writer edits.
 const fixAndVerify = async (workIn, tag, rejectable = false, held = () => null) => {
@@ -1826,6 +1830,7 @@ const fixAndVerify = async (workIn, tag, rejectable = false, held = () => null) 
   const withheld = unscoped.map(w => ({ scope: w.key, ids: w.notes.map(n => n.id),
     why: w.refused ? 'a path it needs was refused' : 'no file scope determinable', ...(w.refused ? { refused: w.refused } : {}) }))
   for (const w of withheld) log(`fix for ${w.scope}: ${w.why} — withheld for the caller`)
+  if (withheld.length) cycleWithheld = withheld
   // Merge groups sharing a file so no two writers edit one file.
   const work = []
   for (let g of workIn.filter(w => !unscoped.includes(w))) {
@@ -1889,7 +1894,7 @@ const fixAndVerify = async (workIn, tag, rejectable = false, held = () => null) 
   for (const f of unverified) log(`fix for ${f.item}: failed verification — ${f.checkReason}`)
   // A rejection its group's verifier confirmed stands whatever the batch build says: nothing was changed for it.
   const rejected = alive.filter(f => f.addresses === true).flatMap(f => f.rejected)
-  const verified = unscoped.length === 0 && alive.length === work.length && unverified.length === 0
+  const verified = alive.length === work.length && unverified.length === 0
   const owned = [...new Set(changing.flatMap(c => [...c.files]))]
   const uncommitted = [...new Set([...owned, ...unconfirmed])]
   const brief = { issues: changing.map(c => listOf(c.notes)), claims: changing.flatMap(c => c.notes.map(n => n.claim)), notes: alive.map(f => f.notes).filter(Boolean) }
@@ -2422,12 +2427,13 @@ const publishReplies = async (label, drafts, how, cycle, digestOf) => {
 }
 
 // SonarCloud keeps its gate red until an issue is resolved: mark the issue behind each answered code-scanning comment false positive.
-// ended: the caller's PR-state check, read before writing; the caller stops on it.
-const settleSonar = async (cycle, entry, ended) => {
+// ended: the caller's PR-state check, read before writing; the caller stops on it. held: the CI judge's hold on the people's
+// comments, recorded before that read or during it, which leaves the issues owed (#599).
+const settleSonar = async (cycle, entry, ended, held) => {
   const items = [...answeredWith].filter(([, a]) => a.sonar)
     .map(([commentId, a]) => ({ commentId, commentDigest: (a.sonarOf || a).digest, how: (a.sonarOf || a).how, note: a.sonar, digest: fnv1a(a.sonar) }))
   if (!markSonar || sonarDown || entry.sonar || items.length === 0) return 0
-  if (await ended('sonar')) return 0
+  if (await ended('sonar') || held()) return 0
   const label = `sonar#${cycle}`
   // One receipt per request and cycle: the CI lane after the review lane's line was lost, or a resumed relay, replays the run that marked (#55).
   const receipt = `${pinned.receipts.trim()}/sonar-${cycle}-${fnv1a(JSON.stringify({ head: expectedHead, items }))}.json`
@@ -3012,7 +3018,8 @@ const ciLaneRun = async (cycle, lanes, entry) => {
 // Returns null to re-arm, or the final result.
 const runCycle = async (cycle, entry) => {
   // prState: 'merged' or 'closed' once read so, 'unread' when a read before a write failed; the review lane then stops at its next step.
-  // humansHeld: a review-lane push or post held by its read of the people's comments, which holds the CI judge too (#591).
+  // humansHeld: a review-lane push or post held for the people's comments, by its own read or by the CI judge's recorded hold;
+  // it holds the CI judge too (#591).
   // judgeHumans: the CI judge's own read, when it did not come back clear.
   const lanes = { reviewDone: false, reviewPublishing: false, ended: false, prState: null, humansHeld: false, judgeHumans: null }
   const verdict = await runLanes(cycle, entry, lanes)
@@ -3191,6 +3198,11 @@ const pushFailed = (cycle, entry, key, push) => {
 const runLanes = async (cycle, entry, lanes) => {
   let ciPromise = null
   const ended = (what) => prGate(lanes, `${cycle}-${what}`)
+  // Ends the CI lane's wait and lets its judge finish, so no CI agent outlives the cycle.
+  const drainCi = async () => {
+    lanes.ended = true
+    if (ciPromise) entry.ci = await ciPromise
+  }
   // #591: a hold before a review-lane post holds the CI judge too, whose own clear read may land after it; the judge's hold,
   // recorded before this read or while it was out, holds the post.
   const heldBefore = async (what) => {
@@ -3617,7 +3629,7 @@ const runLanes = async (cycle, entry, lanes) => {
       const waits = await heldBefore('replies')
       if (waits !== undefined) return waits
       entry.refutedPosts = await publishReplies(`replies#${cycle}`, freshReplies, 'refutation', cycle, digestOf)
-      entry.sonarMarked = await settleSonar(cycle, entry, ended)
+      entry.sonarMarked = await settleSonar(cycle, entry, ended, () => lanes.judgeHumans)
       if (lanes.prState) return prEnded(cycle, lanes.prState)
     }
     const deferralReplies = [...ledger.keys()]
@@ -3662,7 +3674,7 @@ const runLanes = async (cycle, entry, lanes) => {
         log(`cycle ${cycle}: ${detail}`)
         return stop(cycle, 'fix-verification-failed', { detail, uncommitted })
       }
-      if (!verdict.dispatched && verdict.withheld.length) return withheldStop(cycle, 'review', verdict.withheld)
+      if (!verdict.dispatched && verdict.withheld.length) return withheldStop(cycle, 'review')
       if (args.autoPush !== true) {
         log('autoPush not set: review-lane fixes left uncommitted (dry run)')
         return stop(cycle, 'dry-run', { dryRun: true })
@@ -3680,8 +3692,11 @@ const runLanes = async (cycle, entry, lanes) => {
         entry.reviewPush = push
         // Built here: the read-back proves only a text the workflow chose.
         const heldNow = heldComments()
+        // A withheld finding is neither fixed nor answered: its comment's thread stays open for it (#608).
+        const withheldIds = new Set(verdict.withheld.flatMap(w => w.ids))
+        const waitsOnWithheld = new Set(validFindings.filter(f => withheldIds.has(f.findingId)).map(f => f.commentId))
         for (const f of validFindings) {
-          if (owed(f.commentId) !== 'fixNote' || heldNow.has(f.commentId) || handedOff(f.commentId) || !showsAll(f.commentId, false)) continue
+          if (waitsOnWithheld.has(f.commentId) || owed(f.commentId) !== 'fixNote' || heldNow.has(f.commentId) || handedOff(f.commentId) || !showsAll(f.commentId, false)) continue
           const line = `- ${f.file}:${f.line}`
           const prev = answerable.get(f.commentId)
           if (prev) { prev.body += `\n${line}`; prev.repair.findings.push(f.findingId) }
@@ -3708,6 +3723,13 @@ const runLanes = async (cycle, entry, lanes) => {
       const waits = await heldBefore('resolve')
       if (waits !== undefined) return waits
       entry.fixNotePosts = await publishReplies(`resolve#${cycle}`, [...answerable.values()], 'fixNote', cycle, digestOf)
+    }
+    // The verified rest is published and answered; another cycle would only withhold the same fixes again. A person's
+    // comment the CI judge records, while the fix notes were posted included, outranks that stop, the publication kept.
+    if (cycleWithheld) {
+      // The CI wait ends and the judge's read lands before either stop is chosen.
+      await drainCi()
+      return lanes.judgeHumans ? humansHold(cycle, entry, lanes.judgeHumans) : withheldStop(cycle, 'review', entry.reviewPush)
     }
 
     lanes.reviewDone = true
@@ -3751,7 +3773,7 @@ const runLanes = async (cycle, entry, lanes) => {
     }
     if (c.status === 'awaiting-approval') return awaitingApproval()
     // A mark may clear the SonarCloud gate this run failed on: read CI again rather than fix it.
-    const marked = (entry.sonarMarked || 0) + await settleSonar(cycle, entry, ended)
+    const marked = (entry.sonarMarked || 0) + await settleSonar(cycle, entry, ended, () => lanes.judgeHumans)
     if (lanes.prState) return prEnded(cycle, lanes.prState)
     if (marked > 0 && c.realFailures.some(rf => gateOf(rf) === 'sonarGate')) {
       log(`cycle ${cycle}: ${marked} SonarCloud issue(s) marked false positive — re-arming to read the SonarCloud check again`)
@@ -3779,7 +3801,7 @@ const runLanes = async (cycle, entry, lanes) => {
       const verdict = await fixAndVerify(work, `${cycle}-ci`)
       const { ok, fixes, owned, brief } = verdict
       entry.ciFixes = fixes
-      if (!verdict.dispatched && verdict.withheld.length) return withheldStop(cycle, 'CI', verdict.withheld)
+      if (!verdict.dispatched && verdict.withheld.length) return withheldStop(cycle, 'CI')
       if (args.autoPush !== true) {
         log('autoPush not set: CI-lane fixes left uncommitted (dry run)')
         return stop(cycle, 'dry-run', { dryRun: true })
@@ -3788,6 +3810,7 @@ const runLanes = async (cycle, entry, lanes) => {
       const ciPush = await commitAndPush(cycle, 'ci', owned, brief)
       if (!ciPush.pass) return pushFailed(cycle, entry, 'ciPushFailed', ciPush)
       entry.ciPush = ciPush
+      if (verdict.withheld.length) return withheldStop(cycle, 'CI', ciPush)
       return null
     }
     const now = entry.ciWaited, prev = before('ciWaited')
@@ -3914,8 +3937,7 @@ const runLanes = async (cycle, entry, lanes) => {
     log(`cycle ${cycle}: nothing actionable`)
     return stop(cycle, 'unactionable')
   } finally {
-    lanes.ended = true
-    if (ciPromise) entry.ci = await ciPromise
+    await drainCi()
     await lanes.humans
   }
 }
@@ -4233,6 +4255,8 @@ for (let cycle = firstCycle; cyclesUsed < maxCycles; cycle++) {
   quotaRead = !verdict && uncharged && lastRead && lastRead.head === expectedHead ? lastRead : null
   if (!uncharged) cyclesUsed++
   if (verdict) return finish(verdict)
+  // Only a stop of the cycle that withheld them names them: a re-armed cycle finds them again.
+  cycleWithheld = null
   const change = yieldOnChange && cyclesUsed < maxCycles ? changeOf(entry, before) : null
   if (change) {
     log(`cycle ${cycle}: pausing for the caller — ${change}`)

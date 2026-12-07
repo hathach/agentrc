@@ -40,8 +40,8 @@ check = ["/usr/local/bin/openocd", "--version"]
 kind = "git"
 recipe = "copy"
 repo = "https://github.com/hathach/agentrc.git"
-commit = "8ca6765306574574e28b5e3f84b39aeda84772de"
-version = "8ca6765"
+commit = "802aacbbd1a84a3fe1a75632d8dd4b06f7b1e2a7"
+version = "802aacb"
 files = ["skills/usb-kernel-recover/scripts/usb_recover.sh", "skills/usb-kernel-recover/scripts/root_port_cycle.py",
          "skills/hil/scripts/hil_root.py"]
 

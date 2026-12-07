@@ -13,7 +13,8 @@ again is an error. The settle rules are this file's, and its tests', and read
 known artifact formats only: an artifact on the head whose shape it does not know,
 evidence it cannot order, or a read that failed makes that bot `unknown`,
 never `absent`. An auto-run Greptile with nothing on the PR is read against
-the repository's newest Greptile pause notice too, from PAUSE_GRACE after a dated head event (repo_paused, #515).
+the repository's newest Greptile pause notice too, from PAUSE_GRACE after a dated head event (repo_paused, #515), and a
+CodeRabbit rate-limit notice edited into a comment is dated by that comment's edit history (dated_notice, #615).
 
 stdout ends with one JSON line: headSha, observedAt, headEventAt (null when no
 run or timeline event dates the head, when the workflow file of a run that might date it could not be read twice, or
@@ -104,6 +105,14 @@ CR_MANUAL_ONLY = 'does not receive automatic reviews'
 CR_MANUAL_SKIP = 'review skipped: manual review required'
 CR_COUNTDOWN = re.compile(r'Next included review available in ([^.*\n]+)\.')
 COUNTDOWN_TERM = re.compile(r'(\d+) (hour|minute|second)s?')
+CR_TIED = 'a notice and a status or run on the head share one timestamp'
+# An edited notice is dated from its comment's edit history (#615): GitHub's userContentEdits, newest first, EDIT_PAGE
+# revisions a page and at most EDIT_PAGES pages, each revision's diff its whole body then; GraphQL names the bot without [bot].
+EDIT_PAGE = 20
+EDIT_PAGES = 3
+EDITS_QUERY = ('query($id:ID!,$c:String){node(id:$id){... on IssueComment{'
+               f'userContentEdits(first:{EDIT_PAGE},after:$c){{pageInfo{{hasNextPage endCursor}} nodes{{editedAt deletedAt editor{{__typename login}} diff}}}}}}}}}}')
+CR_EDITOR = ('Bot', 'coderabbitai')
 # CodeRabbit's included reviews come back within the hour: the reset a notice without a countdown is given.
 ESTIMATED_RESET = timedelta(hours=1)
 # The quota notice's known wordings (#308), each alone or followed by the effort hint (#453); any other "unable to
@@ -211,7 +220,9 @@ def applies(created, event_at):
     return stamp(created) > stamp(event_at)
 
 
-def coderabbit(head, statuses, checks, issue, event_at):
+def coderabbit(head, statuses, checks, issue, event_at, history=None):
+    """CodeRabbit's record on the head; history(comment), edit_history when given, dates an edited rate-limit notice,
+    which without it reads unknown."""
     s, tied = newest_reading([x for x in statuses if x.get('context') == 'CodeRabbit'], 'updated_at', lambda x: (x['state'], x.get('description')))
     if tied:
         return record('coderabbit', 'unknown', f'statuses {tied}')
@@ -239,7 +250,7 @@ def coderabbit(head, statuses, checks, issue, event_at):
     by_run = bool(run_) and rate_run(run_) and run_at is not None and (s_at is None or s_at < run_at)
     tied = next((c for c in [pause, *([] if by_status or by_run else rate)] if c and latest_at is not None and stamp(c['updated_at']) == latest_at), None)
     if tied:
-        return record('coderabbit', 'unknown', 'a notice and a status or run on the head share one timestamp', [*ev, f"comment {tied['id']}"])
+        return record('coderabbit', 'unknown', CR_TIED, [*ev, f"comment {tied['id']}"])
     if pause and (latest_at is None or stamp(pause['updated_at']) > latest_at):
         return record('coderabbit', 'settled', f'reviews paused on this PR; {CR_RESUME}', [*ev, f"pause in comment {pause['id']}"], None, 'paused')
     if by_status or by_run:
@@ -254,16 +265,37 @@ def coderabbit(head, statuses, checks, issue, event_at):
         reason = s.get('description') if by_status else f"check run: {(run_.get('output') or {}).get('title')}"
         return limited_record(reason, notice, why, ev, head, at)
     # A notice last touched before a status or run on the head is superseded, and an edited
-    # one last touched before the head event is about an older push; any other edit hides when it was posted.
+    # one last touched before the head event is about an older push; any other edit hides when it was posted unless
+    # its edit history places it by the edit that introduced it.
     rate = [c for c in rate if latest_at is None or stamp(c['updated_at']) > latest_at]
-    edited = next((c for c in rate if c['created_at'] != c['updated_at'] and (event_at is None or stamp(c['updated_at']) > stamp(event_at))), None)
-    if edited:
-        return record('coderabbit', 'unknown', 'a rate-limit notice in an edited comment cannot be dated', [*ev, f"comment {edited['id']}"])
+    edited = [c for c in rate if c['created_at'] != c['updated_at'] and (event_at is None or stamp(c['updated_at']) > stamp(event_at))]
+    if edited and (history is None or event_at is None):
+        return record('coderabbit', 'unknown', 'a rate-limit notice in an edited comment cannot be dated', [*ev, f"comment {edited[0]['id']}"])
+    dated = []
+    for c in edited:
+        try:
+            notice, said = dated_notice(c, history(c))
+        except RateLimited:
+            raise
+        except (Unusable, KeyError, TypeError, AttributeError, ValueError) as e:
+            return record('coderabbit', 'unknown', f'a rate-limit notice in an edited comment cannot be dated ({e})', [*ev, f"comment {c['id']}"])
+        if latest_at is not None and stamp(notice['created_at']) == latest_at:
+            return record('coderabbit', 'unknown', CR_TIED, [*ev, said])
+        newer = latest_at is None or stamp(notice['created_at']) > latest_at
+        if stamp(notice['created_at']) == stamp(event_at) and newer:
+            return record('coderabbit', 'unknown', 'a notice was introduced in the head event\'s second', [*ev, said])
+        if applies(notice['created_at'], event_at) and not newer and latest_at <= stamp(notice['updated_at']):
+            return record('coderabbit', 'unknown', 'a rate-limit notice was counted again after a newer status or run', [*ev, said])
+        # Placed by its introduction: no later edit, a new countdown included, makes an older notice this head's.
+        if applies(notice['created_at'], event_at) and newer:
+            dated.append(notice)
+            ev = [*ev, said]
     if rate and event_at is None:
         return record('coderabbit', 'unknown', 'a rate-limit notice, and the head event time is unknown', [*ev, f"comment {rate[0]['id']}"])
-    fresh = [c for c in rate if c['created_at'] == c['updated_at'] and applies(c['created_at'], event_at)]
+    fresh = [c for c in rate if c['created_at'] == c['updated_at'] and applies(c['created_at'], event_at)] + dated
     if fresh:
-        limited, why = newest_reading(fresh, 'created_at', retry_at)
+        # Ordered by when each limit was proven: a dated notice's updated_at is its renewal, its created_at only placed it.
+        limited, why = newest_reading(fresh, 'updated_at', retry_at)
         return limited_record('rate-limited after the head event', limited or fresh[0], why, ev, None)
     if s and run_ and s_at == run_at:
         a, b = coderabbit_status(s, ev, head), coderabbit_run(run_, ev, head, stickies)
@@ -279,6 +311,72 @@ def coderabbit(head, statuses, checks, issue, event_at):
     return record('coderabbit', 'absent', 'no status and no check run on the head')
 
 
+def edit_history(c):
+    """Comment c's revisions, newest first, read EDIT_PAGE at a time as the caller walks on; Unusable for errors, partial
+    data or a walk past EDIT_PAGES pages, never an early end."""
+    cursor = None
+    for _ in range(EDIT_PAGES):
+        got = gh_json('api', 'graphql', '-f', f'query={EDITS_QUERY}', '-f', f"id={c['node_id']}", *(['-f', f'c={cursor}'] if cursor else []))
+        if got.get('errors'):
+            raise Unusable(f"the edit history query answered errors: {json.dumps(got['errors'])[:300]}")
+        edits = ((got.get('data') or {}).get('node') or {}).get('userContentEdits')
+        if not edits:
+            raise Unusable(f"comment {c['id']} gave no edit history")
+        yield from edits['nodes']
+        if not edits['pageInfo']['hasNextPage']:
+            return
+        cursor = edits['pageInfo']['endCursor']
+        if not isinstance(cursor, str) or not cursor:
+            raise Unusable(f"comment {c['id']} has older edits and no cursor to read them by")
+    raise Unusable(f'its newest {EDIT_PAGE * EDIT_PAGES} edits do not reach the edit that introduced it')
+
+
+def countdown(body):
+    m = CR_COUNTDOWN.search(body)
+    return m and m.group(0)
+
+
+def dated_notice(c, revisions):
+    """(edited notice c as if posted at the CodeRabbit edit that started its current, unbroken run of revisions holding
+    CR_RATE, last edited at the CodeRabbit edit that gave its current countdown, or at that start without one; the
+    evidence naming both) from its revisions, newest first. Unusable unless the newest is c as read and every revision
+    walked is whole, by CodeRabbit where it counts, and the run's start is in reach (#615)."""
+    revisions = iter(revisions)
+    newest = next(revisions, None)
+    whole = lambda r: r.get('deletedAt') is None and isinstance(r.get('diff'), str) and bool(stamp(r.get('editedAt')))
+    if not newest or not whole(newest) or newest['diff'] != c['body'] or stamp(newest['editedAt']) != stamp(c['updated_at']):
+        raise Unusable('its newest revision is not the comment as read')
+    by_cr = lambda r: ((r.get('editor') or {}).get('__typename'), (r.get('editor') or {}).get('login')) == CR_EDITOR
+    start, run = newest, [newest]
+    current, same = countdown(newest['diff']), True
+    for r in revisions:
+        if not whole(r):
+            raise Unusable(f"a revision edited at {r.get('editedAt')} was deleted or holds no body")
+        if CR_RATE not in r['diff']:
+            break
+        same = same and countdown(r['diff']) == current
+        run += [r] if same else []
+        start = r
+    else:
+        # The oldest revision is the body the comment was posted with.
+        if stamp(start['editedAt']) != stamp(c['created_at']):
+            raise Unusable('its history ends before the edit that introduced it')
+    counted = run[-1]
+    for r in reversed(run[:-1]):
+        # CodeRabbit repeating the text after the window ran out posted a new limit (PR #598); oldest first, so an
+        # edit inside a window is never read as one.
+        ended = retry_at({'body': counted['diff'], 'updated_at': counted['editedAt']})
+        if ended and by_cr(r) and stamp(ended) <= stamp(r['editedAt']):
+            counted = r
+    if not by_cr(start):
+        raise Unusable(f"the edit at {start['editedAt']} that introduced it is not CodeRabbit's")
+    if not by_cr(counted):
+        raise Unusable(f"the edit at {counted['editedAt']} that gave its countdown, or took it out, is not CodeRabbit's")
+    at = counted['editedAt'] if current else start['editedAt']
+    return ({**c, 'created_at': start['editedAt'], 'updated_at': at},
+            f"comment {c['id']}: notice edited in at {start['editedAt']}, its reset counted from {at}")
+
+
 def limited_record(reason, notice, why, ev, sha, limited_at=None):
     """CodeRabbit settled as rate-limited, with the notice's reset time, or an hour after the notice when it gives no
     countdown (#138), or after the limiting status or run (limited_at) when no notice is paired with it; none when a
@@ -288,7 +386,7 @@ def limited_record(reason, notice, why, ev, sha, limited_at=None):
         at = (limited_at + ESTIMATED_RESET).strftime('%Y-%m-%dT%H:%M:%SZ')
         reason += '; no notice, reset estimated an hour after the limit'
     elif not at and notice and not why:
-        if CR_COUNTDOWN.search(notice.get('body') or ''):
+        if countdown(notice.get('body') or ''):
             reason += '; its countdown did not read, no reset time'
         else:
             at = after(notice, ESTIMATED_RESET)
@@ -786,7 +884,7 @@ def observe(repo, n, reviewers, auto):
     bots = []
     for bot in reviewers:
         if bot == 'coderabbit' and bot in auto:
-            bots.append(coderabbit(head, statuses, checks, issue, event_at))
+            bots.append(coderabbit(head, statuses, checks, issue, event_at, edit_history))
         elif bot == 'greptile' and bot in auto:
             g = greptile(head, checks, issue, reviews, event_at, now)
             bots.append(repo_paused(repo, n, reviews, g, event_at, now) if g['state'] == 'absent' else g)
