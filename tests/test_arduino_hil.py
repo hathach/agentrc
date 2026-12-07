@@ -1258,6 +1258,13 @@ class ImageIdentity(Base):
         with self.assertRaisesRegex(H.Refused, r"\['echo'\] .*USB-Serial/JTAG USJ-SN "):   # a serial-less image is no USJ
             self.admit({'echo': 'default'})
 
+    def test_a_no_serial_p4_uid_equal_to_its_own_port_usj_flashes_any_image(self):
+        """Greptile 4830829590: a no_serial board's uid identifies nothing, so it says nothing of the USJ's PHY."""
+        self.patch(self.BP, 'BOARDS', {**self.BP.BOARDS, 'rig_esp': {**self.BP.BOARDS['rig_esp'], 'chip': 'esp32p4'}})
+        self.s3(uid='60:55:F9', no_serial=True, uids=None, debug=None,
+                flasher=self.usj_flasher('60:55:F9', 'esp32p4'))
+        self.assertEqual(self.admit({'echo': 'default'})['echo']['uid'], '60:55:F9')
+
     def test_an_independent_probe_flashes_any_image(self):
         for serial, chip, ftdi in (('FTDI-SN', 'esp32s3', True),
                                    ('60:55:F9', 'esp32p4', False)):   # the P4's USJ on its own port
