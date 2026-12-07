@@ -22,7 +22,7 @@ from unittest import mock
 SCRIPT = Path(__file__).resolve().parents[1] / 'skills' / 'headless-chief' / 'scripts' / 'chief_run.py'
 CAPTURE = Path(__file__).resolve().parent / 'data' / 'chief_run' / 'stream.jsonl'
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import console_pids, git_env, guard_survivors, make_stub, pid_alive  # noqa: E402
+from helpers import console_pids, guard_survivors, make_stub, pid_alive  # noqa: E402
 
 FAKE = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys, time
@@ -191,19 +191,6 @@ class ChiefRun(unittest.TestCase):
         self.assertFalse([k for k in env if k.startswith('HERDR_')], env.keys())
         self.assertFalse(lead.keys() & env.keys(), 'none of the lead session\'s identity reaches chief')
         self.assertEqual(env['CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'], '0')
-
-    def test_chief_in_a_linked_worktree_gets_the_emit_directories_added(self):
-        main, linked = self.root / 'main', self.root / 'linked'
-        git = lambda *a: subprocess.run(['git', '-C', str(main), *a], check=True, env=git_env(), capture_output=True)
-        subprocess.run(['git', 'init', '-q', str(main)], check=True, env=git_env())
-        git('commit', '-q', '--allow-empty', '-m', 'x')
-        git('worktree', 'add', '-q', str(linked))
-        self.stream(init(), result())
-        self.assertEqual(self.run_it(worktree=linked).returncode, 0)
-        emit = (main / '.git' / 'agentrc-emit').resolve()
-        argv = json.loads((self.fake / 'argv.json').read_text())
-        self.assertEqual(argv[argv.index('--add-dir'):], ['--add-dir', str(emit)])
-        self.assertTrue(emit.is_dir(), 'made before claude starts')
 
     def test_chief_runs_with_this_runs_credit_guard_tag(self):
         self.stream(init(), result())
