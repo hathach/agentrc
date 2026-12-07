@@ -84,6 +84,14 @@ retries, recovery) apply unchanged; these scripts load its `hil_*` scripts throu
   or `target/rp2350.cfg`, the engine clears the USB pull-up so the host sees the new image enumerate. A console
   reset, with no record's VID:PID and no roster `usb_port`, waits only on the ports carrying the DUT's serial before
   the detach; a DUT found at none fails the reset without issuing the probe detach or reset.
+- **ESP flashers**: a board with an ESP chip profile flashes the record's flash_args images through `esptool` (a
+  USB-UART bridge) or `openocd_esp` (the `hil` skill's provider: the chip's USB-Serial/JTAG or an FTDI JTAG adapter,
+  named by its serial). An `openocd_esp` flash proves with `esptool merge-bin` that openocd writes what esptool would,
+  reads the chip's security state over a USJ first, then programs, verifies and reads back every segment in one
+  managed session; each step's and the restore's budget grows by those legs. Before each access the engine checks
+  the probe's pending record: anything there or left by the task not proven ended stops the board for the rest of
+  the task, logged with its sessions as `retained`, and `restore --report` waits until each reads ended by the
+  cleanup log's rule. Such a board has no console route.
 - **Locks**: every library's harness takes the same physical board lock (`/tmp/tinyusb-hil-locks/<name>.lock`, the
   `hil` skill), so two libraries, and tinyusb or tinyuf2, exclude each other on a shared board. A run's or
   commission's lock ends with it: a cleanup it could not prove (a failed restore, children not proven ended) is a

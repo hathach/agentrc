@@ -52,7 +52,7 @@ class FakeTask:
     def __init__(self, lock, board, reason, busy, fields, collector=None):
         self.lock, self.board, self.reason, self.busy, self.fields = lock, board, reason, busy, fields
         self.collector = collector
-        self.cleanup_failures, self.errors, self.restore_notes = [], [], []
+        self.cleanup_failures, self.errors, self.restore_notes, self.retained = [], [], [], []
         self.released = self.ended = self.ended_cleanly = False
         self.verdict = self.fh = None
 
@@ -81,6 +81,7 @@ class FakeTask:
 
     def failed(self, *, detail, receipts=(), retained=()):
         self.decide(('failed', detail, list(receipts)))
+        self.retained = list(retained)
 
     def decide(self, verdict):
         if self.verdict is not None:
@@ -98,8 +99,8 @@ class FakeTask:
         v = self.verdict or ('failed', 'the task ended without a cleanup verdict', [])
         self.lock.verdicts.append(v[0])
         if v[0] == 'failed':
-            errors = self.lock.end_failed({self.board: self.fh}, self.reason, detail=v[1], receipts=v[2]).get(
-                self.board, [])
+            errors = self.lock.end_failed({self.board: self.fh}, self.reason, detail=v[1], receipts=v[2],
+                                          retained=self.retained).get(self.board, [])
             self.errors.extend(errors)
             self.end(lambda: None, not errors)
         else:
@@ -143,6 +144,7 @@ class FakeLock:
         self.taken, self.released, self.ended, self.logged, self.restored = [], [], [], [], []
         self.records, self.pending, self.failures, self.end_errors = {}, {}, {}, {}
         self.verdicts, self.sessions = [], []   # sessions: the boards whose session mutex is held
+        self.retained = []   # ([boards], retained sessions) per logged failure
         self.uncleared = False   # a task's record is not cleared: it does not end cleanly
         lock = self
 
@@ -158,6 +160,7 @@ class FakeLock:
         self.PendingSessions = PendingSessions
 
     users_text = staticmethod(REAL.lock.users_text)
+    retained_state = staticmethod(REAL.lock.retained_state)
 
     def board_task(self, board, reason='hil_test.py', *, busy, verdict=None, **fields):
         return FakeTask(self, board, reason, busy, fields, verdict)
@@ -183,10 +186,12 @@ class FakeLock:
 
     def end_failed(self, handles, reason, *, detail, receipts=(), retained=(), **extra):
         self.ended.append((list(handles), detail, list(receipts)))
+        self.retained.append((list(handles), list(retained)))
         return {b: e for b, e in self.end_errors.items() if b in handles}
 
-    def log_cleanup_failure(self, board, reason, *, detail, task=None, receipts=(), **extra):
+    def log_cleanup_failure(self, board, reason, *, detail, task=None, receipts=(), retained=(), **extra):
         self.logged.append((board, detail, list(receipts)))
+        self.retained.append(([board], list(retained)))
         if task is not None:
             self.failures.setdefault(board, []).append({'id': f'f{len(self.logged)}', 'task': task,
                                                         'receipts': list(receipts)})
@@ -239,6 +244,13 @@ def fake_serial():
     return mod
 
 
+def write_session_receipt(path, closed, cleanup=None):
+    """An openocd_esp session receipt as hil_openocd_esp writes one; `cleanup` only once its end ran."""
+    path.write_text(json.dumps({'tool': 'hil_openocd_esp', 'pid': 2 ** 22 + 1, 'startTime': '1', 'closed': closed,
+                                **({'cleanup': cleanup} if cleanup else {})}))
+    return str(path)
+
+
 def fake_tracker_init(self, run_dir):
     self.__dict__.update(receipts=['r1'], pending=[], unclean='', log=Path(run_dir) / 'hil.log',
                          state_dir=str(Path(run_dir) / 'tracked'))
@@ -259,6 +271,7 @@ class Base(unittest.TestCase):
         self.A.usb.BUSPORT_RE = re.compile(r'^[0-9]+-[0-9]+(\.[0-9]+)*$')   # agentrc usb_observe's
         self.A.usb.usb_location_ok = lambda bp: bool(self.A.usb.BUSPORT_RE.fullmatch(bp)) and len(bp) <= 15
         self.A.esp.return_value = mock.Mock(USJ_VID_PID=('303a', '1001'))   # hil_openocd_esp's
+        self.A.esp.return_value.pending_refusal.return_value = ''
         self.A.flash.probe_users.return_value = []
         for target, name, value in ((H, 'P', self.HP), (H.B, 'P', self.BP), (H, 'A', self.A)):
             self.patch(target, name, value)
@@ -790,6 +803,300 @@ class Esp(Base):
         self.assertEqual(sorted(p.name for p in Path(img['dir']).iterdir()), sorted(files))
 
 
+class OpenocdEsp(Base):
+    """An openocd_esp board: agentrc's provider (A.esp()) stubbed, its receipt helpers real."""
+    USJ = {'name': 'openocd_esp', 'uid': '7C:DF:A1:00:00:01', 'args': '-f board/esp32s3-builtin.cfg'}
+
+    def setUp(self):
+        super().setUp()
+        self.esp = self.A.esp.return_value
+        self.esp.admit.return_value = ('esp32s3', ['board/esp32s3-builtin.cfg'])
+        self.esp.is_port_uid.return_value = self.esp.is_ftdi.return_value = False
+        self.esp.CLEANUP_TIMEOUT, self.esp.BOOT_SETTLE = 30, 1.0
+        real = REAL.esp()
+        self.esp.receipt_kind, self.esp.describe = real.receipt_kind, real.describe
+        self.esp.pending_entries.return_value = {'receipts': [], 'retained': [], 'unrecheckable': []}
+        self.esp.segments_from_flash_args.return_value = ['segments']
+        self.esp.read_security.return_value = self.op(serial=self.USJ['uid'])
+        self.esp.flash_openocd_esp.return_value = self.op()
+        self.esp.reset_openocd_esp.return_value = self.op()
+        self.A.flash.esptool_runtime.return_value = {'exe': '/opt/esptool'}
+        self.roster = fake.roster(self.root / 'test/hil/ci.json', rig_esp={'flasher': self.USJ})
+        (self.dir / 'run').mkdir()
+        self.tracker = H.Tracker(self.dir / 'run')
+
+    @staticmethod
+    def op(cleanup='done', rc=0, receipts=(), **kw):
+        return mock.Mock(cleanup=cleanup, returncode=rc, receipts=list(receipts), session={'failure': 'boom'}, **kw)
+
+    def session_receipt(self, closed, cleanup='done'):
+        return write_session_receipt(self.dir / f'receipt-{closed}-{cleanup}.json', closed, cleanup)
+
+    def left(self, receipts=(), retained=()):
+        """What the provider lists in the probe's pending record for an Operation not proven ended."""
+        self.esp.pending_entries.return_value = {'receipts': list(receipts), 'retained': list(retained),
+                                                 'unrecheckable': []}
+
+    def image(self):
+        return {'dir': str(self.dir / 'img'), 'chip': 'esp32s3', 'segments': [[0, 'b.bin']], 'vidPid': '303a:1001'}
+
+    def flash(self, flasher=None):
+        return H.flash(flasher or self.USJ, self.image(), self.dir / 'run', self.tracker)
+
+    def test_the_roster_admits_an_openocd_esp_board_by_its_provider(self):
+        self.assertEqual(self.board('rig_esp')['flasher'], self.USJ)
+        self.esp.admit.assert_called_with(self.USJ)
+        self.assertEqual(H.B.IMAGE_KIND['openocd_esp'], 'esptool')
+
+    def test_roster_refusals(self):
+        for name, entry, setup, why in (
+                ('rig_esp', {}, lambda: setattr(self.esp.admit, 'side_effect', ValueError('args refused')),
+                 'rig_esp: args refused'),
+                ('rig_esp', {}, lambda: setattr(self.esp.admit, 'return_value', ('esp32p4', [])),
+                 'route is an esp32p4, the board is an esp32s3'),
+                ('rig_esp', {}, lambda: setattr(self.esp.is_port_uid, 'return_value', True), 'named by its serial'),
+                ('rig_esp', {'usb_port': None, 'no_serial': None}, lambda: None, 'an openocd_esp board needs usb_port'),
+                ('rig_ocd', {'flasher': self.USJ}, lambda: None, 'ESP chip profile')):
+            with self.subTest(why=why):
+                self.esp.admit.side_effect, self.esp.admit.return_value = None, ('esp32s3', [])
+                self.esp.is_port_uid.return_value = False
+                setup()
+                roster = fake.roster(self.dir / 'r.json', **{name: {'flasher': self.USJ, **entry}})
+                with self.assertRaisesRegex(H.Refused, why):
+                    H.load_roster(roster)
+
+    def test_a_usj_flash_reads_the_security_state_then_runs_one_session(self):
+        self.assertEqual(self.flash(), '')
+        args, kw = self.esp.segments_from_flash_args.call_args
+        self.assertEqual((args, kw['config_env'], kw['timeout'], kw['run'], kw['esptool']),
+                         ((str(self.dir / 'img'), 'esp32s3'), False, H.VERIFY_TIMEOUT, self.tracker.run,
+                          '/opt/esptool'))
+        workdir = str(self.dir / 'run/openocd_esp')
+        args, kw = self.esp.read_security.call_args
+        self.assertEqual((args, kw['chip'], kw['workdir'], kw['retains_lock'], kw['esptool']),
+                         ((self.USJ['uid'],), 'esp32s3', workdir, True, '/opt/esptool'))
+        args, kw = self.esp.flash_openocd_esp.call_args
+        self.assertEqual((args, kw['security'], kw['workdir'], kw['timeout'], kw['retains_lock']),
+                         ((self.USJ, ['segments']), self.esp.read_security.return_value, workdir, H.FLASH_TIMEOUT,
+                          True))
+        self.assertTrue(Path(workdir).is_dir())
+        self.assertEqual(H.written(self.USJ, self.image()), '1 flash_args images')
+
+    def test_an_ftdi_route_reads_no_security_over_esptool(self):
+        self.esp.is_ftdi.return_value = True
+        self.assertEqual(self.flash(), '')
+        self.esp.read_security.assert_not_called()
+        self.assertIsNone(self.esp.flash_openocd_esp.call_args[1]['security'])
+
+    def test_failures_name_why(self):
+        self.esp.flash_openocd_esp.return_value = self.op(rc=1)
+        self.assertEqual(self.flash(), 'openocd_esp exit 1: boom')
+        self.esp.flash_openocd_esp.side_effect = ValueError('segment leaves the bank')
+        self.assertEqual(self.flash(), 'openocd_esp: segment leaves the bank')
+        self.esp.flash_openocd_esp.reset_mock()
+        self.esp.segments_from_flash_args.side_effect = ValueError('esptool would rewrite b.bin')
+        self.assertEqual(self.flash(), 'openocd_esp segments: esptool would rewrite b.bin')
+        self.esp.flash_openocd_esp.assert_not_called()
+        self.assertEqual((self.tracker.unclean, self.tracker.pending), ('', []))
+
+    def test_a_session_left_pending_is_retained_and_stops_the_board(self):
+        receipt = self.session_receipt(False)
+        self.esp.flash_openocd_esp.return_value = self.op(cleanup='pending', receipts=[receipt])
+        self.left(retained=[receipt])
+        with self.assertRaisesRegex(H.Unclean, 'openocd_esp: cleanup pending'):
+            self.flash()
+        self.esp.pending_entries.assert_called_with(self.USJ['uid'])
+        self.assertEqual(self.tracker.pending, [{'retained': receipt}])
+        self.assertEqual(H.cleanup_evidence(self.tracker.pending), {'receipts': [], 'retained': [receipt]})
+        self.esp.segments_from_flash_args.reset_mock()
+        with self.assertRaises(H.Unclean):
+            self.flash()                                     # the task's latch: nothing more on the board
+        self.esp.segments_from_flash_args.assert_not_called()
+
+    def test_an_operation_ended_since_it_returned_stops_the_board_with_no_invented_evidence(self):
+        self.esp.flash_openocd_esp.return_value = self.op(cleanup='pending', receipts=[self.session_receipt(True)])
+        with self.assertRaisesRegex(H.Unclean, 'openocd_esp: cleanup pending'):
+            self.flash()                                     # the record no longer lists it: pending_entries empty
+        self.assertEqual(self.tracker.pending, [])
+
+    def test_a_raised_operation_is_noted_and_an_interrupt_kept(self):
+        receipt = self.session_receipt(False)
+        self.left(retained=[receipt])
+        for exc, raised in ((RuntimeError('lost'), H.Unclean), (KeyboardInterrupt(), KeyboardInterrupt)):
+            with self.subTest(exc=type(exc).__name__):
+                self.tracker = H.Tracker(self.dir / 'run')
+                exc.operation = self.op(cleanup='pending', receipts=[receipt])
+                self.esp.flash_openocd_esp.side_effect = exc
+                with self.assertRaises(raised):
+                    self.flash()
+                self.assertEqual(self.tracker.pending, [{'retained': receipt}])
+
+    def test_a_security_read_left_pending_starts_no_session(self):
+        tracked = {'token': 't', 'supervisor': 1, 'lock': '/l', 'record': '/r'}
+        self.esp.read_security.return_value = self.op(cleanup='pending', receipts=[tracked])
+        self.left(receipts=[tracked])
+        with self.assertRaises(H.Unclean):
+            self.flash()
+        self.esp.flash_openocd_esp.assert_not_called()
+        self.assertEqual((self.tracker.pending, self.tracker.receipts), ([{'receipt': tracked}], [tracked]))
+
+    def test_a_merge_left_pending_starts_no_provider_operation(self):
+        def merge(*a, **kw):
+            self.tracker.unclean = 'esptool: cleanup pending'
+            return ['segments']
+        self.esp.segments_from_flash_args.side_effect = merge
+        with self.assertRaisesRegex(H.Unclean, 'esptool: cleanup pending'):
+            self.flash()
+        self.esp.read_security.assert_not_called()
+        self.esp.flash_openocd_esp.assert_not_called()
+
+    def test_a_pending_record_latches_the_board_with_its_evidence(self):
+        receipt, tracked = self.session_receipt(False), {'token': 't', 'supervisor': 1, 'lock': '/l', 'record': '/r'}
+        self.esp.pending_refusal.return_value = 'USJ 7C:DF: 1 operation not proven ended'
+        self.esp.pending_entries.return_value = {'receipts': [tracked], 'retained': [receipt],
+                                                 'unrecheckable': [{'unreceipted': 'a flash'}]}
+        with self.assertRaisesRegex(H.Unclean, 'not proven ended'):
+            self.flash()
+        self.esp.segments_from_flash_args.assert_not_called()
+        self.assertEqual(self.tracker.pending, [{'receipt': tracked}, {'retained': receipt},
+                                                {'receipt': {'unrecheckable': 'an operation that left no receipt: '
+                                                                              'a flash'}}])
+        self.esp.pending_refusal.return_value = ''            # the record cleared since: the task's latch holds
+        with self.assertRaises(H.Unclean):
+            H.reset(self.USJ, self.tracker)
+        self.esp.reset_openocd_esp.assert_not_called()
+        self.tracker = H.Tracker(self.dir / 'run')
+        self.esp.pending_refusal.return_value = 'unreadable record'
+        self.esp.pending_entries.return_value = {'receipts': [], 'retained': [],
+                                                 'unrecheckable': [{'unreadable': '/rec', 'error': 'bad json'}]}
+        with self.assertRaises(H.Unclean):
+            self.flash()
+        self.assertEqual(len(self.tracker.pending), 1)
+        self.assertIn('unrecheckable', self.tracker.pending[0]['receipt'])
+        self.tracker = H.Tracker(self.dir / 'run')
+        self.left()                                          # all listed ended between the refusal and the read
+        with self.assertRaisesRegex(H.Unclean, 'unreadable record'):
+            self.flash()
+        self.assertEqual(self.tracker.pending, [])
+
+    def test_reset_is_a_managed_session(self):
+        self.assertEqual(H.reset(self.USJ, self.tracker), '')
+        kw = self.esp.reset_openocd_esp.call_args[1]
+        self.assertEqual((kw['retains_lock'], kw['timeout'], kw['workdir']),
+                         (True, H.VERIFY_TIMEOUT, str(self.dir / 'run/openocd_esp')))
+        self.esp.reset_openocd_esp.return_value = self.op(rc=1)
+        self.assertEqual(H.reset(self.USJ, self.tracker), 'openocd_esp reset exit 1: boom')
+
+    def test_gdb_on_the_route_is_refused_while_its_usj_is_latched(self):
+        self.esp.pending_refusal.return_value = 'USJ listed'
+        board = {**self.board('rig_esp'), 'debug': {'openocd': '-f board/esp32s3-builtin.cfg', 'tool': 'openocd-esp32',
+                                                    'uid': '60:55:F9', 'usb_port': '11-1.2'}}
+        args = argparse.Namespace(board='rig_esp', roster=str(self.roster), sketch='echo', ex=[], timeout=5)
+        image = {'uid': '60:55:F9', 'elf': 'e', 'fqbn': 'f'}
+        with mock.patch.object(H, 'admit_sketch', return_value=({}, image, {})), \
+                mock.patch.object(H, 'dut_port_debug_mode', return_value=None), \
+                mock.patch.object(H, 'gdb_argv') as argv, self.assertRaises(H.Unclean):
+            H.op_gdb(args, board, self.dir, self.tracker, None)
+        self.esp.pending_refusal.assert_called_with('60:55:F9')
+        argv.assert_not_called()
+
+    def test_probe_presence_and_no_console(self):
+        self.assertEqual(H.probe_present(self.USJ), '')
+        self.esp.usj_node.assert_called_once_with(self.USJ['uid'])
+        self.esp.is_ftdi.return_value = True
+        self.esp.ftdi_node.side_effect = RuntimeError('FTDI 86666369: none on the bus')
+        self.assertEqual(H.probe_present(self.USJ), 'FTDI 86666369: none on the bus')
+        with self.assertRaisesRegex(RuntimeError, 'no console route for an openocd_esp board'):
+            H.console_tty(self.board('rig_esp'), time.monotonic() + 1)
+
+    def test_run_refuses_a_missing_openocd_esp32_or_esptool_before_hardware(self):
+        args = argparse.Namespace(board=['rig_esp'], test=None, roster=str(self.roster), record_dir=str(self.dir),
+                                  run_dir=None, staged=None)
+        for setup, why in ((lambda: setattr(self.esp.find_openocd, 'side_effect', RuntimeError('openocd not found')),
+                            'rig_esp: openocd_esp: openocd not found'),
+                           (lambda: setattr(self.A.flash.esptool_runtime, 'side_effect',
+                                            RuntimeError('esptool is not on PATH')),
+                            'rig_esp: openocd_esp: esptool is not on PATH')):
+            with self.subTest(why=why):
+                self.esp.find_openocd.side_effect = self.A.flash.esptool_runtime.side_effect = None
+                H.esptool_exe.cache_clear()
+                setup()
+                with mock.patch.object(H, 'run_board', side_effect=AssertionError('ran')), \
+                        self.assertRaisesRegex(H.Refused, why):
+                    H.cmd_run(args)
+
+    def test_the_budget_carries_the_flash_s_extra_legs(self):
+        """Each step's need and the board's budget both grow by the extra: a fresh battery starts, and a second test
+        starts as late as the extra allows, not later."""
+        extra = H.esp_flash_extra()
+        self.assertEqual(extra, 2 * (H.VERIFY_TIMEOUT + H.REAP + H.SETTLE) + 30 + 1)
+        rec = {'source': {'head': 'abc'}, 'fqbn': 'f', 'platform': {}, 'sketches': {}}
+        latest = H.BOARD_BUDGET + 3 * extra - (H.STEP_MAX + H.CLEANUP_RESERVE + 2 * extra)   # 2 tests and the restore
+        for elapsed, steps in ((0, 2), (latest, 2), (latest + 1, 1)):
+            with self.subTest(elapsed=elapsed):
+                row = {'tests': [], 'cleanup': {}, 'ran': False}
+                clock = iter([1000.0, 1000.0, 1000.0 + elapsed] + [1000.0 + elapsed] * 5)
+                with mock.patch.object(H, 'admit', return_value=(rec, {'echo': {'sha256': {}, 'fqbn': 'f'}})), \
+                        mock.patch.object(H, 'step', return_value={'test': 'echo', 'pass': True}) as step, \
+                        mock.patch.object(H, 'restore', return_value={'pass': True}), \
+                        mock.patch.object(H, 'legacy_pending', return_value=''), \
+                        mock.patch.object(H.time, 'monotonic', lambda: next(clock)):
+                    H.battery('rig_esp', self.board('rig_esp'), ['echo', 'echo'], 'rec', self.roster, self.dir, None,
+                              self.tracker, row)
+                self.assertEqual(step.call_count, steps)
+
+    def test_a_session_receipt_is_proven_ended_only_when_it_reads_ended(self):
+        self.assertTrue(H.proven_ended(self.session_receipt(True)))
+        self.assertFalse(H.proven_ended(self.session_receipt(True, cleanup='failed')))   # closed without the end
+        self.assertFalse(H.proven_ended(self.session_receipt(False)))                      # not closed
+        self.assertFalse(H.proven_ended(str(self.dir / 'gone.json')))
+
+    def test_restore_waits_for_a_retained_session_of_the_report(self):
+        receipt = self.dir / 'receipt.json'
+        write_session_receipt(receipt, False)
+        report = self.dir / 'hil_report.json'
+        report.write_text(json.dumps({'results': [{'board': 'rig_esp', 'cleanup': {
+            'receipts': [], 'pending': [{'retained': str(receipt)}]}}]}))
+        args = argparse.Namespace(board='rig_esp', report=str(report))
+        with mock.patch.object(H, 'restore', return_value={'pass': True}) as restore, \
+                mock.patch.object(H, 'admit_sketch', return_value=({}, None, {})):
+            with self.assertRaisesRegex(H.Refused, 'not proven ended'):
+                H.op_restore(args, None, self.dir / 'run', None, None)
+            restore.assert_not_called()
+            write_session_receipt(receipt, True, 'done')
+            self.assertTrue(H.op_restore(args, None, self.dir / 'run', None, None)['pass'])
+
+
+class ArduinoEspSegments(unittest.TestCase):
+    """agentrc's real segments_from_flash_args on an admitted Arduino ESP image dir (flash_args and the files it names,
+    no config.env), the record's chip as its target; merge-bin is a stand-in writing the files at their offsets."""
+
+    def test_an_arduino_build_converts_with_its_record_s_chip(self):
+        d = tmpdir(self)
+        for name, data in (('bootloader.bin', b'\xe9\x03\x02\x20' + b'\x01' * 60), ('partitions.bin', b'\xaa\x50' * 16),
+                           ('boot_app0.bin', b'\xff' * 32), ('app.bin', b'\xe9\x05' * 300)):
+            (d / name).write_bytes(data)
+        (d / 'flash_args').write_text('--flash-mode dio --flash-freq 80m --flash-size 4MB\n0x2000 bootloader.bin\n'
+                                      '0x8000 partitions.bin\n0xe000 boot_app0.bin\n0x10000 app.bin\n')
+        esp = REAL.esp()
+
+        def merge(argv, **kw):
+            args = argv[argv.index('merge-bin') + 1:]
+            out, rest = args[1], [a for a in args[2:] if not a.startswith('--')]
+            image = bytearray()
+            for off, name in zip(rest[::2], rest[1::2]):
+                image += b'\xff' * (int(off, 0) - len(image))
+                image[int(off, 0):] = Path(name).read_bytes()
+            Path(out).write_bytes(image)
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        segs = esp.segments_from_flash_args(str(d), 'esp32p4', config_env=False, timeout=30, run=merge)
+        self.assertEqual([(s['offset'], Path(s['file']).name) for s in segs],
+                         [(0x2000, 'bootloader.bin'), (0x8000, 'partitions.bin'), (0xe000, 'boot_app0.bin'),
+                          (0x10000, 'app.bin')])
+        with self.assertRaisesRegex(ValueError, 'config.env'):
+            esp.segments_from_flash_args(str(d), 'esp32p4', timeout=30, run=merge)
+
+
 class ImageIdentity(Base):
     """agentrc#487: an ESP32-S3 image identifies by its USB stack (the FQBN's USBMode), TinyUSB and the
     USB-Serial/JTAG sharing one PHY and one bus port with different serials; the serials here are opaque, as the
@@ -881,7 +1188,7 @@ class ImageIdentity(Base):
         with mock.patch.object(H, 'admit_sketch', return_value=({'record': 'r'}, image, {})), \
                 mock.patch.object(H, 'gdb_argv', return_value=['gdb']) as argv, \
                 mock.patch.object(H, 'run_child', return_value={'pass': True}):
-            row = H.op_gdb(args, board, self.dir, None, None)
+            row = H.op_gdb(args, board, self.dir, mock.Mock(unclean=''), None)
         return row, argv
 
     def test_gdb_on_the_duts_own_port_refuses_under_a_tinyusb_image(self):
@@ -2631,6 +2938,28 @@ class BoardTaskOnTheRealLock(Base):
         self.assertEqual((failure['detail'], failure['receipts']),
                          ('JLinkExe: cleanup unknown', [{'unrecheckable': ['JLinkExe'], 'at': 1.0}]))
         self.assertEqual(row['cleanup']['pending'], [{'receipt': failure['receipts'][0]}])
+        self.assert_released()
+
+    def test_a_retained_session_is_logged_and_holds_the_failure_open_until_it_reads_ended(self):
+        """An openocd_esp session the battery left running goes to the cleanup log as retained (hil_lock's own
+        contract): a later passing restore leaves that failure open while the session is not ended, and closes it
+        once its receipt reads ended."""
+        receipt = self.dir / 'receipt.json'
+        write_session_receipt(receipt, False)
+
+        def step(*a):
+            a[-1].pending.append({'retained': str(receipt)})
+            a[-1].unclean = 'openocd_esp: cleanup pending'
+            raise H.Unclean(a[-1].unclean)
+        row = self.run_board(step=step)
+        self.assertEqual((H.verdict(row), row['cleanup']['pending']), ('blocker', [{'retained': str(receipt)}]))
+        failure = REAL.lock.open_cleanup_failures('rig_jlink')[-1]
+        self.assertEqual((failure['receipts'], failure['retained']), ([], [str(receipt)]))
+        self.run_board()
+        self.assertEqual([f['id'] for f in REAL.lock.open_cleanup_failures('rig_jlink')], [failure['id']])
+        write_session_receipt(receipt, True, 'done')
+        self.run_board()
+        self.assertEqual(REAL.lock.open_cleanup_failures('rig_jlink'), [])
         self.assert_released()
 
     def signal_at_call(self, fn):

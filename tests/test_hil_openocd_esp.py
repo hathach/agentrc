@@ -3390,6 +3390,16 @@ class SegmentsFromFlashArgs(unittest.TestCase):
             self.segments()
         self.assertEqual(self.calls(), [])
 
+    def test_a_build_without_config_env_is_taken_only_when_the_caller_says_so(self):
+        (self.build / 'config.env').unlink()
+        with self.assertRaisesRegex(ValueError, 'config.env'):
+            self.segments()
+        self.assertEqual(len(self.segments(config_env=False)), 3)
+        (self.build / 'config.env').write_text(json.dumps({'IDF_TARGET': 'esp32s3'}))
+        with self.assertRaisesRegex(ValueError, "built for 'esp32s3', not 'esp32p4'"):
+            self.segments()
+        self.assertEqual(len(self.segments(config_env=False)), 3)   # the caller's binding, not the file's
+
     def test_the_callers_checked_text_is_used_not_the_file(self):
         (self.build / 'flash_args').write_text('--encrypt 0x10000 app.bin\n')
         segs = self.segments(flash_args='0x10000 app.bin')

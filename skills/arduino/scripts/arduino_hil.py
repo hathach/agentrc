@@ -43,6 +43,7 @@ import glob
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import secrets
@@ -190,8 +191,12 @@ def load_roster(path):
         flasher = b['flasher']['name']
         if flasher not in B.IMAGE_KIND:
             raise Refused(f'roster {path}: {name}: flasher must be one of {sorted(B.IMAGE_KIND)}')
-        if (flasher == 'esptool') != ('chip' in B.P.BOARDS[name]):
-            raise Refused(f'roster {path}: {name}: esptool flashes exactly the boards with an ESP chip profile')
+        esp = B.IMAGE_KIND[flasher] == 'esptool'
+        if esp != ('chip' in B.P.BOARDS[name]):
+            raise Refused(f'roster {path}: {name}: esptool and openocd_esp flash exactly the boards with an ESP chip '
+                          'profile')
+        if flasher == 'openocd_esp':
+            esp_admit(path, name, b['flasher'])
         wrong = set(b.get('arduino', {}).get('tests', [])) - set(P.ROLE_TESTS[role(name)])
         if wrong:
             raise Refused(f'roster {path}: {name}: tests {sorted(wrong)} are not {role(name)} tests')
@@ -201,9 +206,9 @@ def load_roster(path):
             raise Refused(f'roster {path}: {name}: usb_port {b["usb_port"]!r} is not a sysfs bus port')
         if b.get('no_serial') and 'usb_port' not in b:
             raise Refused(f'roster {path}: {name}: no_serial needs usb_port, the only identity left')
-        if flasher == 'esptool' and 'usb_port' not in b:
+        if esp and 'usb_port' not in b:
             # Arduino on ESP32 enumerates without an iSerial: the DUT is the device at its port
-            raise Refused(f'roster {path}: {name}: an esptool board needs usb_port')
+            raise Refused(f'roster {path}: {name}: an {flasher} board needs usb_port')
         uids = b.get('uids')
         if uids is not None:
             if not (isinstance(uids, dict) and uids and
@@ -233,6 +238,22 @@ def load_roster(path):
         if getattr(P, 'check_board', None):
             P.check_board(name, b, path)
     return boards
+
+
+def esp_admit(path, name, flasher):
+    """An openocd_esp flasher the provider admits, for the chip of the board's profile, named by its serial: a `port:`
+    uid (a serial-less FTDI) serves no Arduino board."""
+    esp = A.esp()
+    try:
+        chip, _ = esp.admit(flasher)
+    except ValueError as e:
+        raise Refused(f'roster {path}: {name}: {e}')
+    if esp.is_port_uid(flasher['uid']):
+        raise Refused(f'roster {path}: {name}: an openocd_esp flasher is named by its serial here, not '
+                      f'{flasher["uid"]!r}')
+    if chip != B.P.BOARDS[name]['chip']:
+        raise Refused(f'roster {path}: {name}: its openocd_esp route is an {chip}, the board is an '
+                      f'{B.P.BOARDS[name]["chip"]}')
 
 
 def selection(roster, boards, tests):
@@ -438,6 +459,39 @@ class Tracker:
         if self.unclean:
             raise Unclean(self.unclean)
 
+    def note_op(self, op, uid):
+        """An openocd_esp Operation's evidence: its tracked children's receipts kept as run()'s are; one not proven
+        ended (cleanup not `done`) stops the board as a child that outlived its operation does, with what probe
+        `uid`'s pending record lists, where the provider lists the Operation's leftovers, pending: nothing for one
+        that ended since."""
+        esp = A.esp()
+        self.receipts += [r for r in op.receipts or [] if esp.receipt_kind(r) == 'tracked']
+        if op.cleanup != 'done':
+            self.unclean = f'openocd_esp: cleanup {op.cleanup}'
+            self._pend(esp.pending_entries(uid))
+
+    def latch_pending(self, why, entries):
+        """The provider's refusal of a probe whose pending record lists an operation not proven ended: what it lists
+        (pending_entries) pending here, nothing more run on the board, Unclean raised."""
+        self.unclean = why
+        self._pend(entries)
+        raise Unclean(why)
+
+    def _pend(self, entries):
+        """pending_entries' split as pending entries: a tracked child {'receipt': r}, a session {'retained': r},
+        anything else (an unreadable record included) unrecheckable. Empty when all ended since: the latch holds,
+        with no evidence invented."""
+        describe = A.esp().describe
+        self.pending += ([{'receipt': r} for r in entries['receipts']] + [{'retained': r} for r in entries['retained']]
+                         + [{'receipt': {'unrecheckable': describe(r)}} for r in entries['unrecheckable']])
+
+
+def cleanup_evidence(pending):
+    """Tracker pending entries as the board's cleanup log takes them: tracked children's receipts, openocd_esp
+    sessions retained."""
+    return {'receipts': [p['receipt'] for p in pending if 'receipt' in p],
+            'retained': [p['retained'] for p in pending if 'retained' in p]}
+
 
 def _text(b):
     return b.decode(errors='replace') if isinstance(b, bytes) else (b or '')
@@ -480,10 +534,80 @@ def flash_esptool(flasher, image, tracker):
     return '' if verified == want else f'esptool verified {verified} of {want} images'
 
 
+def esp_flash_extra():
+    """An openocd_esp flash's seconds beyond FLASH_TIMEOUT, added per step and to the restore's reserve: merge-bin and
+    the security read (tracked, VERIFY_TIMEOUT each, with their reap and settle) and the managed session's cleanup and
+    boot settle, which run past its own timeout."""
+    esp = A.esp()
+    return 2 * (VERIFY_TIMEOUT + REAP + SETTLE) + esp.CLEANUP_TIMEOUT + math.ceil(esp.BOOT_SETTLE)
+
+
+def esp_guard(uid, tracker):
+    """Before any openocd_esp access to probe `uid`: this task's latch, then the probe's pending record, a listed
+    operation not proven ended latched here (Tracker.latch_pending)."""
+    tracker.check()
+    esp = A.esp()
+    if why := esp.pending_refusal(uid):
+        tracker.latch_pending(why, esp.pending_entries(uid))
+
+
+def esp_session(tracker, uid, label, call):
+    """call()'s openocd_esp Operation on probe `uid` and '', or why it failed. The Operation, returned or carried by
+    what call() raised, is noted (Tracker.note_op) and an interrupt propagates unchanged; what it leaves not proven
+    ended stops the board (Unclean) before anything else runs."""
+    try:
+        try:
+            op = call()
+        except BaseException as e:
+            if (failed := getattr(e, 'operation', None)) is not None:
+                tracker.note_op(failed, uid)
+            raise
+    except (ValueError, RuntimeError) as e:
+        tracker.check()
+        return None, f'{label}: {e}'
+    tracker.note_op(op, uid)
+    tracker.check()
+    return op, f'{label} exit {op.returncode}: {op.session.get("failure")}' if op.returncode else ''
+
+
+def esp_workdir(tracker):
+    d = tracker.log.parent / 'openocd_esp'
+    d.mkdir(exist_ok=True)
+    return str(d)
+
+
+def flash_openocd_esp(flasher, image, tracker):
+    """The record's flash_args images through agentrc's openocd_esp provider, as tinyusb's hil_flash does: merge-bin
+    proves openocd writes what esptool would, a USJ route reads the chip's security state first, then one managed
+    session programs, verifies and reads back every segment, a mismatch failing it. '' or why it failed; what it
+    leaves not proven ended stops the board (Unclean)."""
+    esp, uid, chip = A.esp(), flasher['uid'], image['chip']
+    esp_guard(uid, tracker)
+    try:
+        segments = esp.segments_from_flash_args(image['dir'], chip, config_env=False, timeout=VERIFY_TIMEOUT,
+                                                run=tracker.run, esptool=esptool_exe())
+    except (ValueError, RuntimeError) as e:
+        tracker.check()
+        return f'openocd_esp segments: {e}'
+    tracker.check()   # merge-bin's child proven ended before the provider's own sessions start
+    workdir = esp_workdir(tracker)
+    read = None
+    if not esp.is_ftdi(flasher):
+        read, why = esp_session(tracker, uid, 'openocd_esp', lambda: esp.read_security(
+            uid, chip=chip, workdir=workdir, timeout=VERIFY_TIMEOUT, retains_lock=True, esptool=esptool_exe(),
+            reap_grace=REAP, quiet=True))
+        if why:
+            return why
+    return esp_session(tracker, uid, 'openocd_esp', lambda: esp.flash_openocd_esp(
+        flasher, segments, security=read, workdir=workdir, timeout=FLASH_TIMEOUT, retains_lock=True))[1]
+
+
 def flash(flasher, image, run_dir, tracker):
     """Program and verify one image. Returns '' or why it failed; raises Unclean when a child outlived it."""
     if flasher['name'] == 'esptool':
         return flash_esptool(flasher, image, tracker)
+    if flasher['name'] == 'openocd_esp':
+        return flash_openocd_esp(flasher, image, tracker)
     if flasher['name'] == 'openocd':
         op = A.flash.flash_openocd(flasher, image['elf'], timeout=FLASH_TIMEOUT, run=tracker.run)
         tracker.check()
@@ -596,6 +720,11 @@ def flash_and_enumerate(name, board, image, run_dir, tracker):
 
 
 def reset(flasher, tracker):
+    if flasher['name'] == 'openocd_esp':
+        esp = A.esp()
+        esp_guard(flasher['uid'], tracker)
+        return esp_session(tracker, flasher['uid'], 'openocd_esp reset', lambda: esp.reset_openocd_esp(
+            flasher, workdir=esp_workdir(tracker), timeout=VERIFY_TIMEOUT, retains_lock=True))[1]
     if flasher['name'] == 'esptool':
         try:
             port, exe = esptool_setup(flasher)
@@ -773,6 +902,8 @@ def console_tty(board, deadline):
     fl = board['flasher']
     if fl['name'] == 'esptool':
         return A.flash.esptool_port(fl['uid'])
+    if fl['name'] == 'openocd_esp':
+        raise RuntimeError('no console route for an openocd_esp board')
     if fl['name'] != 'openocd' or 'vid_pid' not in fl:
         raise RuntimeError(f'no console route for a {fl["name"]} probe without vid_pid')
     probes = openocd_probes(fl)
@@ -1020,7 +1151,11 @@ CORE_KINDS = {'cdc': core_cdc_test, 'timing': core_timing_test}
 # ---- the battery
 
 def proven_ended(receipt):
-    """A run_tracked receipt that rechecks done; an unrecheckable entry (Tracker._note) never is."""
+    """A run_tracked receipt that rechecks done, an openocd_esp session whose receipt reads ended by the cleanup log's
+    own rule (hil_lock.retained_state: closed after the reviewed end, not merely its process gone); an unrecheckable
+    entry (Tracker._note) never is."""
+    if A.esp().receipt_kind(receipt) == 'session':
+        return A.lock.retained_state(receipt) == 'ended'
     return 'unrecheckable' not in receipt and A.process.recheck(receipt) == 'done'
 
 
@@ -1046,7 +1181,7 @@ def note_restored(name, failures, evidence):
 def log_failure(name, detail, pending):
     """A cleanup this session command (no flock of its own) could not prove; '' or why it was not logged."""
     try:
-        A.lock.log_cleanup_failure(name, 'hil_test.py', detail=detail, receipts=[p['receipt'] for p in pending])
+        A.lock.log_cleanup_failure(name, 'hil_test.py', detail=detail, **cleanup_evidence(pending))
     except Exception as e:
         return f'cleanup log not written: {e}'
     return ''
@@ -1065,6 +1200,13 @@ def probe_present(flasher):
             A.flash.esptool_port(flasher['uid'])
             return ''
         except RuntimeError as e:
+            return str(e)
+    if flasher['name'] == 'openocd_esp':
+        esp = A.esp()
+        try:
+            (esp.ftdi_node if esp.is_ftdi(flasher) else esp.usj_node)(flasher['uid'])
+            return ''
+        except (RuntimeError, ValueError) as e:
             return str(e)
     if flasher['name'] == 'jlink':
         serials = {d['busport']: d['serial'] for d in A.usb.usb_scan(vid='1366')}
@@ -1135,7 +1277,10 @@ def battery(name, board, tests, record_path, roster_path, run_dir, manifest, tra
                            'fqbns': {k: v['fqbn'] for k, v in images.items()},   # a core's sketches may differ
                            'driftedHeaders': sorted({h['counterpart'] for s in rec['sketches'].values()
                                                      for h in s.get('foreignHeaders', []) if not h['matches']})}
-        extra = BASE_MAX if rec.get('base') else 0   # each step and the restore may check and rewrite the base
+        # each step and the restore may check and rewrite the base, and an openocd_esp flash runs past FLASH_TIMEOUT
+        extra = BASE_MAX if rec.get('base') else 0
+        if board['flasher']['name'] == 'openocd_esp':
+            extra += esp_flash_extra()
         budget, need = BOARD_BUDGET + (len(tests) + 1) * extra, STEP_MAX + CLEANUP_RESERVE + 2 * extra
         for test in tests:
             if budget - (time.monotonic() - started) < need:
@@ -1171,7 +1316,7 @@ def give_verdict(task, name, row, tracker):
         c.update({'pass': False, 'evidence': 'cleanup state unknown: the body ended before its handler failed the '
                                              'cleanup'})
     if not c['pass']:
-        task.failed(detail=c['evidence'] or row['detail'], receipts=[p['receipt'] for p in tracker.pending])
+        task.failed(detail=c['evidence'] or row['detail'], **cleanup_evidence(tracker.pending))
     elif row['ran']:
         task.restored(evidence=f'{name}: {c["state"]}')
     else:
@@ -1306,7 +1451,15 @@ def cmd_run(args):
     except ImportError:
         raise Refused('pyserial is missing (python3 -m pip install pyserial, or the distro package)')
     for b in names:
-        tool = {'openocd': 'openocd', 'jlink': 'JLinkExe', 'esptool': 'esptool'}[roster[b]['flasher']['name']]
+        name = roster[b]['flasher']['name']
+        if name == 'openocd_esp':   # the verified openocd-esp32, and esptool for merge-bin and a USJ's security read
+            try:
+                A.esp().find_openocd()
+                esptool_exe()
+            except RuntimeError as e:
+                raise Refused(f'{b}: openocd_esp: {e}')
+            continue
+        tool = {'openocd': 'openocd', 'jlink': 'JLinkExe', 'esptool': 'esptool'}[name]
         if not shutil.which(tool):
             raise Refused(f'{b}: {tool} not on PATH')
     run_root = Path(args.run_dir or P.ROOT / 'build' / 'hil-run' / time.strftime('%Y%m%d-%H%M%S'))
@@ -1581,7 +1734,9 @@ def op_restore(args, board, run_dir, tracker, manifest):
         failed = failed_report(args.report)
         cleanups = [row['cleanup'] for row in failed['results'] if row['board'] == args.board]
         receipts = [r for c in cleanups for r in c.get('receipts', [])]
-        receipts += [p['receipt'] for c in cleanups for p in c.get('pending', []) if p['receipt'] not in receipts]
+        for c in cleanups:
+            left = cleanup_evidence(c.get('pending', []))
+            receipts += [r for r in left['receipts'] + left['retained'] if r not in receipts]
         open_receipts = [r for r in receipts if not proven_ended(r)]
         if open_receipts:
             raise Refused(f'children of the failed run are not proven ended: {open_receipts}')
@@ -1693,6 +1848,8 @@ def op_gdb(args, board, run_dir, tracker, manifest):
         raise Refused(f'{args.board}: its debug route is the USB-Serial/JTAG {dbg["uid"]} on the DUT\'s own usb_port '
                       f'{dbg["usb_port"]}, there only under a {IDENTITY_MENU}={mode} image; {args.sketch} is built '
                       f'{image["fqbn"]} and enumerates as {uid}')
+    if dbg.get('tool') == 'openocd-esp32':
+        esp_guard(dbg['uid'], tracker)
     try:
         argv = gdb_argv(args.board, board, image['elf'], args.ex)
     except (ValueError, RuntimeError) as e:
@@ -1767,8 +1924,9 @@ OPS = {'flash': op_flash, 'restore': op_restore, 'gdb': op_gdb, 'exec': op_exec,
 
 
 def written(flasher, image):
-    """What the flasher wrote: the ELF for openocd, the HEX for J-Link, the flash_args images for esptool."""
-    if flasher['name'] == 'esptool':
+    """What the flasher wrote: the ELF for openocd, the HEX for J-Link, the flash_args images for esptool and
+    openocd_esp."""
+    if B.IMAGE_KIND[flasher['name']] == 'esptool':
         return f'{len(image["segments"])} flash_args images'
     return Path(image['hex'] if flasher['name'] == 'jlink' else image['elf']).name
 
@@ -1915,7 +2073,7 @@ def commission_verdict(task, exc, args, tracker, out, ledger):
     if ledger['done']:
         test = P.RESTORE_TEST['device']
         task.restored(evidence=f'{args.board}: {restore_sketch(args.board)} restored, {test} passed')
-    elif not ledger['touched']:
+    elif not ledger['touched'] and not tracker.pending:
         task.clean()
     else:
         error = ledger['error'] or exc
@@ -1924,7 +2082,7 @@ def commission_verdict(task, exc, args, tracker, out, ledger):
                                                               'receipts': list(tracker.receipts)}}
         if tracker.pending:
             ledger['failure']['cleanup']['pending'] = list(tracker.pending)
-        task.failed(detail=out['error'], receipts=[p['receipt'] for p in tracker.pending])
+        task.failed(detail=out['error'], **cleanup_evidence(tracker.pending))
 
 
 def cmd_lock(rest):

@@ -86,7 +86,8 @@ PIN_BOOTSTRAP = HIL_CONTROL[0] + 'agentrc_pin.py'
 # its VALID_MODULE_NAME ([_a-z]\w*\.py) refuses, such as test_build-extra.py
 DISCOVERED = r'\.claude/test/test_\w*\.py'
 SOURCE_DIRS = ('src/', 'examples/', 'test/hil/')   # an untracked file here would be missing from a record's patch
-IMAGE_KIND = {'openocd': 'elf', 'jlink': 'hex', 'esptool': 'esptool'}   # what the HIL harness flashes per flasher
+# what the HIL harness flashes per flasher: openocd_esp programs the same flash_args images esptool writes
+IMAGE_KIND = {'openocd': 'elf', 'jlink': 'hex', 'esptool': 'esptool', 'openocd_esp': 'esptool'}
 BOOT_APP0 = 'tools/partitions/boot_app0.bin'   # the ESP core's otadata image its flash_args name, under the platform
 # top-level dirs arduino-cli never compiles from (src/ recursively, or the root and utility/ flat): task worktrees,
 # build and HIL output; a library's own run there must not read as dependency drift. A header there is still
