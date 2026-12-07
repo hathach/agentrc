@@ -48,12 +48,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_cost  # noqa: E402
 import run_ledger  # noqa: E402
-from shadows import on_path, refusal  # noqa: E402
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
+from shadows import AGENTRC, on_path, refusal  # noqa: E402
+sys.path.insert(0, str(AGENTRC / 'lib'))
 import lead_session  # noqa: E402
 import windows  # noqa: E402
 
-GUARD = Path(__file__).resolve().parents[3] / 'hooks' / 'credit-guard' / 'credit_guard.py'
+GUARD = AGENTRC / 'hooks' / 'credit-guard' / 'credit_guard.py'
 spec = importlib.util.spec_from_file_location('credit_guard', GUARD)
 credit_guard = importlib.util.module_from_spec(spec)   # its waiting hooks' records, read the way it reads them
 spec.loader.exec_module(credit_guard)
@@ -504,10 +504,51 @@ def detached_launch(a):
     return launch(a, task)
 
 
+def read_rule(path):
+    """A Read allow rule for everything under `path`: `//` anchors it at the filesystem root, Windows drives match
+    in POSIX form (`C:\\x` as `/c/x`), and the path is a gitignore pattern, so its `*` and brackets are escaped."""
+    posix = Path(path).as_posix()
+    if re.match(r'[A-Za-z]:/', posix):
+        posix = f'/{posix[0].lower()}{posix[2:]}'
+    # `\` stays literal, claude reading `\\` as two, and `?` a wildcard, matched literally by neither `\?` nor `[?]`:
+    # chief_reads skips a `?` path
+    literal = re.sub(r'([][*])', r'\\\1', posix.rstrip('/'))
+    return f'Read(/{literal}/**)'
+
+
+def chief_reads(worktree):
+    """Read allow rules for what the Workflow tool loads, which it takes only from a path the session may read without
+    asking: the workflow root chief launches from (agents/chief.md) with each workflow's resolved directory, since the
+    target of a link is checked too, and the agentrc-emit directory of the git common dir, whose files pr-babysit loads
+    (outside a repository, none). Rules, not --add-dir, which in auto mode would let chief write there unprompted, into
+    what agentrc's hooks import or git runs."""
+    dirs = []
+    workflows = Path(os.environ.get('AGENTRC_DIR') or Path.home() / '.claude') / 'workflows'
+    if workflows.is_dir():
+        # realpath, not resolve: a link loop raises RuntimeError there on 3.12, here it names the link's own directory
+        dirs += [os.path.abspath(workflows),
+                 *(os.path.dirname(os.path.realpath(p)) for p in sorted(workflows.glob('*.js')))]
+    if (git := on_path('git', ('.exe',))) is not None:
+        try:
+            got = subprocess.run([git, '-C', str(worktree), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                                 capture_output=True, creationflags=NO_WINDOW,
+                                 env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')})
+        except OSError:
+            got = None
+        # fsdecode: a POSIX path's non-UTF-8 bytes round-trip as surrogates rather than raise
+        if got and not got.returncode and (common := os.fsdecode(got.stdout).strip()):
+            # both spellings: an allow rule matches a path only when it also matches where the path resolves
+            dirs += [os.path.join(common, 'agentrc-emit'), os.path.join(os.path.realpath(common), 'agentrc-emit')]
+    # a `?` path gets no rule, so auto mode asks rather than let its wildcard reach siblings unprompted
+    return list(dict.fromkeys(read_rule(d) for d in dirs if '?' not in d))
+
+
 def launch(a, task):
     # Windows: CreateProcess would try only claude.exe, and the working directory and System32 before PATH
     claude = on_path('claude', ('.exe', '.cmd', '.bat'))
     cmd = [claude, '-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose']
+    if reads := chief_reads(a.worktree):
+        cmd += ['--allowedTools', *reads]
     if a.permission_mode:
         cmd += ['--permission-mode', a.permission_mode]
 

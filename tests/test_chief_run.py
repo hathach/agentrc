@@ -22,7 +22,7 @@ from unittest import mock
 SCRIPT = Path(__file__).resolve().parents[1] / 'skills' / 'headless-chief' / 'scripts' / 'chief_run.py'
 CAPTURE = Path(__file__).resolve().parent / 'data' / 'chief_run' / 'stream.jsonl'
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import console_pids, guard_survivors, make_stub, pid_alive  # noqa: E402
+from helpers import console_pids, git_env, guard_survivors, make_stub, pid_alive  # noqa: E402
 
 FAKE = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys, time
@@ -92,7 +92,7 @@ class ChiefRun(unittest.TestCase):
         self.out = self.root / 'run'
         # HOME holds the transcripts run_cost.py reads: none, unless a test writes them
         # with no CLAUDE_CONFIG_DIR, the user scope is HOME/.claude
-        self.env = {**{k: v for k, v in os.environ.items() if k != 'CLAUDE_CONFIG_DIR'},
+        self.env = {**{k: v for k, v in os.environ.items() if k not in ('CLAUDE_CONFIG_DIR', 'AGENTRC_DIR')},
                     'PATH': f'{self.bin}{os.pathsep}{os.environ["PATH"]}', 'FAKE_DIR': str(self.fake),
                     'CLAUDECODE': '1', 'HERDR_PANE_ID': 'p1', 'HERDR_ENV': '1', 'HOME': str(self.root),
                     'USERPROFILE': str(self.root),   # Path.home() on Windows
@@ -192,6 +192,112 @@ class ChiefRun(unittest.TestCase):
         self.assertFalse(lead.keys() & env.keys(), 'none of the lead session\'s identity reaches chief')
         self.assertEqual(env['CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'], '0')
 
+    def read_dirs(self, *dirs):
+        """Which of `dirs`, resolved, chief's Read allow rules cover, by either spelling (an unmatched rule as is);
+        never a writable --add-dir."""
+        spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
+        chief_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chief_run)
+        argv = json.loads((self.fake / 'argv.json').read_text())
+        self.assertNotIn('--add-dir', argv)
+        rules = argv[argv.index('--allowedTools') + 1:argv.index('--permission-mode')]
+        self.assertTrue(all(re.fullmatch(r'Read\(//.+/\*\*\)', r) for r in rules), rules)
+        return list(dict.fromkeys(next((d.resolve() for d in dirs if r in map(chief_run.read_rule, (d, d.resolve()))), r)
+                                  for r in rules))
+
+    def test_chief_may_read_the_workflows_and_the_emit_dir_of_a_linked_worktrees_git_common_dir(self):
+        repo = self.root / 'repo'
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=git_env())
+        subprocess.run(['git', '-C', str(repo), 'commit', '-q', '--allow-empty', '-m', 'init'], check=True,
+                       env=git_env())
+        linked = self.root / 'linked'
+        subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-q', str(linked)], check=True, env=git_env())
+        installed = self.root / '.claude' / 'workflows'   # HOME's user scope: a link into another agentrc checkout
+        installed.mkdir(parents=True)
+        elsewhere = self.root / 'other-agentrc' / 'workflows'
+        elsewhere.mkdir(parents=True)
+        (elsewhere / 'pr-babysit.js').write_text('')
+        try:
+            (installed / 'pr-babysit.js').symlink_to(elsewhere / 'pr-babysit.js')
+        except OSError:
+            self.skipTest('no symlinks here')
+        self.stream(init(), result())
+        self.assertEqual(self.run_it('--permission-mode', 'auto', worktree=linked).returncode, 0)
+        emit = repo / '.git' / 'agentrc-emit'
+        self.assertEqual(self.read_dirs(installed, elsewhere, emit),
+                         [installed.resolve(), elsewhere.resolve(), emit.resolve()])
+        self.assertFalse(emit.exists(), 'a rule needs no directory: facts.py makes it')
+
+    def test_no_rule_reaches_what_agentrcs_hooks_import(self):
+        installed = self.root / '.claude' / 'workflows'   # links into this checkout, as install.py makes them
+        installed.mkdir(parents=True)
+        try:
+            (installed / 'pr-babysit.js').symlink_to(SCRIPT.parents[3] / 'workflows' / 'pr-babysit.js')
+        except OSError:
+            self.skipTest('no symlinks here')
+        self.stream(init(), result())
+        self.assertEqual(self.run_it('--permission-mode', 'auto').returncode, 0)
+        dirs = self.read_dirs(installed, SCRIPT.parents[3] / 'workflows')
+        self.assertEqual(dirs, [installed.resolve(), (SCRIPT.parents[3] / 'workflows').resolve()])
+        for code in ('hooks', 'lib', 'skills'):   # the hooks import lib and skills' scripts by path
+            target = (SCRIPT.parents[3] / code).resolve()
+            self.assertFalse([d for d in dirs if d == target or d in target.parents], code)
+
+    def test_a_looping_workflow_link_adds_nothing_and_chief_still_starts(self):
+        installed = self.root / '.claude' / 'workflows'
+        installed.mkdir(parents=True)
+        try:
+            (installed / 'a.js').symlink_to(installed / 'b.js')
+            (installed / 'b.js').symlink_to(installed / 'a.js')
+        except OSError:
+            self.skipTest('no symlinks here')
+        self.stream(init(), result())
+        self.assertEqual(self.run_it('--permission-mode', 'auto').returncode, 0)
+        self.assertEqual(self.read_dirs(installed), [installed.resolve()])
+
+    def test_a_windows_drive_matches_in_posix_form(self):
+        spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
+        chief_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chief_run)
+        self.assertEqual(chief_run.read_rule('C:/Users/a/.claude/workflows'), 'Read(//c/Users/a/.claude/workflows/**)')
+        self.assertEqual(chief_run.read_rule('/home/a/repo/.git/agentrc-emit'), 'Read(//home/a/repo/.git/agentrc-emit/**)')
+
+    def test_a_rule_matches_its_path_literally(self):
+        spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
+        chief_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chief_run)
+        self.assertEqual(chief_run.read_rule('/home/a[1]/b*c (2)/d'), r'Read(//home/a\[1\]/b\*c (2)/d/**)')
+
+    @unittest.skipIf(os.name == 'nt', 'no `?` in a Windows path')
+    def test_a_question_mark_path_gets_no_rule(self):
+        spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
+        chief_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chief_run)
+        installed = self.root / 'agentrc' / 'workflows'
+        installed.mkdir(parents=True)
+        odd = self.root / 'odd?agentrc' / 'workflows'   # a `?` read_rule could only leave a wildcard
+        odd.mkdir(parents=True)
+        (odd / 'pr-babysit.js').write_text('')
+        (installed / 'pr-babysit.js').symlink_to(odd / 'pr-babysit.js')
+        for workflows, rules in ((installed, [chief_run.read_rule(os.path.abspath(installed))]), (odd, [])):
+            with mock.patch.dict(os.environ, {'AGENTRC_DIR': str(workflows.parent)}):
+                self.assertEqual(chief_run.chief_reads(self.worktree), rules, workflows)
+
+    @unittest.skipIf(os.name == 'nt', 'a Windows path is text, never undecodable bytes')
+    def test_a_non_utf8_repository_path_keeps_its_emit_rule(self):
+        spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
+        chief_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chief_run)
+        repo = Path(os.path.realpath(self.root)) / os.fsdecode(b'repo\xff')
+        try:
+            repo.mkdir()
+        except OSError:
+            self.skipTest('this filesystem refuses a non-UTF-8 name')
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=git_env())
+        with mock.patch.dict(os.environ, {'AGENTRC_DIR': str(self.root / 'no-agentrc')}):
+            self.assertEqual(chief_run.chief_reads(repo),
+                             [chief_run.read_rule(os.path.join(repo, '.git', 'agentrc-emit'))])
+
     def test_chief_runs_with_this_runs_credit_guard_tag(self):
         self.stream(init(), result())
         self.assertEqual(self.run_it(CREDIT_GUARD_TAG='the lead run').returncode, 0)
@@ -214,7 +320,9 @@ class ChiefRun(unittest.TestCase):
                 mock.patch.object(chief_run.threading.Thread, 'start', side_effect=RuntimeError('no thread')), \
                 self.assertRaises(RuntimeError), self.task.open('rb') as task:
             chief_run.launch(args, task)
-        self.assertIsNotNone(children[0].poll(), 'chief was stopped and reaped')
+        chief = [c for c in children if '--agent' in c.args]   # chief_reads' git probe goes through Popen too
+        self.assertEqual(len(chief), 1, [c.args for c in children])
+        self.assertIsNotNone(chief[0].poll(), 'chief was stopped and reaped')
 
     def guard_wait(self, name, tag, seen, **more):
         d = self.root / 'config' / 'credit-guard' / 'waits'
