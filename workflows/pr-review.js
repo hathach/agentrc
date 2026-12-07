@@ -224,10 +224,10 @@ if (prior.repo !== repo || prior.pr !== pr || prior.head !== head) {
 // A copy missing members must not read as nothing standing: an incremental or discussion run continues the review prepare pinned.
 // After a base merge an incremental scope starts at prepare's synthetic base, not at the last reviewed head it pinned.
 const lastHead = (check.pins || {}).priorHead ?? scopeBase
-// A row without its published text or repair record would restate the draft, or never raise a failed repair again;
-// heldThreads is printed whenever a review is on the ledger.
+// A row without its published text, repair record or resolvedByUs would restate the draft, or never raise a failed
+// repair or a thread our resolve closed again; heldThreads is printed whenever a review is on the ledger.
 const rowOk = (f) => f && typeof f.id === 'string' && (f.published === null || typeof f.published === 'string') &&
-  (f.repair === null || (f.repair && SHA.test(f.repair.head) && typeof f.repair.state === 'string' && typeof f.repair.resolved === 'boolean'))
+  typeof f.resolvedByUs === 'boolean' && (f.repair === null || (f.repair && SHA.test(f.repair.head) && typeof f.repair.state === 'string' && typeof f.repair.resolved === 'boolean'))
 if (!Number.isInteger(prior.reviews) || prior.reviews < 0 || !Array.isArray(prior.open) || !Array.isArray(prior.disputes) || !prior.open.every(rowOk) ||
   (prior.reviews > 0 && !Array.isArray(prior.heldThreads)) ||
   ((args.mode !== 'full' || recheckFrom) && (prior.reviews < 1 || (prior.last || {}).head !== (discussion ? head : recheckFrom || lastHead)))) {
@@ -552,13 +552,18 @@ const checked = items.length && written ? await agent(
 // A comment the check flags, lost, unchecked or off its format falls back to the finding's own words, never its
 // verification; its first line is then unverified, which holds auto-post when that line is all the body shows.
 const template = (severity, why) => `**${severity || 'finding'}**: ${why}`
-// A finding an auto-fix repair resolved (post.py --fixed) that the recheck finds still standing is raised again on a
-// new comment: its old thread is resolved, so nothing visible states it. A held thread (reopened since, or its
-// state unconfirmed) is not: the snapshot shows it open or the human settles it.
+// A finding the recheck finds still standing on a thread a resolve of ours closed is raised again on a new comment: its
+// old thread is resolved, so nothing visible states it. That resolve is an auto-fix repair's (post.py --fixed), or a
+// verified fix's as a pending review was posted that the human then deleted (ledger.py's resolvedByUs). A held thread
+// (reopened since, or its state unconfirmed) is not: the snapshot shows it open or the human settles it. One reopened
+// after the snapshot holds an auto post for the human (post.py's reopened_text).
 const repairedOf = (f) => (earlier[f.id] || {}).repair
+const repairClosed = (f) => (repairedOf(f) || {}).resolved
 const heldOf = (f) => (prior.heldThreads || []).some(h => h.findingId === f.id && h.commentId === (earlier[f.id] || {}).commentId)
-const reraised = carriedOut.filter((f, i) => rechecked[i] && ['open', 'upheld'].includes(f.status) && (repairedOf(f) || {}).resolved && !heldOf(f))
-const repairNote = (f) => `The repair in ${repairedOf(f).head.slice(0, 12)} did not fix this; its earlier thread was resolved.`
+const reraised = carriedOut.filter((f, i) => rechecked[i] && ['open', 'upheld'].includes(f.status) &&
+  (repairClosed(f) || (earlier[f.id] || {}).resolvedByUs) && !heldOf(f))
+const repairNote = (f) => repairClosed(f) ? `The repair in ${repairedOf(f).head.slice(0, 12)} did not fix this; its earlier thread was resolved.`
+  : 'An earlier recheck found this fixed and resolved its thread; it still stands.'
 // A comment the human edited is restated as they left it, the repair note below it. A regrade replaces its old grade
 // marker; a heading the human changed stays.
 const regraded = (f, text) => {
@@ -577,14 +582,15 @@ const comments = [...items.map((x, i) => {
     // Off the diff its first line drops the repair line and any qualification below, which no check weighs.
     firstLineUnchecked: true }
 })]
-// A due resolve whose reply is on the thread is only resolved once reconfirmed; one with no reply of ours there
-// (replied: false) gets the fix note, and the thread resolves once that is published.
-const settledAway = (i) => rechecked[i] && ['fixed', 'na', 'withdrawn'].includes(carriedOut[i].status)
-// A repair note of any state is the fix note: an unconfirmed one is reconciled, never noted twice.
-const noteDue = (f, i) => carriedOut[i].status === 'fixed' && !(f.resolveDue && f.resolveDue.replied) && !f.repair
-const fixedReplies = carried.filter((f, i) => noteDue(f, i) && Number.isInteger(f.commentId))
-  .map(f => ({ commentId: f.commentId, findingId: f.id, body: `Fixed in ${head.slice(0, 12)}.` }))
-const resolves = carried.filter((f, i) => f.resolveDue && f.resolveDue.replied && settledAway(i) && Number.isInteger(f.commentId))
+// post.py resolves our thread as it posts the draft, with no reply of ours: a finding this recheck verified fixed, and
+// a due resolve (ledger.py's resolve_due) whose reply of ours is on the thread, reconfirmed settled. A discussion's
+// draft is never posted (ledger.py save merges only its findings), so a finding it judges fixed stays due. A finding
+// this recheck withdraws with an answer (a conceded pushback) is left to that answer: a concession resolves its thread
+// only once the human submits it, never at post time while it is still private.
+const answered = (i) => (carriedOut[i].disputes || []).some(d => d.answer)
+const settledAway = (i) => rechecked[i] && ['fixed', 'na', 'withdrawn'].includes(carriedOut[i].status) && !answered(i)
+const resolves = carried.filter((f, i) => Number.isInteger(f.commentId) && settledAway(i) &&
+  (carriedOut[i].status === 'fixed' || (f.resolveDue && f.resolveDue.replied)))
   .map(f => ({ findingId: f.id, commentId: f.commentId }))
 
 const row = (cells) => `| ${cells.join(' | ')} |`
@@ -642,7 +648,7 @@ return {
   suppressed: suppressed.map(({ file, line, dimension, severity, why }) => ({ file, line, dimension, severity, why, reason: 'recheck-nit' })),
   ci, hil,
   heldThreads: prior.heldThreads || [],
-  draft: { event, body: lines.join('\n'), comments, replies: fixedReplies, resolves },
+  draft: { event, body: lines.join('\n'), comments, resolves },
 }
 
 // seal.fnv1a: 32-bit FNV-1a over code points.

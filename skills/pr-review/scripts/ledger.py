@@ -17,7 +17,8 @@ disputed: id, file, line, severity with its P0-P4 priority, the grading
 behind it, its claim and its comment as the human edited it (published, carried to a comment raising it again), the
 number of the defect it shares with other findings of that review, if any, and
 the repair note post.py --fixed put on its thread (repair: head, state,
-resolved), or null), ordered by
+resolved), or null, and resolvedByUs, true when a threads snapshot shows its thread resolved by a resolve of ours
+confirmed since it last stood (resolved_by_us())), ordered by
 severity, and the thread answers
 drafted and not yet published, each
 with the replies it answers (author,
@@ -25,13 +26,14 @@ excerpt, from the threads snapshot it was judged on, null once edited), the
 recheck's reason and
 the thread's link; --finding prints one finding's whole
 record from those reviews; --draft prints the newest review's saved draft as it
-would be posted (event, body, anchored inline comments, fix notes), with its
+would be posted (event, body, anchored inline comments, the threads it resolves), with its
 status and digest; --pending prints the newest review saved and not yet submitted
 or confirmed (pending, drafted or uncertain: head, status, event, digest) with all its
 findings as show lists them, or null, since show itself lists only reviews that
 reached the PR. With --threads, a threads.py snapshot, it also lists each
 settled finding whose thread is still open and due to be resolved (resolveDue,
-resolve_due()), and in heldThreads those it never resolves again by itself;
+resolve_due()), and in heldThreads those it never resolves again by itself, and each standing one whose resolved
+thread an unconfirmed resolve of ours may have closed;
 it marks inBody each finding the snapshot shows as a line of our review body,
 unedited, so a later review states it again only once that line is gone;
 --head adds the disputes on that head.
@@ -58,7 +60,8 @@ muted one whose group's text the human deleted, edited, dropped or contested, or
 existed, is held `unmapped`, and one in a review saved before `lead` existed is grouped only through a listed claim.
 
 The disputes join the threads.py snapshot to the findings whose inline comment our
-own verified review posted (commentId, recorded by post.py from its read-back):
+own verified review posted (commentId, recorded by post.py from its read-back), standing or
+due to be resolved (resolve_due(), whose resolve post.py sends only for the replies a recheck judged):
 on each such thread, the replies by anyone but us or a bot after our last
 verified answer there are pushback to judge (pushback()). A dispute's key is the ordered reply ids and body digests; a key
 already judged on this head is not listed again, and an edited reply is a new
@@ -80,8 +83,10 @@ next prints the run's next step after a prepare on --head (its facts file names 
 blocked; argv the exact command when the step is one (report's is the lock release), postMode auto, auto-defer or
 pending for a step that posts. It reads the ledger, the PR's live head and state, and the files the run has so far:
 --review-output (this phase's pr-review launch), --manifest (the auto-fix repair's --fixed manifest) and
---babysit-reading (launch_result.py's JSON line for pr-babysit's latest launch). A state the recipe does not settle is
-`blocked`, with why, never a guess. next_step() is the transition, pure, so one table test reads it whole.
+--babysit-reading (launch_result.py's JSON line for pr-babysit's latest launch). A post that stopped before its
+resolves (resolves_left), a recheck's too, is a post step again while the ledger holds its review pending (drafted) and
+the head is the one reviewed (stopped_post). A state the recipe does not settle is `blocked`, with why, never a guess.
+next_step() is the transition, pure, so one table test reads it whole.
 
 stdout ends with one JSON line; {"error": ...} and exit 2 when the ledger or
 the output cannot be read, or they disagree.
@@ -308,30 +313,88 @@ def viewer_of(snapshot):
     return viewer
 
 
+def mark_hold(m, t):
+    """Why our last resolve mark `m` (a receipts.resolved entry, or None) keeps its thread (`t`, as a snapshot shows it)
+    from any further resolve, or None: the resolve unconfirmed (sent), the thread reopened after we resolved it or saw it
+    resolved, or a hold post.py recorded (held: one of these, or a repair record's)."""
+    state = (m or {}).get('state')
+    return ('resolve unconfirmed' if state == 'sent' else
+            'reopened after it was resolved' if state in SETTLED and t and not t['resolved'] else
+            m['error'] if state == 'held' else None)
+
+
+def resolve_marks(led, skip=None):
+    """{(finding id, root comment id): our last resolve mark on that thread} over every publication but `skip`, in the
+    order they were made (seq: an answer publication on a review may resolve after a later review did), a review the
+    human deleted included: post.py resolves as it posts a review, and that resolve stands on GitHub whatever becomes
+    of the review. A later observed mark (the thread already resolved) never replaces a sent or resolved one, so the
+    resolve stays ours; any other later mark does, a deferred one making the resolve due again. A finding standing
+    again in a later review on the PR drops the marks of that review and those before it."""
+    found, stood = [], {}
+    for i, r in enumerate(led['reviews']):
+        found += [(i, m) for p in (r, *r.get('answerPublications', [])) if p is not skip
+                  for m in (p.get('receipts') or {}).get('resolved') or []]
+        if r['status'] in REACHED:
+            stood |= {f['id']: i for f in r.get('findings', []) if f['status'] in OPEN}
+    marks = {}
+    # A stable sort: marks made before seq existed keep ledger order, ahead of every later one.
+    for i, m in sorted(found, key=lambda x: x[1].get('seq', 0)):
+        k = (m['findingId'], m['commentId'])
+        if i > stood.get(k[0], -1) and (m['state'] != 'observed' or (marks.get(k) or {}).get('state') not in ('sent', 'resolved')):
+            marks[k] = m
+    return marks
+
+
+def next_seq(led):
+    """The seq of a resolve mark made now: one past every mark on the ledger."""
+    return 1 + max((m.get('seq', 0) for p, _ in publications(led) for m in (p.get('receipts') or {}).get('resolved') or []), default=0)
+
+
+def resolves_of(pub):
+    """(finding id, root comment id) of each thread a draft resolves as it is posted: the workflow's resolves, and in a
+    draft saved while reviews still drafted fix notes, each note's thread (draft.replies), its note never posted."""
+    d = pub['draft']
+    return list(dict.fromkeys((x['findingId'], x['commentId']) for x in [*d.get('resolves', []), *d.get('replies', [])]))
+
+
+def resolves_left(pub):
+    """resolves_of(pub) that no mark of its own settles yet: a post that died before them left them unsent."""
+    done = {(m['findingId'], m['commentId']) for m in (pub.get('receipts') or {}).get('resolved') or []}
+    return [x for x in resolves_of(pub) if x not in done]
+
+
+def resolved_by_us(led, snapshot):
+    """The last review's standing findings whose thread the snapshot shows resolved by a resolve of ours confirmed since
+    they last stood: a verified fix's, as a review the human then deleted was posted. Nothing visible on the PR states
+    them. One left sent may never have landed, the thread closed by someone else: it is not ours to raise again."""
+    rev, roots, marks = last(led), thread_roots(snapshot), resolve_marks(led)
+    return {f['id'] for f in (rev or {}).get('findings', []) if f['status'] in OPEN
+            and (roots.get(f.get('commentId')) or {}).get('resolved')
+            and (marks.get((f['id'], f.get('commentId'))) or {}).get('state') == 'resolved'}
+
+
 def resolve_due(led, snapshot):
     """({finding id: {replied}}, held) for the last review's settled findings whose thread the snapshot shows open.
-    Due: fixed, or closed by a reply of ours since the finding last stood (replied: a published reply that resolves,
-    or a fix note the human edited, still in the thread). Held, never resolved again by itself: one whose last resolve is unconfirmed
-    (sent), that someone reopened after it was resolved, or whose repair note was deleted or edited before its resolve."""
+    Due: fixed, or closed by a reply of ours since the finding last stood (replied: a published reply that resolves).
+    Held, never resolved again by itself: one whose last resolve mark (resolve_marks) holds it (mark_hold), or whose
+    repair note is unconfirmed, or was deleted or edited before its resolve. Held too, for the human to see: a standing
+    finding whose thread is resolved and whose last mark is sent, a resolve of ours that may have closed it unconfirmed,
+    so it is not raised again (resolved_by_us)."""
     rev = last(led)
     if not rev:
         return {}, []
     roots = thread_roots(snapshot)
-    replied, mark = {}, {}
+    replied, mark = {}, resolve_marks(led)
     for r in reached(led):
         for p in (r, *r.get('answerPublications', [])):
-            rec = p.get('receipts') or {}
-            for e in rec.get('staged') or []:
+            for e in (p.get('receipts') or {}).get('staged') or []:
                 live = e.get('replyId') in (roots.get(e['commentId']) or {}).get('commentIds', [])
-                if live and ((e['state'] == 'published' and e['resolve']) or (e['kind'] == 'fixnote' and e['state'] == 'edited')):
+                if live and e['state'] == 'published' and e['resolve']:
                     replied[e['findingId']] = True
-            for m in rec.get('resolved') or []:
-                mark[m['findingId']] = m['state']
         for f in r.get('findings', []):
             if f['status'] in OPEN:
                 # Standing again: what closed it earlier no longer does.
                 replied.pop(f['id'], None)
-                mark.pop(f['id'], None)
     due, held = {}, []
     fixes = repairs(led)
     bodies = {c['id']: c['body'] for c in snapshot.get('comments') or [] if c['kind'] == 'review'}
@@ -344,20 +407,21 @@ def resolve_due(led, snapshot):
         if why:
             held.append({'findingId': f['id'], 'commentId': f['commentId'], 'why': why})
             continue
+        m = mark.get((f['id'], f.get('commentId')))
+        if f['status'] in OPEN and t and t['resolved'] and (m or {}).get('state') == 'sent':
+            held.append({'findingId': f['id'], 'commentId': f['commentId'], 'why': 'resolve unconfirmed'})
+            continue
         if f['status'] in OPEN or not t or t['resolved']:
             continue
-        why = fix and note_hold(fix, bodies)
+        why = (fix and note_hold(fix, bodies)) or mark_hold(m, t)
         if why:
             held.append({'findingId': f['id'], 'commentId': f['commentId'], 'why': why})
-        elif mark.get(f['id']) in ('sent', 'resolved', 'observed'):
-            held.append({'findingId': f['id'], 'commentId': f['commentId'],
-                         'why': 'resolve unconfirmed' if mark[f['id']] == 'sent' else 'reopened after it was resolved'})
         elif replied.get(f['id']) or f['status'] == 'fixed':
             due[f['id']] = {'replied': bool(replied.get(f['id']))}
     return due, held
 
 
-def open_row(f, due, fixes=None):
+def open_row(f, due, fixes=None, ours=()):
     sev = level(f.get('severity'))
     fix = (fixes or {}).get((f['id'], f.get('commentId')))
     return {'id': f['id'], 'status': f['status'], 'file': f['file'], 'line': f['line'],
@@ -365,7 +429,8 @@ def open_row(f, due, fixes=None):
             'impact': f.get('impact'), 'severityReason': f.get('severityReason'),
             'why': f['why'], 'published': f.get('published'), 'commentId': f.get('commentId'), 'defect': f.get('defect'),
             'resolveDue': due.get(f['id']),
-            'repair': fix and {'head': fix['head'], 'state': fix['state'], 'resolved': fix['resolve'] in SETTLED}}
+            'repair': fix and {'head': fix['head'], 'state': fix['state'], 'resolved': fix['resolve'] in SETTLED},
+            'resolvedByUs': f['id'] in ours}
 
 
 def show(led, finding=None, draft=False, snapshot=None, pending=False):
@@ -392,6 +457,7 @@ def show(led, finding=None, draft=False, snapshot=None, pending=False):
     if not rev:
         return {'reviews': 0, 'last': None, 'open': []}
     due, held = resolve_due(led, snapshot) if snapshot else ({}, [])
+    ours = resolved_by_us(led, snapshot) if snapshot else set()
     fixes = repairs(led)
     shown = body_shown(led, snapshot) if snapshot else (lambda f: False)
     snapshots = {}
@@ -403,7 +469,7 @@ def show(led, finding=None, draft=False, snapshot=None, pending=False):
         'reviews': len(led['reviews']),
         'last': {k: rev.get(k) for k in ('head', 'mergeBase', 'mode', 'status', 'reviewedAt')} | {'event': rev['verdict']['event']},
         'answers': answers,
-        'open': sorted(({**open_row(f, due, fixes), **({'inBody': True} if shown(f) else {})}
+        'open': sorted(({**open_row(f, due, fixes, ours), **({'inBody': True} if shown(f) else {})}
                         for f in rev.get('findings', []) if f['status'] in OPEN or f['id'] in due), key=by_severity),
         **({'heldThreads': held} if snapshot else {}),
     }
@@ -525,10 +591,12 @@ def disputes(led, snapshot, head):
     by_id = {c['id']: c for c in snapshot.get('comments', [])}
     known = answered_ids(led)
     roots = thread_roots(snapshot)
+    # A settled finding whose resolve is due too: post.py resolves its thread only for the replies its recheck judged.
+    due = resolve_due(led, snapshot)[0]
     out = []
     for f in rev.get('findings', []):
         t = roots.get(f.get('commentId'))
-        if f['status'] not in OPEN or not t:
+        if (f['status'] not in OPEN and f['id'] not in due) or not t:
             continue
         thread = [by_id[i] for i in t['commentIds'] if i in by_id]
         replies = pushback(thread[1:], known, viewer)
@@ -644,7 +712,7 @@ def add_answers(review, head, answers, auto=False, output=None):
     """Append to `review` the publication of `answers` ((finding id, answer digest) pairs) to its findings;
     `auto` marks the one an auto-post run keeps with its send intent, `output` the discussion it came from."""
     pubs = review.setdefault('answerPublications', [])
-    draft = {'event': None, 'body': '', 'comments': [], 'replies': []}
+    draft = {'event': None, 'body': '', 'comments': []}
     draft['digest'] = digest({'head': head, 'answers': answers, 'n': len(pubs)})
     pubs.append({'head': head, 'answers': [list(a) for a in answers], 'status': 'pending',
                  'draft': draft, 'receipts': {}, 'reviewedAt': now(), **({'auto': True} if auto else {}),
@@ -742,13 +810,17 @@ def save(led, result, reason, output=None):
     except (KeyError, IndexError, TypeError):
         raise Unusable('a draft comment names no finding of the result')
     draft = anchor({**result['draft'], 'comments': comments}, result['mergeBase'], result['head'])
-    draft['digest'] = digest({k: draft[k] for k in ('event', 'body', 'comments', 'replies')})
+    draft['resolves'] = draft.get('resolves', [])
+    # The head's earlier reviews stand in the digest too, so a second review of a head whose draft repeats the first
+    # (a recheck that only resolves the same thread again) has a marker of its own, never found as the first.
+    n = sum(r['head'] == result['head'] for r in led['reviews'])
+    draft['digest'] = digest({**{k: draft[k] for k in ('event', 'body', 'comments', 'resolves')}, **({'n': n} if n else {})})
     review = {**result, 'findings': findings, 'draft': draft, 'status': 'pending', 'receipts': {},
               'reason': reason, 'reviewedAt': now(), **({'output': output} if output else {})}
     led['reviews'].append(review)
     return {'saved': True, 'head': result['head'], 'draftDigest': draft['digest'], 'event': draft['event'],
             'inline': len(draft['comments']), 'moved': len(result['draft']['comments']) - len(draft['comments']),
-            'replies': len(draft['replies']), 'findings': len(review['findings'])}
+            'resolves': len(draft['resolves']), 'findings': len(review['findings'])}
 
 
 # What the workflow never reads of show's answer; a carried row's impact and severityReason it would only echo back.
@@ -791,6 +863,13 @@ def post_outcome(pub):
     if pub['status'] == 'pending':
         return 'failed' if got else 'unposted'
     return 'handed over' if got.get('handedOver') else pub['status']
+
+
+def stopped_post(pub, live, head):
+    """Whether post.py, run again, makes the resolves a post of `pub` stopped before: while the ledger holds its review
+    pending (drafted) and the PR is on its head. One the human submitted or deleted since, post.py's sync settles and
+    reports (posted or declined), leaving the resolves to the next review."""
+    return pub['status'] == 'drafted' and live['head'] == head and bool(resolves_left(pub))
 
 
 def deferred_bundle(rev):
@@ -842,6 +921,8 @@ def next_step(led, facts, live, publish, cmd, review=None, manifest=None, readin
     if outcome == 'unposted':
         what = 'the discussion\'s answers' if same else 'the review'
         return step('post', f'{mode} post of {what} saved on {head}', cmd('post.py', '--expected-head', head, *POST_FLAGS[mode]), mode)
+    if got['pub'] and stopped_post(got['pub'], live, head):
+        return step('post', f'the {mode} post on {head} stopped before its resolves', cmd('post.py', '--expected-head', head, *POST_FLAGS[mode]), mode)
     if publish != 'auto-fix':
         return report(f'post: {outcome}')
     if same:
@@ -969,6 +1050,11 @@ def recheck_step(led, facts, live, cmd, report, review, reading, fixable_now):
     if got['step']:
         return got['step']
     outcome = post_outcome(got['pub']) if got['pub'] else 'nothing to publish'
+    if got['pub'] and stopped_post(got['pub'], live, head):
+        # A handed-over auto review reads publish 'draft' (post.py's hand_over), yet only post.py --auto reruns it.
+        mode = 'auto' if got['pub'].get('publish') == 'auto' or outcome == 'handed over' else 'pending'
+        return step('post', f'the recheck post, {mode}, on {head} stopped before its resolves',
+                    cmd('post.py', '--expected-head', head, *POST_FLAGS[mode]), mode)
     if outcome != 'unposted':
         return report(f'recheck post: {outcome}')
     if same:

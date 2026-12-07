@@ -23,7 +23,7 @@ python3 "$S/ledger.py" show --pr N [--finding ID | --draft | --pending | --threa
 python3 "$S/ledger.py" show --pr N --fixable --threads FILE --head SHA  # what an auto-fix repair may take from the review submitted on SHA, each with its claimDigest
 python3 "$S/ledger.py" save --pr N --output FILE [--reason TEXT]  # a finished launch's result, as a pending draft
 python3 "$S/ledger.py" next --pr N --head SHA --publish WORDS [--token T] [--review-output FILE] [--manifest FILE] [--babysit-reading FILE]  # §4: the run's next step
-python3 "$S/post.py" --pr N --expected-head SHA [--auto [--defer-answers]]  # a pending GitHub review; --auto: submit it; --defer-answers: keep its answers for a later plain run
+python3 "$S/post.py" --pr N --expected-head SHA [--auto [--defer-answers]]  # a pending GitHub review, and the resolves of threads its recheck found settled; --auto: submit it; --defer-answers: keep its answers for a later plain run
 python3 "$S/post.py" --pr N --expected-head SHA --fixed FILE [--launch ID]  # auto-fix: a fix note and a resolve on each repaired finding's thread
 python3 "$S/post.py" --pr N --sync                                # record what the human did on GitHub (prepare runs it)
 python3 "$S/result.py" --output FILE                              # a launch, condensed: counts, never bodies
@@ -127,21 +127,34 @@ repairs nothing, for `submittedWhy`.
 ## 3. Publishing
 
 Pending (the default): the draft becomes a pending review on the PR under the
-human's account: body, inline comments, fix notes and thread answers, no
-event. Only the human sees it until they submit it on GitHub, choosing the
-event (the proposed one is in chief's report); deleting a comment or reply
-first declines it. Creating it, and later resolving the threads whose reply
-the human submitted, is the standing grant in the user's instructions, and
-nothing is ever submitted for them.
+human's account: body, inline comments and thread answers, no event. Only the
+human sees it until they submit it on GitHub, choosing the event (the proposed
+one is in chief's report); deleting a comment or reply first declines it.
+Creating it, resolving as it does the threads whose fix its recheck verified,
+and later resolving the threads whose reply the human submitted, is the
+standing grant in the user's instructions, and nothing is ever
+submitted for them. A finding the recheck verified fixed gets no reply: as it
+creates the review, `post.py` resolves that finding's thread of ours, and the
+thread of a due resolve the recheck reconfirmed, whatever the human then does
+with the review, while the PR is open on the reviewed head, the thread is open,
+our comment reads as the recheck judged it and nobody pushed back since the
+replies it judged, the thread and the head read again just before each resolve;
+otherwise the resolve is deferred, due again on the next review (`post.py`'s
+docstring has the rules). A post that stops before its resolves, a recheck's
+too, is run again while its review is still pending (`ledger.py next`). Should
+the human delete that review, a finding it resolved stands again on the review
+before; if the next recheck still finds it standing, it is raised again on a
+new comment, as nothing visible states it any more.
 Auto-post, when the request names it: the review is submitted as `COMMENT` or
-`REQUEST_CHANGES`, never `APPROVE`, with fix notes and resolves on our own
-threads whose fix a recheck verified. It is the same pending review, submitted
-by `post.py` once its head and fix notes check out and no text is held (a body
+`REQUEST_CHANGES`, never `APPROVE`, with the same resolves of our own threads
+whose fix a recheck verified. It is the same pending review, submitted
+by `post.py` once its head checks out and no text is held (a body
 line whose first line no check verified, or a standing finding whose text on
 the PR no longer reads as the ledger holds it: edited or deleted since the
-prepare, in a review body edited since, or never placed); otherwise it is
-handed to the human as a pending review (`handedOver`, exit 1), its fix notes
-staged unless the head moved or an earlier run left it pending. Answers to
+prepare, in a review body edited since, or never placed, or a finding raised
+again whose earlier thread someone reopened since the recheck read it); otherwise it is
+handed to the human as a pending review (`handedOver`, exit 1), its resolves
+made all the same. Answers to
 pushback (a concession or a rebuttal) are never submitted: they go into a
 pending review for the human, under auto-fix only once the repair ends (§4
 step 6).
@@ -234,6 +247,7 @@ recipe does not settle, go to step 7 with their error or `why`.
       1 to 4 then run on the recheck's head, its hardware rows from runs on that head.
 7. Report the verdict and its reasons, the counts, coverage lost, the CI and
    HIL rows, the receipts, `post.py`'s `firstLineUnchecked`
+   and `resolved` (each thread it resolved, deferred, held or found resolved),
    and the result's `heldThreads`; never the draft's text. A recheck also
    reports its scope base and `suppressedNits`, the new nits it did not raise.
    Under auto-fix also the repair state,
@@ -263,14 +277,17 @@ event and submit, or delete the whole review. The next `prepare.py` records
 the outcome: a deleted comment drops its finding; an edited one stands, and
 its next recheck reads the text published, as it does for an inline comment
 edited or deleted after the review was submitted; a concession withdraws its finding
-only when submitted as drafted; the threads of published concessions and fix
-notes are resolved unless the head moved or someone replied since, in which
-case the next review rechecks them first (`post.py`'s docstring has the
-rules). `post.py` reports `uncertain` or `partial` when it cannot prove what landed:
+only when submitted as drafted; the threads of published concessions are
+resolved unless the head moved or someone replied since, in which case the next
+review rechecks them first (`post.py`'s docstring has the rules). The threads
+of findings found fixed were resolved when the review was created, whether the
+human submits or deletes it, except those `post.py`'s `resolved` names deferred,
+due again on the next review, or held. `post.py` reports `uncertain` or `partial` when it cannot prove what landed:
 it never sends again blind, and the next run looks for it; reconcile by hand
 what it names. A `handedOver` auto review is the human's pending review, with
 its reason; once they submit it, `post.py --pr N --expected-head SHA` publishes
-its answers; a new `auto-fix` request instead repairs from it first (§1). A thread in `heldThreads` is one we resolved and someone reopened,
+its answers; a new `auto-fix` request instead repairs from it first (§1). A thread in `heldThreads`, or `held` in
+`post.py`'s `resolved`, is one we resolved and someone reopened,
 whose resolve is unconfirmed, or whose repair note was deleted or edited before
 its resolve: it is never resolved again by itself, so name it for the human.
 
