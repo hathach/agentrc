@@ -32,7 +32,10 @@ python3 "$R" --out <new dir> --worktree <task worktree> --task-file <task.md> \
    `~/.claude`), which they would shadow (an `install.py --project` link to
    this checkout is no copy); the message names the fix. The
    skill's hook denies `Workflow` and `Agent` calls in such a worktree for
-   interactive sessions too. The `launcher: exit` line in `progress.log` is
+   interactive sessions too. In a git repository chief gets
+   `--add-dir <git common dir>/agentrc-emit`, pr-babysit's emit directories,
+   which a linked worktree's session could not load from otherwise.
+   The `launcher: exit` line in `progress.log` is
    the end of the run;
    `kill <launcher pid>` stops it early. On Windows,
    `taskkill /T /F /PID <pid>` on the `launcher: started pid` line's pid

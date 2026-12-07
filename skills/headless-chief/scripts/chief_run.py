@@ -64,6 +64,7 @@ RELAUNCH = [sys.executable, *sys.orig_argv[1:], '--_detached']   # this command 
 HELD = []   # the run.lock this launcher holds until it exits
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0   # a detached launcher's console children
 GUARD_WATCH = 30   # seconds between looks at the credit guard's waiting hooks
+EMIT_DIRS = 'agentrc-emit'   # pr-babysit facts.py emit_dir's parent, under the git common dir
 
 if os.name == 'nt':
     import msvcrt
@@ -175,23 +176,42 @@ def running_chiefs(worktree):
     return pids
 
 
+def git_path(worktree, *what):
+    """`git rev-parse --path-format=absolute <what>` in the worktree as a Path; None without git or a repository."""
+    if (git := on_path('git', ('.exe',))) is None:
+        return None
+    try:
+        got = subprocess.run([git, '-C', str(worktree), 'rev-parse', '--path-format=absolute', *what],
+                             capture_output=True, encoding='utf-8', creationflags=NO_WINDOW,
+                             env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')})
+    except OSError:
+        return None
+    return None if got.returncode else Path(got.stdout.strip())
+
+
+def added_dirs(worktree):
+    """chief's `--add-dir` arguments: pr-babysit's emit directories (facts.py emit_dir) are under the git common dir,
+    outside a linked worktree, and a session's Workflow tool loads no module from outside the directories it was
+    given; none outside a repository."""
+    if (common := git_path(worktree, '--git-common-dir')) is None:
+        return []
+    emit = common / EMIT_DIRS
+    try:
+        emit.mkdir(exist_ok=True)
+    except OSError:
+        return []   # facts.py emit-dir fails the same way and says so
+    return ['--add-dir', str(emit)]
+
+
 def lock_held(worktree, keep, wait=0.0):
     """Windows, where another process's cwd cannot be read: why the launch is refused when another launcher holds
     the worktree's `<git-path chief>/run.lock` or it cannot be taken, else None after taking it, kept until release()
     when keep. It sees only chiefs chief_run starts, not interactive ones; elsewhere, and outside a repository, None."""
     if os.name != 'nt':
         return None
-    if (git := on_path('git', ('.exe',))) is None:
-        return None   # as for git failing: no repository to hold the lock in
-    try:
-        got = subprocess.run([git, '-C', str(worktree), 'rev-parse', '--path-format=absolute', '--git-path', 'chief'],
-                             capture_output=True, encoding='utf-8', creationflags=NO_WINDOW,
-                             env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')})
-    except OSError:
+    if (chief := git_path(worktree, '--git-path', 'chief')) is None:
         return None
-    if got.returncode:
-        return None
-    path = Path(got.stdout.strip()) / 'run.lock'
+    path = chief / 'run.lock'
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         f, deadline = path.open('ab'), time.monotonic() + wait
@@ -510,6 +530,7 @@ def launch(a, task):
     cmd = [claude, '-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose']
     if a.permission_mode:
         cmd += ['--permission-mode', a.permission_mode]
+    cmd += added_dirs(a.worktree)
 
     progress = Progress(a.out / 'progress.log')
     a.accounting.progress = progress

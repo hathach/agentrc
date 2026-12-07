@@ -192,6 +192,21 @@ class ChiefRun(unittest.TestCase):
         self.assertFalse(lead.keys() & env.keys(), 'none of the lead session\'s identity reaches chief')
         self.assertEqual(env['CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'], '0')
 
+    def test_chief_in_a_linked_worktree_gets_the_emit_directories_added(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        main, linked = self.root / 'main', self.root / 'linked'
+        git = lambda *a: subprocess.run(['git', '-C', str(main), '-c', 'user.name=t', '-c', 'user.email=t@t', *a],
+                                        check=True, env=env, capture_output=True)
+        subprocess.run(['git', 'init', '-q', str(main)], check=True, env=env)
+        git('commit', '-q', '--allow-empty', '-m', 'x')
+        git('worktree', 'add', '-q', str(linked))
+        self.stream(init(), result())
+        self.assertEqual(self.run_it(worktree=linked).returncode, 0)
+        emit = (main / '.git' / 'agentrc-emit').resolve()
+        argv = json.loads((self.fake / 'argv.json').read_text())
+        self.assertEqual(argv[argv.index('--add-dir'):], ['--add-dir', str(emit)])
+        self.assertTrue(emit.is_dir(), 'made before claude starts')
+
     def test_chief_runs_with_this_runs_credit_guard_tag(self):
         self.stream(init(), result())
         self.assertEqual(self.run_it(CREDIT_GUARD_TAG='the lead run').returncode, 0)
