@@ -497,7 +497,7 @@ class Tracker:
             self._pend(esp.pending_entries(uid))
 
     def note_record(self, uid):
-        """An interrupt carrying no Operation, one landing after the provider listed it and before it returned: what
+        """An exception carrying no Operation, one raised after the provider listed it and before it returned: what
         probe `uid`'s pending record lists not proven ended (pending_refusal) stops the board, pending here."""
         esp = A.esp()
         if why := esp.pending_refusal(uid):
@@ -587,7 +587,7 @@ def esp_guard(uid, tracker):
 
 def esp_session(tracker, uid, label, call):
     """call()'s openocd_esp Operation on probe `uid` and '', or why it failed. The Operation, returned or carried by
-    what call() raised, is noted (Tracker.note_op), an interrupt carrying none takes the probe's pending record
+    what call() raised, is noted (Tracker.note_op), any exception carrying none takes the probe's pending record
     (Tracker.note_record), and an interrupt propagates unchanged; what it leaves not proven ended stops the board
     (Unclean) before anything else runs. SIGINT and SIGTERM reach call() and are held from its
     return (or raise) until the Operation is noted (hil_process.InterruptHold)."""
@@ -601,7 +601,7 @@ def esp_session(tracker, uid, label, call):
                 hold.deferring = True   # an attribute store, no interrupt check: deferred from here
                 if (failed := getattr(e, 'operation', None)) is not None:
                     tracker.note_op(failed, uid)
-                elif not isinstance(e, Exception):
+                else:
                     tracker.note_record(uid)
                 raise
         except (ValueError, RuntimeError) as e:

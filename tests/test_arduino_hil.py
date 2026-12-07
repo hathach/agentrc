@@ -993,6 +993,19 @@ class OpenocdEsp(Base):
         self.esp.flash_openocd_esp.assert_not_called()
         self.assertEqual((self.tracker.pending, self.tracker.receipts), ([{'receipt': tracked}], [tracked]))
 
+    def test_an_error_carrying_no_operation_takes_the_record(self):
+        """CodeRabbit 4831234490: an OSError raised after the provider listed its child (read_security's temporary
+        directory cleanup) carries no Operation: the probe's pending record stands for it."""
+        tracked = {'token': 't', 'supervisor': 1, 'lock': '/l', 'record': '/r'}
+        self.left(receipts=[tracked])
+        self.esp.pending_refusal.side_effect = ['', 'USJ 7C:DF: 1 operation not proven ended']
+        self.esp.read_security.side_effect = OSError('rmdir hil_security_x')
+        with self.assertRaises(OSError):
+            self.flash()
+        self.esp.flash_openocd_esp.assert_not_called()
+        self.assertEqual((self.tracker.unclean, self.tracker.pending),
+                         ('USJ 7C:DF: 1 operation not proven ended', [{'receipt': tracked}]))
+
     def test_a_merge_left_pending_starts_no_provider_operation(self):
         def merge(*a, **kw):
             self.tracker.unclean = 'esptool: cleanup pending'
