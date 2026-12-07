@@ -1792,13 +1792,16 @@ class PendingRecord(unittest.TestCase):
         oe.pending(SERIAL).add([{'receipt': '/w/a/receipt.json', 'uid': me}, {'receipt': '/w/b/receipt.json'},
                                 {'receipt': '/w/c/receipt.json', 'uid': True}])
         denied = mock.patch.object(oe.receipt_state, 'open', side_effect=PermissionError(13, 'Permission denied'), create=True)
-        with denied:
+        named = mock.patch.object(oe.pwd, 'getpwuid', return_value=types.SimpleNamespace(pw_name='tester'))
+        with denied, named:
             why = oe.pending_refusal(SERIAL)
             rc, result = self.cli()
         self.assertIn(f'receipt /w/a/receipt.json (unreadable by uid {me}: permission denied)', why)
         self.assertIn(f'receipt /w/c/receipt.json (unreadable by uid {me}: permission denied)', why)
-        self.assertIn(f'`hil_openocd_esp.py pending --serial {SERIAL}` run as an unknown user or uid {me} (', why,
-                      'b names no uid and c a bool: both an unknown user')
+        self.assertIn(f'`hil_openocd_esp.py pending --serial {SERIAL}` run as an unknown user or uid {me} (tester),',
+                      why, 'b names no uid and c a bool: both an unknown user')
+        with mock.patch.object(oe.pwd, 'getpwuid', side_effect=KeyError(me)):
+            self.assertEqual(oe._lister({'uid': me}), f'uid {me}', 'a uid with no passwd entry still names the uid')
         self.assertEqual(len(oe.pending(SERIAL).read()), 3, 'kept: an unreadable receipt proves no end')
         self.assertEqual((rc, result['outcome']), (1, 'refused'))
         self.assertIn('permission denied', result['sessions'][2]['describe'])
