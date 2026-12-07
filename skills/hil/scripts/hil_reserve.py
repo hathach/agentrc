@@ -246,10 +246,8 @@ def load_rosters(paths):
     {digits without leading zeros: identity}, 'ports': {port uid: {locks}}}. Each entry is resolved
     through agentrc's board registry (hil_boards), so its probe serial is an identity too, and a
     registered board's lock is the registry's. A DUT uid, any image's `uids` serial included, under
-    two lock names is a conflict; any other identity may serve several. A `jlink` flasher's all-digit
-    uid also matches its J-Link's zero-padded serial (`jlink`); another identity equal to it but for
-    that padding is a conflict. An `openocd_esp` flasher on an FTDI route whose uid is a `port:` uid
-    names a serial-less adapter (`ports`), never a serial; on any other route that uid is refused."""
+    two lock names is a conflict; any other identity may serve several. `jlink` and `ports` carry the
+    module docstring's J-Link padding and `port:` uid rules."""
     locks, ids, duts, raw_of, jlinks, ports = set(), {}, {}, {}, set(), {}
     for path in paths:
         try:
@@ -294,15 +292,10 @@ def load_rosters(paths):
                 ids.setdefault(i, set()).add(lock)
             if flasher.get('name') == 'jlink' and isinstance(flasher.get('uid'), str) and flasher['uid'].strip():
                 jlinks.add(identity(flasher['uid']))
-    padded = {}
-    for j in sorted(jlinks):
-        if not (j.isdigit() and j.lstrip('0')):
-            continue
-        for i in sorted(ids):
-            if i != j and uo.jlink_serial_match(j, i) == 'padded':
-                raise Refused(f'identities {raw_of[j]!r} and {raw_of[i]!r} are one J-Link serial '
-                              '(zero padding)')
-        padded[j.lstrip('0')] = j
+    padded = {number: j for j in sorted(jlinks) if (number := uo.jlink_number(j))}
+    for i in sorted(ids):
+        if (j := padded.get(uo.jlink_number(i))) and i != j:
+            raise Refused(f'identities {raw_of[j]!r} and {raw_of[i]!r} are one J-Link serial (zero padding)')
     return {'locks': sorted(locks), 'identities': ids, 'jlink': padded, 'ports': ports}
 
 
@@ -345,20 +338,13 @@ def _read_node(d, name, deadline, cached):
     ident = identity(serial) if serial else identity(udev) if udev else None
     serialless = False
     if not ident and (vid, pid) in route_mod.FTDI_VID_PIDS:
-        serialless = route_mod.no_serial_string(d)      # no serial attribute and a cached iSerialNumber 0
+        serialless = route_mod.no_serial_string(d)
         if time.monotonic() > deadline:
             raise OverBudget('coverage check over budget: subtree uninspectable')
-        if serialless and _enumeration(d) != ino:
+        if serialless and uo.enumeration_id(d) != ino:
             raise Refused(f'{name}: re-enumerated while inspected')
     return {'serial': serial, 'udev': udev, 'identity': ident or None, 'cls': cls, 'vid': vid, 'pid': pid,
             'serialless': serialless, 'ino': ino}
-
-
-def _enumeration(d):
-    try:
-        return os.stat(d + '/').st_ino
-    except OSError:
-        return None
 
 
 def _port_any(nodes, rosters, deadline):
@@ -376,7 +362,7 @@ def _port_any(nodes, rosters, deadline):
         raise OverBudget('coverage check over budget: subtree uninspectable')
     if busport is None:
         return None, why
-    if busport in nodes and _enumeration(os.path.join(uo.SYS_USB_DEVICES, busport)) != nodes[busport]['ino']:
+    if busport in nodes and uo.enumeration_id(os.path.join(uo.SYS_USB_DEVICES, busport)) != nodes[busport]['ino']:
         raise Refused(f'{busport}: re-enumerated while inspected')
     return busport, ''
 
@@ -397,8 +383,8 @@ def _port_cover(name, ports, port_any):
 
 
 def walk(busport, rosters, deadline, cached=True, scope='root'):
-    """The subtree `top(busport, scope)` heads: {name: {serial, udev, identity, cls, vid, ino,
-    covered, why}}, judged against load_rosters' `rosters`. `serial` is the sysfs read; `udev` its
+    """The subtree `top(busport, scope)` heads: {name: _read_node's fields plus covered and why},
+    judged against load_rosters' `rosters`. `serial` is the sysfs read; `udev` its
     record, consulted only when sysfs did not answer and `cached` allows it (admission, never
     restoration). Raises Refused on a budget overrun; the target itself must be present."""
     root = top(busport, scope)
@@ -417,17 +403,12 @@ def walk(busport, rosters, deadline, cached=True, scope='root'):
 
 
 def _jlink_number(n):
-    """A J-Link node's serial as a number (its digits without leading zeros), or None."""
-    sn = n['identity']
-    return sn.lstrip('0') if n.get('vid') == JLINK_VID and sn and sn.isdigit() and sn.lstrip('0') else None
+    return uo.jlink_number(n['identity']) if n['vid'] == JLINK_VID and n['identity'] else None
 
 
-def _judge(nodes, rosters, port_any=(None, '')):
+def _judge(nodes, rosters, port_any):
     """Sets each port node's `covered` (the locks or 'hub' explaining it, None when nothing
-    does) and `why`; a node already judged (a root hub) is left as it is. A J-Link whose serial is a
-    roster J-Link's but for zero padding is covered by it, unless another node in the walk shows that
-    number spelled differently. A serial-less FTDI adapter is covered by a roster port uid naming it
-    (_port_cover; `port_any` is _port_any's)."""
+    does) and `why`; a node already judged (a root hub) is left as it is. `port_any` is _port_any's."""
     identities, padded = rosters['identities'], rosters['jlink']
     spellings = {}
     for n in nodes.values():

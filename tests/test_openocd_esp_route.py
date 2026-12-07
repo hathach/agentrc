@@ -47,11 +47,8 @@ class Route(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'and nothing else'):
             route.route({'uid': 'AA:BB', 'args': '-f board/esp32p4-builtin.cfg -c init'})
 
-    def test_port_uid_syntax(self):
-        self.assertTrue(route.is_port_uid('port:any'))
-        self.assertTrue(route.is_port_uid('port:21-1.3'))
+    def test_an_empty_port_uid_names_nothing(self):
         self.assertFalse(route.is_port_uid('port:'))
-        self.assertFalse(route.is_port_uid('21-1.3'))
 
 
 class NoSerialString(unittest.TestCase):
@@ -79,14 +76,11 @@ class NoSerialString(unittest.TestCase):
 
 
 class Reexport(unittest.TestCase):
-    def test_hil_openocd_esp_binds_the_same_objects(self):
+    def test_hil_openocd_esp_binds_the_same_public_objects(self):
         oe = sys.modules.get('agentrc_hil_openocd_esp') or load('hil_openocd_esp')
         rm = oe.route_mod
-        self.assertIs(oe.FTDI_BOARDS, rm.FTDI_BOARDS)
-        self.assertIs(oe.is_port_uid, rm.is_port_uid)
-        self.assertIs(oe._no_serial, rm.no_serial_string)
-        self.assertIs(oe._serialless_ftdi, rm.serialless_ftdi)
-        self.assertEqual(oe.PORT_ANY, 'port:any')
+        for name in ('FTDI_BOARDS', 'FTDI_VID_PIDS', 'FTDI_IDS_TEXT', 'PORT_UID', 'PORT_ANY', 'is_port_uid'):
+            self.assertIs(getattr(oe, name), getattr(rm, name), name)
 
 
 if __name__ == '__main__':

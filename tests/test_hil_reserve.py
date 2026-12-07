@@ -262,6 +262,12 @@ class Fixture(unittest.TestCase):
     def rosters(self):
         return ['--roster', str(TINYUSB), '--roster', str(TINYUF2)]
 
+    def roster(self, *boards):
+        """load_rosters of one roster file holding `boards`."""
+        roster = Path(self.td.name) / 'r.json'
+        roster.write_text(json.dumps({'boards': list(boards)}))
+        return hr.load_rosters([str(roster)])
+
     def fork_main(self, *args, action='ok', patch=None):
         """hil_reserve.main in a forked child; `patch(hr)` runs in the child first."""
         r, w = os.pipe()
@@ -459,13 +465,8 @@ class Rosters(Fixture):
                                'identities': {'fw-a': lock, 'fw-b': lock, probe.lower(): lock}, 'jlink': jlink,
                                'ports': {}})
 
-    def jlink_roster(self, *boards):
-        roster = Path(self.td.name) / 'j.json'
-        roster.write_text(json.dumps({'boards': list(boards)}))
-        return hr.load_rosters([str(roster)])
-
     def test_a_jlink_probe_covers_its_zero_padded_serial(self):
-        got = self.jlink_roster({'name': 'nrf', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '123456789'}})
+        got = self.roster({'name': 'nrf', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '123456789'}})
         self.assertEqual(got['jlink'], {'123456789': '123456789'})
         self.dev('3-1.4', serial='000123456789', vid='1366')
         self.dev('3-1.5', vid='1366', udev='000123456789')      # udev's record, admission only
@@ -474,19 +475,19 @@ class Rosters(Fixture):
         self.assertEqual(nodes['3-1.4']['identity'], '000123456789')   # the observed spelling is kept
 
     def test_padding_is_a_jlinks_only(self):
-        got = self.jlink_roster({'name': 'nrf', 'uid': '222333444', 'flasher': {'name': 'jlink', 'uid': 'P1'}},
+        got = self.roster({'name': 'nrf', 'uid': '222333444', 'flasher': {'name': 'jlink', 'uid': 'P1'}},
                                 {'name': 'st', 'uid': 'X', 'flasher': {'name': 'stlink', 'uid': '777000111'}})
         self.assertEqual(got['jlink'], {})                      # a DUT uid, an ST-Link: exact only
         self.dev('3-1.4', serial='000222333444', vid='1366')
         self.dev('3-1.5', serial='000777000111', vid='0483')
         nodes = hr.walk('3-1.4', got, time.monotonic() + 5)
         self.assertEqual((nodes['3-1.4']['covered'], nodes['3-1.5']['covered']), (None, None))
-        got = self.jlink_roster({'name': 'nrf', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '222333444'}})
+        got = self.roster({'name': 'nrf', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '222333444'}})
         self.dev('3-1.4', serial='000222333444', vid='0403')     # not SEGGER's
         self.assertIn('matches no roster identity', hr.walk('3-1.4', got, time.monotonic() + 5)['3-1.4']['why'])
 
     def test_zeros_alone_never_match_by_padding(self):
-        got = self.jlink_roster({'name': 'z', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '000'}})
+        got = self.roster({'name': 'z', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '000'}})
         self.assertEqual(got['jlink'], {})
         self.dev('3-1.4', serial='000000000000', vid='1366')
         self.assertIsNone(hr.walk('3-1.4', got, time.monotonic() + 5)['3-1.4']['covered'])
@@ -495,15 +496,15 @@ class Rosters(Fixture):
         for other in ({'name': 'b', 'uid': 'FW-B', 'flasher': {'name': 'jlink', 'uid': '000222333444'}},
                       {'name': 'b', 'uid': '0222333444', 'flasher': {'name': 'esptool', 'uid': 'PB'}}):
             with self.subTest(other=other), self.assertRaisesRegex(hr.Refused, 'one J-Link serial'):
-                self.jlink_roster({'name': 'a', 'uid': 'FW-A', 'flasher': {'name': 'jlink', 'uid': '222333444'}},
+                self.roster({'name': 'a', 'uid': 'FW-A', 'flasher': {'name': 'jlink', 'uid': '222333444'}},
                                   other)
         # two DUT uids differing only by leading zeros are no J-Link's: no padding rule between them
-        got = self.jlink_roster({'name': 'a', 'uid': '0042', 'flasher': {'name': 'esptool', 'uid': 'PA'}},
+        got = self.roster({'name': 'a', 'uid': '0042', 'flasher': {'name': 'esptool', 'uid': 'PA'}},
                                 {'name': 'b', 'uid': '42', 'flasher': {'name': 'esptool', 'uid': 'PB'}})
         self.assertEqual(got['jlink'], {})
 
     def test_one_number_spelled_two_ways_in_the_walk_is_refused(self):
-        got = self.jlink_roster({'name': 'nrf', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '123456789'}})
+        got = self.roster({'name': 'nrf', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '123456789'}})
         for first, second in (('123456789', '000123456789'), ('000123456789', '0123456789')):
             with self.subTest(pair=(first, second)):
                 self.dev('3-1.4', serial=first, vid='1366')
@@ -617,11 +618,6 @@ KALUGA = {'name': 'espressif_kaluga_1', 'uid': '7CDFA100A60A',
 
 class Ports(Fixture):
     """A serial-less FTDI adapter (an FT2232 without its EEPROM, the Kaluga's) named by a `port:` uid."""
-
-    def roster(self, *boards):
-        roster = Path(self.td.name) / 'p.json'
-        roster.write_text(json.dumps({'boards': list(boards)}))
-        return hr.load_rosters([str(roster)])
 
     def ftdi(self, name, iserial=0, serial=None, pid='6010'):
         self.dev(name, serial=serial, vid='0403', pid=pid, iserial=iserial)

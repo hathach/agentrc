@@ -130,7 +130,6 @@ CLEANUP_TIMEOUT = 30                 # seconds for the reviewed end: reset run, 
 BOOT_SETTLE = 1.0
 
 _PATH_RE = re.compile(r'/[A-Za-z0-9_./+-]*')    # a path that reaches a Tcl command unquoted
-_CHIP = route_mod.CHIP
 
 
 def refusal(*, retains_lock=False) -> str:
@@ -526,12 +525,10 @@ def admit(flasher: dict) -> tuple:
     return route_mod.route(flasher)
 
 
-_ftdi_route = route_mod.is_ftdi_route
-
 
 def is_ftdi(flasher: dict) -> bool:
     """Whether an admitted flasher's route is an FTDI JTAG adapter (FTDI_BOARDS), not a USJ."""
-    return _ftdi_route(admit(flasher)[1])
+    return route_mod.is_ftdi_route(admit(flasher)[1])
 
 
 def find_openocd(openocd: str | None = None) -> dict:
@@ -591,7 +588,7 @@ def check_cfgs(chip: str, cfgs: list, scripts: str) -> None:
     """The route's cfgs exist in the verified scripts, the chip has a USJ board cfg there, and
     that board cfg only sources the USJ interface and the chip's target (no selector, no init);
     an FTDI route's as _check_ftdi_cfgs says."""
-    if _ftdi_route(cfgs):
+    if route_mod.is_ftdi_route(cfgs):
         return _check_ftdi_cfgs(cfgs[0], scripts)
     board = os.path.join(scripts, 'board', f'{chip}-builtin.cfg')
     try:
@@ -620,8 +617,6 @@ def _not_a_usj(d) -> bool:
     product = usb_observe.read_sysfs(os.path.join(d, 'product'))
     return product is not None and product != USJ_PRODUCT
 
-
-_no_serial = route_mod.no_serial_string
 
 
 def _walk(serial: str, ids, ruled_out, what: str) -> list:
@@ -665,7 +660,7 @@ def _usj_walk(serial: str) -> list:
 
 
 def _ftdi_walk(serial: str) -> list:
-    return _walk(serial, FTDI_VID_PIDS, _no_serial, 'FTDI')
+    return _walk(serial, FTDI_VID_PIDS, route_mod.no_serial_string, 'FTDI')
 
 
 def _stable(walk, serial: str, what: str) -> tuple:
@@ -724,14 +719,13 @@ def usj_node(serial: str) -> str:
 
 
 PORT_UID, PORT_ANY, is_port_uid = route_mod.PORT_UID, route_mod.PORT_ANY, route_mod.is_port_uid
-_serialless_ftdi = route_mod.serialless_ftdi
 
 
 def _ftdi_port(uid: str) -> tuple:
     """(busport, bus, dev, enumeration) once the device at `uid`'s bus-port, or PORT_ANY's, is an
     FTDI JTAG adapter without a serial string, all read within one enumeration: an adapter with a
     serial is named by it, never by its port."""
-    busport = _location(uid, _serialless_ftdi() if uid == PORT_ANY else uid[len(PORT_UID):], 'FTDI')
+    busport = _location(uid, route_mod.serialless_ftdi() if uid == PORT_ANY else uid[len(PORT_UID):], 'FTDI')
     d = os.path.join(usb_observe.SYS_USB_DEVICES, busport)
     ino = usb_observe.enumeration_id(d)
     try:
@@ -741,7 +735,7 @@ def _ftdi_port(uid: str) -> tuple:
         ids = None
     if ino is None or ids not in FTDI_VID_PIDS:
         raise RuntimeError(f'FTDI {uid}: no {FTDI_IDS_TEXT} there (found {ids})')
-    no_serial = _no_serial(d)
+    no_serial = route_mod.no_serial_string(d)
     if usb_observe.enumeration_id(d) != ino:
         raise RuntimeError(f'FTDI {uid}: re-enumerated during resolution')
     if not no_serial:
@@ -1140,7 +1134,7 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
     if port_id is not None:
         location = port_id[0]
     else:
-        location = ftdi_location(flasher['uid']) if _ftdi_route(cfgs) else usj_location(flasher['uid'])
+        location = ftdi_location(flasher['uid']) if route_mod.is_ftdi_route(cfgs) else usj_location(flasher['uid'])
     out = tempfile.mkdtemp(prefix='hil_openocd_esp_', dir=workdir)
     port, token = esp_session.free_ports(1)[0], secrets.token_hex(8)
     s = Session(server_argv(tool, cfgs, location, flasher['uid'], tcl_port=port, token=token,
@@ -1642,7 +1636,7 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
     writes nothing unless admit_security admits that evidence, recorded as `session['security']`."""
     _admit_session(retains_lock)
     chip, cfgs = admit(flasher)
-    ftdi = _ftdi_route(cfgs)
+    ftdi = route_mod.is_ftdi_route(cfgs)
     if ftdi:
         if security is not None:
             raise ValueError(f'FTDI route {flasher.get("uid")!r} takes no security: it reads the eFuses itself')
