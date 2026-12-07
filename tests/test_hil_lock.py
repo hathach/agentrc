@@ -4133,6 +4133,22 @@ class Pending(LockDir):
             self.mark.clear(lambda e: False, note='reviewed')
         self.assertEqual(events, ['file', 'dir', f'unlink {self.file().name}'])
 
+    def test_a_bounded_wait_on_a_held_mutex_times_out_and_keeps_the_record(self):
+        a = self.sessions('a')[0]
+        self.mark.add([a])
+        before = self.file().read_bytes()
+        with open(self.file('.mutex'), 'r+') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            for call in (lambda: self.mark.read(wait=0.2), lambda: self.mark.withdraw(a['receipt'], wait=0)):
+                t0 = time.monotonic()
+                with self.assertRaisesRegex(TimeoutError, r'\.mutex held past'):
+                    call()
+                self.assertLess(time.monotonic() - t0, 2)
+        self.assertEqual(self.file().read_bytes(), before)
+        self.assertEqual(self.mark.read(wait=0), [a])
+        self.assertEqual(self.mark.withdraw(a['receipt'], wait=0.2), [])
+        self.assertFalse(self.file().exists())
+
     def test_a_malformed_session_is_refused_before_anything_is_touched(self):
         for sessions in ([{'pid': 1}], [{'receipt': 3}], ['x']):
             with self.subTest(sessions=sessions), self.assertRaises(ValueError):

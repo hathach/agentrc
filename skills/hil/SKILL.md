@@ -430,14 +430,19 @@ recovery stay the contract's. Linux only.
   Operation, and the process keeps the entry, refusing that serial until a
   later access lists it. A session is listed before its server is spawned
   (write-ahead), so a SIGKILL anywhere after leaves it refusing; one that never
-  spawned withdraws its entry (`PendingSessions.withdraw`), and one that ended
-  clears it. The default security read lists its run_tracked state dir the
+  spawned withdraws its entry (`PendingSessions.withdraw`), and so does one
+  that ended once its final receipt proves it, beside entries it did not list (a
+  record that cannot change keeps it, named in `session['withdrawError']`).
+  The default security read lists its run_tracked state dir the
   same way (a `trackedDir` entry), ended once its owner no longer holds the
   marker lock it took before listing it (`aheadLock`, so the dir still empty
   before the child starts is not done; one that is not a regular
   `ahead_<hex>.lock` file in that dir keeps it refusing) and `recheck_dir` finds every
   operation there done (checked without tidying, so a receipt listed apart
   keeps its files), and withdrawn once the child's own receipt is listed. Each refusal names what ends it, by kind.
+  A session receipt this user cannot read (another user's run dir) proves
+  nothing and refuses; the refusal says so and names who listed it (the entry's
+  `uid`, diagnostic only), who rechecks it with `pending` or ends it with `end`.
   On a shared host that clear runs only as the user who owns the state dir and
   the pending record: another user's state dir never rechecks `done`, so run
   `hil_openocd_esp.py pending --serial <usj>` as that owner, or else follow the
@@ -481,7 +486,10 @@ recovery stay the contract's. Linux only.
   is refused before 'init' and touches nothing: `end` then shuts the server
   down alone, leaves the target as the session left it (`targetReset: false`)
   and exits 0. Exit 0 closes the receipt with the results and keeps it, and a
-  rerun on it exits 0 again; anything else (refusal, failure, timeout,
+  rerun on it exits 0 again; either withdraws its entry from the probe's pending
+  record (`withdrawn`, with `withdrawError` when it could not: a receipt from
+  before receipts named their serial, or a record that cannot change);
+  anything else (refusal, failure, timeout,
   interrupt) exits 1 with the receipt open (2: bad usage or an unreadable
   receipt). An older helper's cleanup holder waiting on the session is
   released by that helper's `hil_lock.py release --token TOKEN` after exit 0,

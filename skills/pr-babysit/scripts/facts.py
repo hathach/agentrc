@@ -28,6 +28,10 @@ except ImportError:  # Windows
     import msvcrt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
+if __name__ == '__main__' and sys.argv[1:2] == ['stage']:
+    # Its line goes to --line alone: a relay that set the script's AGENTRC_EMIT for the whole command would otherwise
+    # have seal's import claim the script's file for the stage, refusing the script (#619).
+    os.environ.pop('AGENTRC_EMIT', None)
 from seal import CHUNKS, EMIT_TO, canonical, emit, emit_beside, fnv1a, module_text, rate_limit, sealed, stdin_bytes, unpacked, utc, write_beside  # noqa: E402,F401  re-exported for the scripts
 import gh_repo  # noqa: E402
 import windows  # noqa: E402
@@ -463,6 +467,8 @@ def collect(argv):
         p.add_argument('--line', required=True)
         p.add_argument('--claimed', required=True)
         a = p.parse_args(argv[1:])
+        if len({os.path.realpath(x) for x in (a.file, a.line, a.claimed)}) < 3:
+            raise Unusable('facts.py stage: FILE, --line and --claimed name the same file: nothing written')
         # Whether an earlier run of the command claimed its script's AGENTRC_EMIT file: that script may have acted.
         claimed = Path(a.claimed).exists()
         try:

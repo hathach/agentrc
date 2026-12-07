@@ -396,7 +396,13 @@ const emitted = async (prompt, { label, inputDir, ...opts }) => {
   // definite failure, which no fresh attempt retries.
   const m = await loadData(file)
   const refused = !!ran && ran.exit === EMIT_REFUSED
+  // A stage that ran under the script's AGENTRC_EMIT claimed the script's file for its own result (#619): no run of the
+  // script could have claimed it, so the script ran nothing.
   if (m && m.emit === file && m.line && typeof m.line === 'object' && !Array.isArray(m.line)) {
+    if (prompt.includes(STAGE_LINE) && Object.keys(m.line).length === 1 && m.line.staged === input) {
+      log(`${label}: ${file} holds the stage's line — the script ran nothing`)
+      return { why: `${file} holds the stage's line, not the script's: the stage ran under the script's AGENTRC_EMIT, so the script ran nothing`, stage: true }
+    }
     if (refused) log(`${label}: the line an earlier attempt of this call wrote, reloaded`)
     return { line: m.line, file }
   }
@@ -1099,7 +1105,11 @@ const relayAgent = async (prompt, { fileTool, contract, withFile, schema, ...opt
   if (dead) return null
   // Before the seal and the shape, which a line of another contract never meets (#293).
   if (line && !line.error && contract !== undefined && line.contract !== contract) {
-    return { ...shape(schema, { error: '' }), skew: true, error: `collect.py prints output contract ${line.contract ?? 0}, and this launch's workflow script reads ${contract}: ` +
+    if (!Number.isInteger(line.contract)) {
+      return { ...shape(schema, { error: '' }), error: `collect.py's line carries no output contract (${JSON.stringify(line.contract ?? null)}): ` +
+        'not a line this workflow reads; a collector older than contract 1 prints none either: update agentrc if it recurs' }
+    }
+    return { ...shape(schema, { error: '' }), skew: true, error: `collect.py prints output contract ${line.contract}, and this launch's workflow script reads ${contract}: ` +
       'the launch runs a workflow copy older or newer than the installed collector. Relaunch from the installed file (Workflow ' +
       'scriptPath "${AGENTRC_DIR:-$HOME/.claude}/workflows/pr-babysit.js", expanded in the shell first), in a fresh session after an agentrc update; no retry clears it' }
   }

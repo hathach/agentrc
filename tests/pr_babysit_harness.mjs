@@ -830,6 +830,12 @@ async function run(opts = {}) {
             record()
             writeFileSync(stageFile, moduleOf(stageFile, { error: refusal, claimed }))
             answer = { exit: 2, error: 'the stage failed' }
+          } else if (stageFile && opts.stageClaims && opts.stageClaims(options.label)) {
+            // opts.stageClaims(label): the stage ran under the script's AGENTRC_EMIT and claimed the script's file for its own
+            // result; the script, refused that file, ran nothing (#619). opts.lostAnswer(label) loses the relay's answer.
+            record()
+            writeFileSync(file, moduleOf(file, { staged: PAYLOAD_LINE.exec(String(prompt))[1] }))
+            answer = opts.lostAnswer && opts.lostAnswer(options.label) ? null : { exit: 3, error: `AGENTRC_EMIT ${file}: File exists: nothing was run` }
           } else if (stageFile && opts.cutAfterStage && opts.cutAfterStage(options.label)) {
             // opts.cutAfterStage(label): the command was cut short once its stage had run, before its script claimed its file.
             record()
@@ -3463,12 +3469,10 @@ test('a collector failing the same way on two cycles running stops ci-collect-fa
   assert.notEqual(onPushed.result.reason, 'ci-collect-failed', 'one failure on each of two heads')
 })
 
-test('a collector of another output contract stops collector-skew at once; a line off its seal is a dead relay (#293)', async () => {
+test('a collector of another output contract stops collector-skew at once; one with none is malformed (#619); a line off its seal is a dead relay (#293)', async () => {
   const SKEW = (got) => new RegExp(`^collect\\.py prints output contract ${got}, and this launch's workflow script reads ${COLLECT_CONTRACT}: ` +
     '.*Relaunch from the installed file \\(Workflow scriptPath "\\$\\{AGENTRC_DIR:-\\$HOME/\\.claude\\}/workflows/pr-babysit\\.js", expanded in the shell first\\)')
   for (const [name, collector, got] of [
-    // An older collect.py: no contract, nor a member added since.
-    ['older', ({ contract, requiredChecks, ...line }) => line, 0],
     // A newer one: a member this copy's schema lacks.
     ['newer', (line) => ({ ...line, contract: COLLECT_CONTRACT + 1, added: [] }), COLLECT_CONTRACT + 1],
   ]) {
@@ -3480,11 +3484,32 @@ test('a collector of another output contract stops collector-skew at once; a lin
     assert.ok(logs.some(l => SKEW(got).test(l.replace(/^cycle 1: /, ''))), logs.join('\n'))
     assert.equal(logs.some(l => /collector died|does not match its seal|off its schema/.test(l)), false, name)
   }
+  // No integer contract (an older collect.py, or a line that is not the collector's): malformed, never skew.
+  for (const [name, collector] of [
+    ['absent', ({ contract, requiredChecks, ...line }) => line], ['null', (line) => ({ ...line, contract: null })],
+    ['string', (line) => ({ ...line, contract: String(COLLECT_CONTRACT) })]]) {
+    const { result, logs } = await run({ args: { maxCycles: 2 }, collector })
+    assert.notEqual(result.reason, 'collector-skew', name)
+    assert.ok(logs.some(l => /CI inventory failed — collect\.py's line carries no output contract \(/.test(l)), `${name}: ${logs.join('\n')}`)
+  }
   // The same contract, a member altered in the file: the seal catches it.
   const altered = await run({ args: { maxCycles: 1 }, garble: (l, a) => l.startsWith('ci:collect#') && !a.error ? { ...a, observedAt: '2026-01-01T00:00:00Z' } : a })
   assert.notEqual(altered.result.reason, 'collector-skew')
   assert.ok(altered.logs.some(l => l.startsWith('ci:collect#1.1: the line does not match its seal: {')), altered.logs.join('\n'))
   assert.ok(altered.logs.some(l => l === 'cycle 1: CI inventory failed — the collector died'), altered.logs.join('\n'))
+})
+
+test('a stage that claimed its script\'s file is that call\'s definite failure, never collector-skew (#619)', async () => {
+  for (const lost of [false, true]) {
+    const label = 'ci:collect#1.w'
+    const got = await run({ args: { autoPush: true, maxCycles: 2 }, reviews: WAITING, ci: redWith(RIG).ci,
+      stageClaims: (l) => l === label, lostAnswer: (l) => lost && l === label })
+    const said = `lost ${lost}: ${got.logs.join('\n')}`
+    assert.notEqual(got.result.reason, 'collector-skew', said)
+    assert.ok(got.logs.some(l => /^ci:collect#1\.w: \S+ holds the stage's line — the script ran nothing$/.test(l)), said)
+    assert.ok(got.logs.some(l => /1 CI verdict\(s\) not stored — .*holds the stage's line, not the script's/.test(l)), said)
+    assert.equal(got.labels.includes(`${label}.retry`), false, 'a definite failure gets no fresh attempt')
+  }
 })
 
 test('a resumed launch collects and judges once more a stored CircleCI verdict judged incomplete before the whole-log collector (#319, #482)', async () => {

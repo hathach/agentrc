@@ -516,6 +516,32 @@ class TranscriptStageTest(unittest.TestCase):
         self.assertEqual(run(), (0, {'staged': str(out), 'claimed': False}))
         self.assertEqual(out.read_text(), text)
 
+    def test_the_stage_never_claims_the_scripts_file_under_its_agentrc_emit(self):
+        """A relay that set the script's AGENTRC_EMIT for the whole command (#619): the stage stages and leaves the
+        script's file to the script; FILE, --line and --claimed naming one file are refused with nothing written."""
+        text, out = json.dumps({'n': 1}), self.tmp / 'x.in'
+        line, claim = self.tmp / 'x.stage.js', self.tmp / 'x.js'
+        (self.tmp / '.launch').write_text(f'{time.time() - 60}\n')
+        self.transcript(self.prompt(text, out))
+        env = {**os.environ, 'CLAUDE_CONFIG_DIR': str(self.config), 'CLAUDE_CODE_SESSION_ID': SESSION, 'AGENTRC_EMIT': str(claim)}
+
+        def run(file, line, claimed):
+            done = subprocess.run([sys.executable, str(FACTS), 'stage', str(file), fnv1a(text), '--from-transcript', '--line', str(line),
+                                   '--claimed', str(claimed)], capture_output=True, text=True, env=env)
+            return done.returncode, json.loads(done.stdout.splitlines()[-1])
+        self.assertEqual(run(out, line, claim), (0, {'staged': str(out)}))
+        self.assertFalse(claim.exists(), "the script's file is left for the script to claim")
+        self.assertEqual((out.read_text(), load(line)['line']), (text, {'staged': str(out), 'claimed': False}))
+        out.unlink()
+        for file, at, claimed in ((out, claim, claim), (claim, line, claim), (out, line, self.tmp / '.' / 'x.stage.js')):
+            with self.subTest(file=file.name, line=at.name, claimed=claimed.name):
+                before = {p: p.read_bytes() for p in (line, claim) if p.exists()}
+                code, got = run(file, at, claimed)
+                self.assertEqual(code, 2)
+                self.assertEqual(got['error'], 'facts.py stage: FILE, --line and --claimed name the same file: nothing written')
+                self.assertEqual({p: p.read_bytes() for p in (line, claim) if p.exists()}, before)
+                self.assertFalse(out.exists())
+
     def test_the_cli_takes_every_flag_and_names_the_stage_in_its_usage(self):
         line = self.tmp / 'x.stage.js'
         for argv, why in ((['x', 'y', '--from-transcript', '--line', str(line)], 'the following arguments are required: --claimed'),

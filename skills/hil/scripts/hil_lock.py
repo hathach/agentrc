@@ -2071,13 +2071,17 @@ class PendingSessions(os.PathLike):
         return self.path
 
     @contextlib.contextmanager
-    def _locked(self):
-        """The mutex held; yields the lock dir's fd, created on first use."""
+    def _locked(self, wait=None):
+        """The mutex held, waited for at most `wait` s when given (TimeoutError past it); yields the lock dir's fd,
+        created on first use."""
         dfd = _open_dir(create=True)
         try:
             fd = _open_file(dfd, self.name + PENDING_MUTEX, os.O_RDWR, create=True)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                if wait is None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                elif not _flock_wait(fd, wait):
+                    raise TimeoutError(f'{self.path}{PENDING_MUTEX} held past {wait:g} s')
                 yield dfd
             finally:
                 os.close(fd)
@@ -2095,9 +2099,9 @@ class PendingSessions(os.PathLike):
         sessions = rec.get('sessions') if isinstance(rec, dict) else None
         return sessions if _sessions_ok(sessions) else None
 
-    def read(self):
-        """The sessions it lists, [] without a record; None when it is unreadable."""
-        with self._locked():
+    def read(self, wait=None):
+        """The sessions it lists, [] without a record; None when it is unreadable. `wait`: as _locked."""
+        with self._locked(wait):
             return self._read()
 
     def add(self, sessions) -> list:
@@ -2156,12 +2160,12 @@ class PendingSessions(os.PathLike):
                 os.unlink(self.name, dir_fd=dfd)     # a removal a crash loses only refuses again
             return cleared
 
-    def withdraw(self, receipt) -> list:
+    def withdraw(self, receipt, wait=None) -> list:
         """Remove the sessions whose receipt is `receipt`, for a consumer that listed one ahead of
         starting it (write-ahead) and then started nothing; the record goes once it lists none.
         Returns what it still lists. PendingRefused for an unreadable record, OSError when it
-        cannot be replaced or removed, the record kept."""
-        with self._locked() as dfd:
+        cannot be replaced or removed (TimeoutError past `wait`, as _locked), the record kept."""
+        with self._locked(wait) as dfd:
             sessions = self._read()
             if sessions is None:
                 raise PendingRefused(f'{self.path} is unreadable: kept as it is')
