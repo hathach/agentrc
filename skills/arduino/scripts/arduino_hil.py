@@ -64,6 +64,7 @@ FILES = ('skills/arduino/scripts/arduino_build.py', 'skills/hil/boards.json', 's
          'skills/hil/scripts/esptool_session.py', 'skills/hil/scripts/hil_boards.py', 'skills/hil/scripts/hil_flash.py',
          'skills/hil/scripts/hil_load.py',
          'skills/hil/scripts/hil_lock.py', 'skills/hil/scripts/hil_openocd_esp.py',
+         'skills/hil/scripts/openocd_esp_route.py',
          'skills/hil/scripts/hil_openocd_esp_receipt.py', 'skills/hil/scripts/hil_process.py',
          'skills/hil/scripts/hil_report_core.py', 'skills/hil/scripts/hil_report_notice.py',
          'skills/hil/scripts/pyocd/run_pyocd.py', 'skills/hil/scripts/pyocd/user_script.py',
