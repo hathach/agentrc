@@ -231,13 +231,15 @@ class Fixture(unittest.TestCase):
         (hr.uo.SYS_USB_DEVICES, hr.uo.UDEV_DATA, hr.hil_lock.BOARD_LOCK_DIR, hr.RECOVER_SCRIPT,
          os.environ['PATH']) = self.saved
 
-    def dev(self, name, serial=None, cls='00', udev=None):
+    def dev(self, name, serial=None, cls='00', udev=None, vid=None):
         """A device directory; `udev` is the ID_SERIAL_SHORT udev recorded for it. busnum 3,
         devnum from the port path, so the udev record is keyed the way usbcore does."""
         d = self.sys / name
         d.mkdir(exist_ok=True)
         if cls is not None:
             (d / 'bDeviceClass').write_text(cls + '\n')
+        if vid is not None:
+            (d / 'idVendor').write_text(vid + '\n')
         if serial is not None:
             (d / 'serial').write_text(serial + '\n')
         (d / 'busnum').write_text('3\n')
@@ -418,7 +420,7 @@ class Rosters(Fixture):
         self.dev('3-1.4', serial='AB CD')                    # the sysfs form matches...
         (self.sys / '3-1.5').mkdir()
         self.dev('3-1.5', udev='AB_CD')                      # ...and so does udev's
-        nodes = hr.walk('3-1.4', got['identities'], time.monotonic() + 5)
+        nodes = hr.walk('3-1.4', got, time.monotonic() + 5)
         self.assertEqual((nodes['3-1.4']['covered'], nodes['3-1.5']['covered']), (['a'], ['a']))
 
     def test_a_dut_uid_under_two_lock_names_is_a_conflict(self):
@@ -435,7 +437,7 @@ class Rosters(Fixture):
         got = hr.load_rosters([str(roster)])
         self.assertEqual(got['identities'], {'primary-serial': {'esp'}, 'alternate-serial': {'esp'}, 'pa': {'esp'}})
         self.dev('3-1.4', serial='alternate-serial')         # the other image's enumeration
-        self.assertEqual(hr.walk('3-1.4', got['identities'], time.monotonic() + 5)['3-1.4']['covered'], ['esp'])
+        self.assertEqual(hr.walk('3-1.4', got, time.monotonic() + 5)['3-1.4']['covered'], ['esp'])
         other = {'name': 'other', 'uid': 'Alternate-Serial', 'flasher': {'name': 'jlink', 'uid': 'pb'}}
         roster.write_text(json.dumps({'boards': [esp, other]}))
         with self.assertRaisesRegex(hr.Refused, 'uid alternate-serial names two boards: esp and other'):
@@ -448,8 +450,62 @@ class Rosters(Fixture):
         b.write_text(json.dumps({'boards': [{'name': 'b', 'uid': 'FW-B', 'probe': probe}]}))
         got = hr.load_rosters([str(a), str(b)])
         lock = {entry['name']}
+        jlink = {probe.lstrip('0'): probe} if entry['flasher']['name'] == 'jlink' and probe.isdigit() else {}
         self.assertEqual(got, {'locks': [entry['name']],
-                               'identities': {'fw-a': lock, 'fw-b': lock, probe.lower(): lock}})
+                               'identities': {'fw-a': lock, 'fw-b': lock, probe.lower(): lock}, 'jlink': jlink})
+
+    def jlink_roster(self, *boards):
+        roster = Path(self.td.name) / 'j.json'
+        roster.write_text(json.dumps({'boards': list(boards)}))
+        return hr.load_rosters([str(roster)])
+
+    def test_a_jlink_probe_covers_its_zero_padded_serial(self):
+        got = self.jlink_roster({'name': 'nrf', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '123456789'}})
+        self.assertEqual(got['jlink'], {'123456789': '123456789'})
+        self.dev('3-1.4', serial='000123456789', vid='1366')
+        self.dev('3-1.5', vid='1366', udev='000123456789')      # udev's record, admission only
+        nodes = hr.walk('3-1.4', got, time.monotonic() + 5)
+        self.assertEqual((nodes['3-1.4']['covered'], nodes['3-1.5']['covered']), (['nrf'], ['nrf']))
+        self.assertEqual(nodes['3-1.4']['identity'], '000123456789')   # the observed spelling is kept
+
+    def test_padding_is_a_jlinks_only(self):
+        got = self.jlink_roster({'name': 'nrf', 'uid': '222333444', 'flasher': {'name': 'jlink', 'uid': 'P1'}},
+                                {'name': 'st', 'uid': 'X', 'flasher': {'name': 'stlink', 'uid': '777000111'}})
+        self.assertEqual(got['jlink'], {})                      # a DUT uid, an ST-Link: exact only
+        self.dev('3-1.4', serial='000222333444', vid='1366')
+        self.dev('3-1.5', serial='000777000111', vid='0483')
+        nodes = hr.walk('3-1.4', got, time.monotonic() + 5)
+        self.assertEqual((nodes['3-1.4']['covered'], nodes['3-1.5']['covered']), (None, None))
+        got = self.jlink_roster({'name': 'nrf', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '222333444'}})
+        self.dev('3-1.4', serial='000222333444', vid='0403')     # not SEGGER's
+        self.assertIn('matches no roster identity', hr.walk('3-1.4', got, time.monotonic() + 5)['3-1.4']['why'])
+
+    def test_zeros_alone_never_match_by_padding(self):
+        got = self.jlink_roster({'name': 'z', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '000'}})
+        self.assertEqual(got['jlink'], {})
+        self.dev('3-1.4', serial='000000000000', vid='1366')
+        self.assertIsNone(hr.walk('3-1.4', got, time.monotonic() + 5)['3-1.4']['covered'])
+
+    def test_a_roster_identity_equal_to_a_jlink_probe_but_for_padding_is_a_conflict(self):
+        for other in ({'name': 'b', 'uid': 'FW-B', 'flasher': {'name': 'jlink', 'uid': '000222333444'}},
+                      {'name': 'b', 'uid': '0222333444', 'flasher': {'name': 'esptool', 'uid': 'PB'}}):
+            with self.subTest(other=other), self.assertRaisesRegex(hr.Refused, 'one J-Link serial'):
+                self.jlink_roster({'name': 'a', 'uid': 'FW-A', 'flasher': {'name': 'jlink', 'uid': '222333444'}},
+                                  other)
+        # two DUT uids differing only by leading zeros are no J-Link's: no padding rule between them
+        got = self.jlink_roster({'name': 'a', 'uid': '0042', 'flasher': {'name': 'esptool', 'uid': 'PA'}},
+                                {'name': 'b', 'uid': '42', 'flasher': {'name': 'esptool', 'uid': 'PB'}})
+        self.assertEqual(got['jlink'], {})
+
+    def test_one_number_spelled_two_ways_in_the_walk_is_refused(self):
+        got = self.jlink_roster({'name': 'nrf', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '123456789'}})
+        for first, second in (('123456789', '000123456789'), ('000123456789', '0123456789')):
+            with self.subTest(pair=(first, second)):
+                self.dev('3-1.4', serial=first, vid='1366')
+                self.dev('3-1.5', serial=second, vid='1366')
+                nodes = hr.walk('3-1.4', got, time.monotonic() + 5)
+                self.assertEqual((nodes['3-1.4']['covered'], nodes['3-1.5']['covered']), (None, None))
+                self.assertIn('one J-Link serial but for zero padding', nodes['3-1.4']['why'])
 
     def test_a_registered_board_locks_as_its_registry_name(self):
         probe, entry = next(iter(hr.hil_boards.registry().items()))
