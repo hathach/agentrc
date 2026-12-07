@@ -1154,16 +1154,18 @@ class Session:
         return op
 
 
-def _finish(s, error=None, **info):
+def _finish(s, error=None, keep_lock=False, **info):
     """s.operation(error) with SIGINT/SIGTERM held until it is built, so an interrupt arriving
     meanwhile still carries the operation and its receipt. A closing receipt that could not be
-    written raises its OSError carrying the operation, unless `error` is already on its way."""
+    written raises its OSError carrying the operation, unless `error` is already on its way.
+    The receipt lock is released unless `keep_lock`, whose caller releases it (Session.release)."""
     hold = hil_process.InterruptHold()
     op = None
     try:
         op = s.finished = s.operation(error, **info)
     finally:
-        s.release()
+        if not keep_lock:
+            s.release()
         try:
             hold.release()
         except BaseException as late:
@@ -1191,7 +1193,9 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
     the start carries `.operation`. The USJ is resolved and the server started no earlier than
     BOOT_SETTLE seconds after the call; admission runs inside that window, `timeout` after it.
     `box`, a caller's empty list, gets the Session before it starts: its `finished` is the
-    Operation once built (_finish), for a caller whose interrupt landed after that."""
+    Operation once built (_finish), for a caller whose interrupt landed after that. With `box`
+    the receipt lock stays held for the caller to release once it has listed the Operation,
+    so no `end` retires the session before its latch."""
     t0 = time.monotonic()
     chip, cfgs = admit(flasher)
     workdir = _workdir(workdir)
@@ -1237,9 +1241,9 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
         for step in s.steps:
             if step['outcome'] == 'outstanding':
                 step['outcome'] = 'interrupted'
-        e.operation = _finish(s, e, **info)
+        e.operation = _finish(s, e, keep_lock=box is not None, **info)
         raise
-    return _finish(s, **info)
+    return _finish(s, keep_lock=box is not None, **info)
 
 
 # -------------------------------------------------------------
@@ -1841,7 +1845,8 @@ def _release(hold, op):
 
 def _latched(flasher, work, *, segments=None, **kw):
     """_run once the USJ's pending record lists nothing open, listing what the session leaves
-    pending there, a raised one included, with interrupts held until it is listed (_held_run).
+    pending there, a raised one included, with interrupts and the session's receipt lock held
+    until it is listed (_held_run).
     The Operation carries `segments` when given."""
     admit(flasher)
     serial = flasher['uid']
@@ -1855,6 +1860,8 @@ def _latched(flasher, work, *, segments=None, **kw):
         op = getattr(e, 'operation', None) or op
         raise
     finally:
+        if box:
+            box[0].release()        # from here `end` may own the receipt: its session is listed, or held (latch)
         _release(hold, op)
 
 
@@ -1898,7 +1905,7 @@ def end_session(receipt: str, *, timeout: float = END_TIMEOUT) -> tuple:
                 held.release()             # an interrupt that arrived meanwhile raises inside this try
                 rc, result = _end_owned(receipt, deadline)
                 if rc == 0:
-                    _retire(result)
+                    _retire(result, deadline)
                 return rc, result
         finally:
             if hold is not None:
@@ -1911,28 +1918,32 @@ def end_session(receipt: str, *, timeout: float = END_TIMEOUT) -> tuple:
         time.sleep(0.05)
 
 
-def _withdraw_own(serial, receipt):
+def _withdraw_own(serial, receipt, deadline=None):
     """Withdraw every entry of `serial`'s record naming `receipt` by any path (a session's workdir may be given through
-    a symlink) (#620): None, or why the record kept them, where they refuse as before."""
+    a symlink) (#620): None, or why the record kept them, where they refuse as before. With a monotonic `deadline`,
+    a record mutex held past it keeps them too."""
     real = os.path.realpath(receipt)
+
+    def wait():
+        return None if deadline is None else max(deadline - time.monotonic(), 0)
     try:
         record = pending(serial)
-        sessions = record.read()
+        sessions = record.read(wait())
         if sessions is None:
             return f'{record} is unreadable: kept as it is'
         for e in sessions:
             if isinstance(e['receipt'], str) and os.path.realpath(e['receipt']) == real:
-                record.withdraw(e['receipt'])
+                record.withdraw(e['receipt'], wait())
     except (OSError, ValueError, hil_lock.PendingRefused) as e:
         return str(e)
     return None
 
 
-def _retire(result):
-    """An ended session's entry withdrawn from its probe's pending record, the receipt's lock still held: result's
-    `withdrawn` (no entry names it now) and, when not, `withdrawError`. The end itself stands."""
+def _retire(result, deadline):
+    """An ended session's entry withdrawn from its probe's pending record by `deadline`, the receipt's lock still held:
+    result's `withdrawn` (no entry names it now) and, when not, `withdrawError`. The end itself stands."""
     serial = result['serial']
-    why = (_withdraw_own(serial, result['receipt']) if isinstance(serial, str) else
+    why = (_withdraw_own(serial, result['receipt'], deadline) if isinstance(serial, str) else
            'the receipt names no probe serial (an older receipt): its entry clears with '
            '`hil_openocd_esp.py pending --serial <serial>`')
     result['withdrawn'] = why is None
@@ -1952,11 +1963,11 @@ def _end_owned(receipt, deadline) -> tuple:
         return 1, result
 
     if rec['closed']:
-        if rec.get('cleanup') == 'done':
+        if session_state(rec) == 'ended':       # the pending record's reading, so `end` withdraws only what it clears
             result['outcome'] = 'alreadyEnded'
             return 0, result
-        return stop('refused', f"closed with cleanup {rec.get('cleanup')!r}, without the reviewed end: "
-                               f'{NEEDS_RECOVERY}')
+        return stop('refused', f"closed {rec['closed']!r} with cleanup {rec.get('cleanup')!r}, which the pending "
+                               f'record does not read as the reviewed end: {NEEDS_RECOVERY}')
     if not esp_session.same_process(rec):
         return stop('refused', f"process {rec['pid']} is not the openocd this receipt names (gone or another "
                                f'process): nothing sent; {NEEDS_RECOVERY}')

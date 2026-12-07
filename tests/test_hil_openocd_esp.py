@@ -9,6 +9,7 @@ if os.name == 'nt':
 
 import contextlib
 import errno
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -2080,6 +2081,64 @@ class End(SessionCase):
         self.assertEqual((rc, result['outcome'], result['withdrawn']), (0, 'alreadyEnded', False))
         self.assertIn('Read-only file system', result['withdrawError'])
         self.assertIn({'receipt': path}, oe.pending(SERIAL).read(), 'kept, where it refuses as before')
+
+    def test_a_closed_receipt_the_pending_record_reads_as_unreadable_keeps_its_entry(self):
+        """`end` judges an already closed receipt as the pending record does (session_observation): a non-bool
+        `closed` reads unreadable there, so `end` refuses it and withdraws nothing."""
+        path = self.pending()
+        self.assertEqual(self.end(path)[0], 0)
+        Path(path).write_text(json.dumps({**self.receipt(path), 'closed': 'false'}))
+        oe.pending(SERIAL).add([{'receipt': path}])
+        rc, result = self.end(path)
+        self.assertEqual((rc, result['outcome']), (1, 'refused'))
+        self.assertIn("closed 'false' with cleanup 'done'", result['error'])
+        self.assertNotIn('withdrawn', result)
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': path}])
+
+    def test_an_end_racing_the_owners_latch_waits_for_it(self):
+        """The owner holds the receipt lock until its timed-out session is listed: an `end` landing between _finish
+        and the latch would otherwise end and withdraw it, and the latch then list the ended receipt again."""
+        gate, raced = self.root / 'gate', []
+        real = oe.latch
+
+        def latch(serial, op, what):
+            if op is not None:
+                gate.touch()
+                raced.append(self.end(op.session['receipt'], timeout=2))
+            return real(serial, op, what)
+        with mock.patch.object(oe, 'latch', latch):
+            op = self.run_op(lambda timeout: oe._latched(BOARD, lambda s: s.check('work'), workdir=str(self.work),
+                                                         timeout=timeout, openocd=str(self.exe)),
+                             timeout=1, script={'work': f'gate:{gate}'})
+        path = op.session['receipt']
+        (rc, result), = raced
+        self.assertEqual((rc, result['outcome']), (1, 'refused'))
+        self.assertIn('still holds the receipt lock', result['error'])
+        self.assertEqual(op.attempts[0].cleanup, 'pending')
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': path, 'uid': os.geteuid()}])
+        rc, result = self.end(path)
+        self.assertEqual((rc, result['outcome'], result['withdrawn']), (0, 'ended', True))
+        self.assertEqual(oe.pending(SERIAL).read(), [])
+
+    def test_an_end_keeps_its_deadline_while_the_record_is_locked_elsewhere(self):
+        """`end --timeout` bounds the withdrawal too: a record mutex held past the deadline keeps the entry, said in
+        withdrawError; the end itself stands."""
+        path = self.pending()
+        fd = os.open(str(oe.pending(SERIAL)) + oe.hil_lock.PENDING_MUTEX, os.O_RDWR | os.O_CREAT, 0o666)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        unlock = threading.Timer(8, fcntl.flock, (fd, fcntl.LOCK_UN))    # a blocking wait still returns, late
+        unlock.start()
+        self.addCleanup(unlock.join)
+        self.addCleanup(unlock.cancel)
+        t0 = time.monotonic()
+        rc, result = self.end(path, timeout=3)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual((rc, result['outcome'], result['withdrawn']), (0, 'ended', False))
+        self.assertIn('held past', result['withdrawError'])
+        unlock.cancel()
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': path, 'uid': os.geteuid()}])
 
     def test_an_interrupt_as_the_lock_is_taken_does_not_keep_it(self):
         path = self.pending()
