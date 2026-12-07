@@ -283,6 +283,21 @@ class ChiefRun(unittest.TestCase):
             with mock.patch.dict(os.environ, {'AGENTRC_DIR': str(workflows.parent)}):
                 self.assertEqual(chief_run.chief_reads(self.worktree), rules, workflows)
 
+    @unittest.skipIf(os.name == 'nt', 'a Windows path is text, never undecodable bytes')
+    def test_a_non_utf8_repository_path_keeps_its_emit_rule(self):
+        spec = importlib.util.spec_from_file_location('chief_run', SCRIPT)
+        chief_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(chief_run)
+        repo = Path(os.path.realpath(self.root)) / os.fsdecode(b'repo\xff')
+        try:
+            repo.mkdir()
+        except OSError:
+            self.skipTest('this filesystem refuses a non-UTF-8 name')
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=git_env())
+        with mock.patch.dict(os.environ, {'AGENTRC_DIR': str(self.root / 'no-agentrc')}):
+            self.assertEqual(chief_run.chief_reads(repo),
+                             [chief_run.read_rule(os.path.join(repo, '.git', 'agentrc-emit'))])
+
     def test_chief_runs_with_this_runs_credit_guard_tag(self):
         self.stream(init(), result())
         self.assertEqual(self.run_it(CREDIT_GUARD_TAG='the lead run').returncode, 0)

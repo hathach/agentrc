@@ -531,11 +531,12 @@ def chief_reads(worktree):
     if (git := on_path('git', ('.exe',))) is not None:
         try:
             got = subprocess.run([git, '-C', str(worktree), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                                 capture_output=True, encoding='utf-8', creationflags=NO_WINDOW,
+                                 capture_output=True, creationflags=NO_WINDOW,
                                  env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')})
         except OSError:
             got = None
-        if got and not got.returncode and (common := got.stdout.strip()):
+        # fsdecode: a POSIX path's non-UTF-8 bytes round-trip as surrogates rather than raise
+        if got and not got.returncode and (common := os.fsdecode(got.stdout).strip()):
             # both spellings: an allow rule matches a path only when it also matches where the path resolves
             dirs += [os.path.join(common, 'agentrc-emit'), os.path.join(os.path.realpath(common), 'agentrc-emit')]
     # a `?` path gets no rule, so auto mode asks rather than let its wildcard reach siblings unprompted
