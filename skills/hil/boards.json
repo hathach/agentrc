@@ -19,7 +19,7 @@
       "flasher": {"name": "openocd_esp", "args": "-f board/esp32p4-builtin.cfg"},
       "dev_attached": [
         {"vid_pid": "1a86:55d4", "serial": "52D2002427", "is_cdc": true},
-        {"vid_pid": "21c4:0cc7", "serial": "900058944CB80A53", "is_msc": true, "block_size": 512}
+        {"vid_pid": "21c4:0cc7", "serial": "900058944CB80A53", "is_msc": true, "block_size": 512, "block_count": 60620800, "msc_inquiry": "Lexar    USB Flash Drive  PMAP"}
       ]
     },
     "30:ED:A0:E0:C9:02": {
