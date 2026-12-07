@@ -932,8 +932,8 @@ class OpenocdEsp(Base):
                 self.assertEqual(self.tracker.pending, [{'retained': receipt}])
 
     def test_a_signal_as_the_operation_returns_waits_until_it_is_noted_and_logged(self):
-        """Copilot 4830401856: a SIGINT landing after the provider returned a retained session, before the tracker
-        noted it, still leaves the session pending and in the board's cleanup log."""
+        """A SIGINT landing after the provider returned a retained session, before the tracker noted it, still leaves
+        the session pending and in the board's cleanup log."""
         self.A.process.InterruptHold = load_arduino_engine('skills/hil/scripts/hil_process.py').InterruptHold
         prev = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, prev)
@@ -959,8 +959,8 @@ class OpenocdEsp(Base):
         self.assertEqual(self.lock.retained, [(['rig_esp'], [receipt])])
 
     def test_a_signal_after_the_provider_listed_its_operation_takes_the_record(self):
-        """CodeRabbit 4830536818: a SIGINT landing after the provider listed a retained session and released its own
-        hold, before call() returned, carries no Operation: the probe's pending record stands for it."""
+        """A SIGINT landing after the provider listed a retained session and released its own hold, before call()
+        returned, carries no Operation: the probe's pending record stands for it."""
         self.A.process.InterruptHold = load_arduino_engine('skills/hil/scripts/hil_process.py').InterruptHold
         prev = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, prev)
@@ -994,8 +994,8 @@ class OpenocdEsp(Base):
         self.assertEqual((self.tracker.pending, self.tracker.receipts), ([{'receipt': tracked}], [tracked]))
 
     def test_an_error_carrying_no_operation_takes_the_record(self):
-        """CodeRabbit 4831234490: an OSError raised after the provider listed its child (read_security's temporary
-        directory cleanup) carries no Operation: the probe's pending record stands for it."""
+        """An OSError raised after the provider listed its child (read_security's temporary directory cleanup) carries
+        no Operation: the probe's pending record stands for it."""
         tracked = {'token': 't', 'supervisor': 1, 'lock': '/l', 'record': '/r'}
         self.left(receipts=[tracked])
         self.esp.pending_refusal.side_effect = ['', 'USJ 7C:DF: 1 operation not proven ended']
@@ -1256,7 +1256,7 @@ class ImageIdentity(Base):
         return {'name': 'openocd_esp', 'uid': serial, 'args': f'-f board/{chip}-builtin.cfg'}
 
     def test_a_usj_flasher_on_the_duts_phy_refuses_an_image_that_takes_it(self):
-        """Greptile 4830395255: a TinyUSB image takes the S3's one PHY from the USB-Serial/JTAG that flashes it."""
+        """A TinyUSB image takes the S3's one PHY from the USB-Serial/JTAG that flashes it."""
         self.s3(flasher=self.usj_flasher('USJ-SN'))
         with self.assertRaisesRegex(H.Refused, r"\['echo'\] enumerate as another serial than the USB-Serial/JTAG "
                                                r"USJ-SN .*Build every sketch with USBMode=hwcdc, or flash through an "
@@ -1272,7 +1272,7 @@ class ImageIdentity(Base):
             self.admit({'echo': 'default'})
 
     def test_a_no_serial_p4_uid_equal_to_its_own_port_usj_flashes_any_image(self):
-        """Greptile 4830829590: a no_serial board's uid identifies nothing, so it says nothing of the USJ's PHY."""
+        """A no_serial board's uid identifies nothing, so it says nothing of the USJ's PHY."""
         self.patch(self.BP, 'BOARDS', {**self.BP.BOARDS, 'rig_esp': {**self.BP.BOARDS['rig_esp'], 'chip': 'esp32p4'}})
         self.s3(uid='60:55:F9', no_serial=True, uids=None, debug=None,
                 flasher=self.usj_flasher('60:55:F9', 'esp32p4'))
