@@ -63,7 +63,6 @@ import json
 import os
 import pwd
 import re
-import shlex
 import secrets
 import select
 import shutil
@@ -76,6 +75,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILES = ('skills/hil/scripts/hil_load.py', 'skills/hil/scripts/usb_observe.py', 'skills/hil/scripts/hil_process.py',
+         'skills/hil/scripts/openocd_esp_route.py',
          'skills/hil/scripts/hil_flash.py', 'skills/hil/scripts/pyocd/run_pyocd.py',
          'skills/hil/scripts/pyocd/user_script.py', 'skills/target-debug/scripts/esp_session.py',
          'skills/hil/scripts/esptool_session.py', 'skills/hil/scripts/hil_openocd_esp_receipt.py',
@@ -98,6 +98,7 @@ def _hil_load():
 hil_load = _hil_load()
 hil_load.require(__file__, FILES)
 usb_observe = hil_load.load_file('skills/hil/scripts/usb_observe.py')
+route_mod = hil_load.load_file('skills/hil/scripts/openocd_esp_route.py')
 hil_process = hil_load.load_file('skills/hil/scripts/hil_process.py')
 hil_flash = hil_load.load_file('skills/hil/scripts/hil_flash.py')
 # Tcl token check, receipts and process identity
@@ -117,22 +118,8 @@ USJ_VID_PID = ('303a', '1001')       # interface/esp_usb_jtag.cfg's `adapter usb
 # The ROM's product string of every chip's USB-Serial/JTAG, which always reports its MAC as a serial;
 # an app reusing Espressif's default 303a:1001 (TinyUSB's, Arduino's) reports its own product.
 USJ_PRODUCT = 'USB JTAG/serial debug unit'
-# The FTDI JTAG routes: board cfg -> (chip, the interface cfg it sources, that cfg's lines at
-# VERIFIED_OPENOCD, comments dropped): channel 0, its pin layout and speed, no selector and no command.
-# mpsse.c:162-183 libusb_opens every FTDI of these ids before comparing location and serial, so another
-# adapter is opened, never claimed; the location still pins which one is used.
-_FTDI_COMMON = ('adapter driver ftdi', 'adapter usb vid_pid 0x0403 0x6010 0x0403 0x6014', 'ftdi channel 0')
-FTDI_BOARDS = {
-    'board/esp32s3-ftdi.cfg': ('esp32s3', 'interface/ftdi/esp_ftdi.cfg', (
-        *_FTDI_COMMON, 'ftdi layout_init 0x0008 0xf00b', 'ftdi layout_signal LED -data 0x1000',
-        'ftdi layout_signal LED2 -data 0x2000', 'ftdi layout_signal LED3 -data 0x4000',
-        'ftdi layout_signal LED4 -data 0x8000', 'transport select jtag', 'adapter speed 20000')),
-    'board/esp32s2-kaluga-1.cfg': ('esp32s2', 'interface/ftdi/esp32s2_kaluga_v1.cfg', (
-        *_FTDI_COMMON, 'ftdi layout_init 0x0008 0x180b', 'ftdi layout_signal LED -ndata 0x0800',
-        'ftdi layout_signal LED2 -ndata 0x1000', 'transport select jtag', 'adapter speed 20000')),
-}
-FTDI_VID_PIDS = (('0403', '6010'), ('0403', '6014'))     # those interface cfgs' `adapter usb vid_pid`
-FTDI_IDS_TEXT = ', '.join(':'.join(i) for i in FTDI_VID_PIDS)
+FTDI_BOARDS, FTDI_VID_PIDS = route_mod.FTDI_BOARDS, route_mod.FTDI_VID_PIDS
+FTDI_IDS_TEXT = route_mod.FTDI_IDS_TEXT
 
 CLEANUP_TIMEOUT = 30                 # seconds for the reviewed end: reset run, shutdown, exit
 # seconds from the call to resolving the USJ and starting the server. An empirical workaround, not a
@@ -143,7 +130,6 @@ CLEANUP_TIMEOUT = 30                 # seconds for the reviewed end: reset run, 
 BOOT_SETTLE = 1.0
 
 _PATH_RE = re.compile(r'/[A-Za-z0-9_./+-]*')    # a path that reaches a Tcl command unquoted
-_CHIP = r'esp32[a-z0-9]*'
 
 
 def refusal(*, retains_lock=False) -> str:
@@ -536,31 +522,13 @@ def admit(flasher: dict) -> tuple:
     if 'vid_pid' in flasher:
         raise ValueError('openocd_esp takes no vid_pid: interface/esp_usb_jtag.cfg selects 303a:1001 and the '
                          'bus-port pins the device')
-    args = shlex.split(flasher.get('args') or '')
-    if len(args) == 2 and args[0] == '-f' and args[1] in FTDI_BOARDS:
-        return FTDI_BOARDS[args[1]][0], [args[1]]
-    if is_port_uid(uid):
-        raise ValueError(f'openocd_esp uid {uid!r}: a port: uid names only a serial-less FTDI adapter; '
-                         'a USJ is named by its serial')
-    m = len(args) == 2 and args[0] == '-f' and re.fullmatch(rf'board/({_CHIP})-builtin\.cfg', args[1])
-    if m:
-        return m[1], [args[1]]
-    m = (len(args) == 4 and args[:3] == ['-f', 'interface/esp_usb_jtag.cfg', '-f']
-         and re.fullmatch(rf'target/({_CHIP})\.cfg', args[3]))
-    if m:
-        return m[1], [args[1], args[3]]
-    raise ValueError(f'openocd_esp args {flasher.get("args")!r}: want "-f board/<chip>-builtin.cfg", '
-                     f'"-f interface/esp_usb_jtag.cfg -f target/<chip>.cfg" or one FTDI board cfg '
-                     f'({", ".join(f"-f {b}" for b in FTDI_BOARDS)}) and nothing else')
+    return route_mod.route(flasher)
 
-
-def _ftdi_route(cfgs) -> bool:
-    return cfgs[0] in FTDI_BOARDS
 
 
 def is_ftdi(flasher: dict) -> bool:
     """Whether an admitted flasher's route is an FTDI JTAG adapter (FTDI_BOARDS), not a USJ."""
-    return _ftdi_route(admit(flasher)[1])
+    return route_mod.is_ftdi_route(admit(flasher)[1])
 
 
 def find_openocd(openocd: str | None = None) -> dict:
@@ -620,7 +588,7 @@ def check_cfgs(chip: str, cfgs: list, scripts: str) -> None:
     """The route's cfgs exist in the verified scripts, the chip has a USJ board cfg there, and
     that board cfg only sources the USJ interface and the chip's target (no selector, no init);
     an FTDI route's as _check_ftdi_cfgs says."""
-    if _ftdi_route(cfgs):
+    if route_mod.is_ftdi_route(cfgs):
         return _check_ftdi_cfgs(cfgs[0], scripts)
     board = os.path.join(scripts, 'board', f'{chip}-builtin.cfg')
     try:
@@ -649,21 +617,6 @@ def _not_a_usj(d) -> bool:
     product = usb_observe.read_sysfs(os.path.join(d, 'product'))
     return product is not None and product != USJ_PRODUCT
 
-
-def _no_serial(d) -> bool:
-    """Whether the device at sysfs dir `d` has no serial string at all, such as an FT2232 without its
-    EEPROM (ESP32-S2-Kaluga-1), so it cannot be the adapter asked for: its cached device descriptor
-    says iSerialNumber 0 (USB 2.0 9.6.1), and it has no `serial` attribute. An absent attribute
-    alone is not proof: the kernel also hides it when reading a nonzero index's string failed."""
-    if os.path.lexists(os.path.join(d, 'serial')):
-        return False
-    try:
-        # the cached descriptor, copied without the device lock (v6.12 sysfs.c descriptors_read)
-        with open(os.path.join(d, 'descriptors'), 'rb') as f:
-            desc = f.read(18)
-    except OSError:
-        return False
-    return len(desc) == 18 and desc[16] == 0
 
 
 def _walk(serial: str, ids, ruled_out, what: str) -> list:
@@ -707,7 +660,7 @@ def _usj_walk(serial: str) -> list:
 
 
 def _ftdi_walk(serial: str) -> list:
-    return _walk(serial, FTDI_VID_PIDS, _no_serial, 'FTDI')
+    return _walk(serial, FTDI_VID_PIDS, route_mod.no_serial_string, 'FTDI')
 
 
 def _stable(walk, serial: str, what: str) -> tuple:
@@ -765,39 +718,14 @@ def usj_node(serial: str) -> str:
     return os.path.join(USBFS_ROOT, f'{bus:03d}', f'{dev:03d}')
 
 
-PORT_UID = 'port:'
-PORT_ANY = PORT_UID + 'any'
-
-
-def is_port_uid(uid: str) -> bool:
-    """Whether an FTDI route's uid names a serial-less adapter (an FT2232 without its EEPROM, as on
-    ESP32-S2-Kaluga-1), which has nothing else to name it by: `port:<bus-port>`, whatever
-    serial-less adapter is cabled there, or PORT_ANY, the host's only one wherever it is plugged."""
-    return uid == PORT_ANY or (uid.startswith(PORT_UID)
-                               and bool(usb_observe.BUSPORT_RE.fullmatch(uid[len(PORT_UID):])))
-
-
-def _serialless_ftdi() -> str:
-    """The bus-port of the host's only FTDI JTAG adapter (FTDI_VID_PIDS) without a serial string;
-    RuntimeError when there is none, several, or one whose serial cannot be ruled out."""
-    found, unknown = [], []
-    for dev in sorted(usb_observe.usb_devices(vid='0403'), key=lambda x: x['busport']):
-        if (dev['vid'], dev['pid']) not in FTDI_VID_PIDS or os.path.lexists(os.path.join(dev['dir'], 'serial')):
-            continue
-        # no `serial` attribute but a string index: the kernel's read of it failed, so it may have one
-        (found if _no_serial(dev['dir']) else unknown).append(dev['busport'])
-    if unknown:
-        raise RuntimeError(f'FTDI {PORT_ANY}: cannot rule out {", ".join(unknown)} (serial unreadable)')
-    if len(found) != 1:
-        raise RuntimeError(f'FTDI {PORT_ANY}: want one serial-less {FTDI_IDS_TEXT}, found {", ".join(found) or "none"}')
-    return found[0]
+PORT_UID, PORT_ANY, is_port_uid = route_mod.PORT_UID, route_mod.PORT_ANY, route_mod.is_port_uid
 
 
 def _ftdi_port(uid: str) -> tuple:
     """(busport, bus, dev, enumeration) once the device at `uid`'s bus-port, or PORT_ANY's, is an
     FTDI JTAG adapter without a serial string, all read within one enumeration: an adapter with a
     serial is named by it, never by its port."""
-    busport = _location(uid, _serialless_ftdi() if uid == PORT_ANY else uid[len(PORT_UID):], 'FTDI')
+    busport = _location(uid, route_mod.serialless_ftdi() if uid == PORT_ANY else uid[len(PORT_UID):], 'FTDI')
     d = os.path.join(usb_observe.SYS_USB_DEVICES, busport)
     ino = usb_observe.enumeration_id(d)
     try:
@@ -807,7 +735,7 @@ def _ftdi_port(uid: str) -> tuple:
         ids = None
     if ino is None or ids not in FTDI_VID_PIDS:
         raise RuntimeError(f'FTDI {uid}: no {FTDI_IDS_TEXT} there (found {ids})')
-    no_serial = _no_serial(d)
+    no_serial = route_mod.no_serial_string(d)
     if usb_observe.enumeration_id(d) != ino:
         raise RuntimeError(f'FTDI {uid}: re-enumerated during resolution')
     if not no_serial:
@@ -1206,7 +1134,7 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
     if port_id is not None:
         location = port_id[0]
     else:
-        location = ftdi_location(flasher['uid']) if _ftdi_route(cfgs) else usj_location(flasher['uid'])
+        location = ftdi_location(flasher['uid']) if route_mod.is_ftdi_route(cfgs) else usj_location(flasher['uid'])
     out = tempfile.mkdtemp(prefix='hil_openocd_esp_', dir=workdir)
     port, token = esp_session.free_ports(1)[0], secrets.token_hex(8)
     s = Session(server_argv(tool, cfgs, location, flasher['uid'], tcl_port=port, token=token,
@@ -1708,7 +1636,7 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
     writes nothing unless admit_security admits that evidence, recorded as `session['security']`."""
     _admit_session(retains_lock)
     chip, cfgs = admit(flasher)
-    ftdi = _ftdi_route(cfgs)
+    ftdi = route_mod.is_ftdi_route(cfgs)
     if ftdi:
         if security is not None:
             raise ValueError(f'FTDI route {flasher.get("uid")!r} takes no security: it reads the eFuses itself')

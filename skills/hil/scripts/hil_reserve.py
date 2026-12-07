@@ -16,7 +16,18 @@ every value of a `uids` map (the serial each image enumerates with) in an entry 
 `dev_attached` lists (devices on the board's own USB host port, which this host never sees, some
 with serials as weak as "0"), compared in the form udev's
 usb_id gives a serial (whitespace runs and unsafe characters as `_`), case-insensitively; two
-roster identities that become one that way are refused. The contract's Hosts/rosters is the roster list: the check refuses what
+roster identities that become one that way are refused. A `jlink` flasher's all-digit uid also
+matches a SEGGER (1366) node whose serial is it zero-padded, as a J-Link reports it (the registry
+keys 683944004, the probe serves 000683944004; usb_observe.jlink_serial_match), unless the walk
+shows that number spelled two ways; a roster identity equal to it but for that padding is refused.
+An `openocd_esp` flasher's `port:` uid (its FTDI route only: openocd_esp_route) is no serial but
+names a serial-less FTDI adapter, an FT2232 without its EEPROM (the ESP32-S2-Kaluga-1's): a node
+with FTDI_VID_PIDS, no `serial` attribute and a cached iSerialNumber 0, read within one
+enumeration, is covered by `port:<its bus-port>` or by `port:any` when it is the host's only such
+adapter (resolved once per walk). A concrete `port:` uid stays literal: after a controller
+operation renumbers the bus it names nothing, so the node shows uncovered until the roster or
+registry is updated; `port:any` follows it.
+The contract's Hosts/rosters is the roster list: the check refuses what
 the rosters do not explain, it never infers an inventory.
 
 check (read-only, exit 0 covered / 1 refused / 2 usage): walks the device directories under
@@ -46,7 +57,8 @@ and proceeds, as its own guard says). Then it reaps for one budget until no chil
 (ECHILD: every orphan of the command reparents to it, so that proves the subtree ended) and
 validates: the command exited 0 and the subtree is
 back: every pre-operation node with its sysfs serial readable and matching its identity (a
-udev record is admission evidence, never restoration evidence), nothing new, all of it
+udev record is admission evidence, never restoration evidence), a serial-less adapter again
+proven serial-less with its vendor and product, nothing new, all of it
 covered. That restoration check repeats twice a second until it holds or one more budget has
 passed, every read bounded by that same deadline, since siblings
 re-enumerate one after another after the target. Only a restored subtree releases the
@@ -138,7 +150,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FILES = ('skills/hil/scripts/hil_load.py', 'skills/hil/scripts/hil_lock.py', 'skills/hil/scripts/hil_process.py',
          'skills/hil/scripts/usb_observe.py', 'skills/usb-kernel-recover/scripts/usb_recover.sh',
          'skills/usb-kernel-recover/scripts/root_port_cycle.py', 'skills/hil/scripts/hil_root.py',
-         'skills/hil/scripts/hil_boards.py', 'skills/hil/boards.json')
+         'skills/hil/scripts/hil_boards.py', 'skills/hil/boards.json', 'skills/hil/scripts/openocd_esp_route.py')
 
 
 def _hil_load():
@@ -160,11 +172,13 @@ uo = hil_load.load_file('skills/hil/scripts/usb_observe.py')
 hil_root = hil_load.load_file('skills/hil/scripts/hil_root.py')
 hil_boards = hil_load.load_file('skills/hil/scripts/hil_boards.py')
 hil_process = hil_load.load_file('skills/hil/scripts/hil_process.py')
+route_mod = hil_load.load_file('skills/hil/scripts/openocd_esp_route.py')
 
 LOCK_NAME_RE = hil_boards.LOCK_NAME_RE
 UDEV_UNSAFE_RE = re.compile(r'[^A-Za-z0-9#+.:=@_-]')   # what usb_id turns into '_' after whitespace runs
 IDENTITY_KEYS = ('uid', 'uart_uid', 'serial')
 IMAGE_UIDS = 'uids'       # {image: the serial it enumerates with}: each value is the DUT's identity (arduino_hil)
+JLINK_VID = '1366'        # hil_flash.PROBE_VIDS['jlink']: the only vendor whose serial may be zero-padded
 HUB_CLASS = '09'
 VERB_SCOPE = {'root-cycle': 'root', 'hub-cycle': 'hub', 'pci-rebind': 'controller', 'pci-bind': 'controller'}
 SCOPE_NAME = {'root': 'root port', 'hub': 'hub', 'controller': 'controller'}
@@ -228,11 +242,13 @@ def _identities(obj, out):
 
 
 def load_rosters(paths):
-    """[roster file] -> {'locks': sorted lock names, 'identities': {identity: {locks}}}.
-    Each entry is resolved through agentrc's board registry (hil_boards), so its probe serial is an
-    identity too, and a registered board's lock is the registry's. A DUT uid, any image's `uids`
-    serial included, under two lock names is a conflict; any other identity may serve several."""
-    locks, ids, duts, raw_of = set(), {}, {}, {}
+    """[roster file] -> {'locks': sorted lock names, 'identities': {identity: {locks}}, 'jlink':
+    {digits without leading zeros: identity}, 'ports': {port uid: {locks}}}. Each entry is resolved
+    through agentrc's board registry (hil_boards), so its probe serial is an identity too, and a
+    registered board's lock is the registry's. A DUT uid, any image's `uids` serial included, under
+    two lock names is a conflict; any other identity may serve several. `jlink` and `ports` carry the
+    module docstring's J-Link padding and `port:` uid rules."""
+    locks, ids, duts, raw_of, jlinks, ports = set(), {}, {}, {}, set(), {}
     for path in paths:
         try:
             with open(path) as f:
@@ -258,6 +274,15 @@ def load_rosters(paths):
             for uid in sorted(dut):
                 if duts.setdefault(uid, lock) != lock:
                     raise Refused(f'uid {uid} names two boards: {duts[uid]} and {lock}')
+            flasher = e.get('flasher') or {}
+            if flasher.get('name') == 'openocd_esp' and isinstance(flasher.get('uid'), str) \
+                    and route_mod.is_port_uid(flasher['uid']):
+                try:
+                    route_mod.route(flasher)
+                except ValueError as err:
+                    raise Refused(f'roster {path}: {e["name"]}: {err}')
+                ports.setdefault(flasher['uid'], set()).add(lock)
+                e = dict(e, flasher=dict(flasher, uid=None))      # a port, not a serial
             found = set()
             _identities(e, found)
             for raw in found:
@@ -265,7 +290,13 @@ def load_rosters(paths):
                 if raw_of.setdefault(i, raw) != raw:
                     raise Refused(f'identities {raw_of[i]!r} and {raw!r} are one and the same to udev')
                 ids.setdefault(i, set()).add(lock)
-    return {'locks': sorted(locks), 'identities': ids}
+            if flasher.get('name') == 'jlink' and isinstance(flasher.get('uid'), str) and flasher['uid'].strip():
+                jlinks.add(identity(flasher['uid']))
+    padded = {number: j for j in sorted(jlinks) if (number := uo.jlink_number(j))}
+    for i in sorted(ids):
+        if (j := padded.get(uo.jlink_number(i))) and i != j:
+            raise Refused(f'identities {raw_of[j]!r} and {raw_of[i]!r} are one J-Link serial (zero padding)')
+    return {'locks': sorted(locks), 'identities': ids, 'jlink': padded, 'ports': ports}
 
 
 # --- coverage ------------------------------------------------------------------------------
@@ -287,8 +318,9 @@ def top(busport, scope):
 
 
 def _read_node(d, name, deadline, cached):
-    """One device directory's {serial, udev, identity, cls, ino}; None when it vanished mid-walk
-    (the second walk reports the difference)."""
+    """One device directory's {serial, udev, identity, cls, vid, pid, serialless, ino}; None when it
+    vanished mid-walk (the second walk reports the difference). `serialless` is an FTDI JTAG adapter
+    (openocd_esp_route.FTDI_VID_PIDS) proven to have no serial string, read within one enumeration."""
     try:
         ino = os.stat(d + '/').st_ino
     except FileNotFoundError:
@@ -296,6 +328,7 @@ def _read_node(d, name, deadline, cached):
     except OSError as e:
         raise Refused(f'{name}: cannot inspect ({e.strerror})')
     cls = _bounded(os.path.join(d, 'bDeviceClass'), deadline)
+    vid, pid = (_bounded(os.path.join(d, a), deadline) for a in ('idVendor', 'idProduct'))
     serial = _bounded(os.path.join(d, 'serial'), deadline)
     udev = None
     if serial is None and cached:
@@ -303,14 +336,57 @@ def _read_node(d, name, deadline, cached):
         if bus and dev and bus.isdigit() and dev.isdigit():
             udev = uo.udev_serial(int(bus), int(dev))
     ident = identity(serial) if serial else identity(udev) if udev else None
-    return {'serial': serial, 'udev': udev, 'identity': ident or None, 'cls': cls, 'ino': ino}
+    serialless = False
+    if not ident and (vid, pid) in route_mod.FTDI_VID_PIDS:
+        serialless = route_mod.no_serial_string(d)
+        if time.monotonic() > deadline:
+            raise OverBudget('coverage check over budget: subtree uninspectable')
+        if serialless and uo.enumeration_id(d) != ino:
+            raise Refused(f'{name}: re-enumerated while inspected')
+    return {'serial': serial, 'udev': udev, 'identity': ident or None, 'cls': cls, 'vid': vid, 'pid': pid,
+            'serialless': serialless, 'ino': ino}
 
 
-def walk(busport, identities, deadline, cached=True, scope='root'):
-    """The subtree `top(busport, scope)` heads: {name: {serial, udev, identity, cls, ino,
-    covered, why}}. `serial` is the sysfs read; `udev` its record, consulted only when sysfs
-    did not answer and `cached` allows it (admission, never restoration). Raises Refused on
-    a budget overrun; the target itself must be present."""
+def _port_any(nodes, rosters, deadline):
+    """(the bus-port PORT_ANY names, '') once per walk when a roster names it and the walk holds a
+    serial-less FTDI, else (None, why or ''); the node there must be the one the walk read."""
+    if route_mod.PORT_ANY not in rosters['ports'] or not any(n['serialless'] for n in nodes.values()):
+        return None, ''
+    if time.monotonic() > deadline:
+        raise OverBudget('coverage check over budget: subtree uninspectable')
+    try:
+        busport, why = route_mod.serialless_ftdi(), ''
+    except RuntimeError as e:
+        busport, why = None, str(e)
+    if time.monotonic() > deadline:
+        raise OverBudget('coverage check over budget: subtree uninspectable')
+    if busport is None:
+        return None, why
+    if busport in nodes and uo.enumeration_id(os.path.join(uo.SYS_USB_DEVICES, busport)) != nodes[busport]['ino']:
+        raise Refused(f'{busport}: re-enumerated while inspected')
+    return busport, ''
+
+
+def _port_cover(name, ports, port_any):
+    """(locks, why) of a serial-less FTDI node by the roster port uids naming it: `port:<name>`, or
+    PORT_ANY when that resolved to this node; two naming it for different locks explain nothing."""
+    any_at, any_why = port_any
+    named = [locks for uid, locks in ports.items()
+             if uid == route_mod.PORT_UID + name or (uid == route_mod.PORT_ANY and any_at == name)]
+    if not named:
+        return None, 'serial-less FTDI adapter, named by no roster port uid' + (f' ({any_why})' if any_why else '')
+    if any(locks != named[0] for locks in named):
+        return None, 'serial-less FTDI adapter, named by port uids of different boards'
+    if not uo.usb_location_ok(name):
+        return None, f'serial-less FTDI adapter at {name}, a bus-port openocd cannot match'
+    return sorted(named[0]), ''
+
+
+def walk(busport, rosters, deadline, cached=True, scope='root'):
+    """The subtree `top(busport, scope)` heads: {name: _read_node's fields plus covered and why},
+    judged against load_rosters' `rosters`. `serial` is the sysfs read; `udev` its
+    record, consulted only when sysfs did not answer and `cached` allows it (admission, never
+    restoration). Raises Refused on a budget overrun; the target itself must be present."""
     root = top(busport, scope)
     nodes = {}
     for d in sorted(glob.glob(os.path.join(uo.SYS_USB_DEVICES, f'{root}*'))):
@@ -323,28 +399,45 @@ def walk(busport, identities, deadline, cached=True, scope='root'):
         raise OverBudget('coverage check over budget: subtree uninspectable')
     if busport not in nodes:
         raise Refused(f'no device at {busport}')
-    return _judge(nodes, identities)
+    return _judge(nodes, rosters, _port_any(nodes, rosters, deadline))
 
 
-def _judge(nodes, identities):
+def _jlink_number(n):
+    return uo.jlink_number(n['identity']) if n['vid'] == JLINK_VID and n['identity'] else None
+
+
+def _judge(nodes, rosters, port_any):
     """Sets each port node's `covered` (the locks or 'hub' explaining it, None when nothing
-    does) and `why`; a node already judged (a root hub) is left as it is."""
+    does) and `why`; a node already judged (a root hub) is left as it is. `port_any` is _port_any's."""
+    identities, padded = rosters['identities'], rosters['jlink']
+    spellings = {}
+    for n in nodes.values():
+        if (number := _jlink_number(n)) in padded:
+            spellings.setdefault(number, set()).add(n['identity'])
     for name in sorted(nodes, key=lambda n: -n.count('.')):   # leaves first, so a hub sees its children judged
         n = nodes[name]
         if 'covered' in n:
             continue
         sn = n['identity']
         children = [c for c in nodes if c.startswith(name + '.') and c.count('.') == name.count('.') + 1]
+        number = _jlink_number(n)
         if n['cls'] is None:
             n['covered'], n['why'] = None, 'class unreadable'
+        elif number in padded and len(spellings[number]) > 1:
+            n['covered'], n['why'] = None, (f'serials {", ".join(sorted(spellings[number]))} are one J-Link '
+                                            f'serial but for zero padding')
         elif sn and sn in identities:
             n['covered'], n['why'] = sorted(identities[sn]), ''
+        elif number in padded:
+            n['covered'], n['why'] = sorted(identities[padded[number]]), ''
         elif n['cls'] == HUB_CLASS and children and all(nodes[c]['covered'] for c in children):
             n['covered'], n['why'] = ['hub'], ''
         elif n['cls'] == HUB_CLASS and not children:
             n['covered'], n['why'] = None, 'empty hub, nothing identifies it'
         elif n['cls'] == HUB_CLASS:
             n['covered'], n['why'] = None, 'hub with an uncovered child'
+        elif n['serialless']:
+            n['covered'], n['why'] = _port_cover(name, rosters['ports'], port_any)
         elif sn is None:
             n['covered'], n['why'] = None, 'no identity: serial unreadable or absent, none recorded by udev'
         else:
@@ -353,11 +446,13 @@ def _judge(nodes, identities):
 
 
 def shown(n):
+    if n['serialless']:
+        return f'none, FTDI {n["vid"]}:{n["pid"]}'
     return n['serial'] or (f'{n["udev"]} (udev)' if n['udev'] else '-')
 
 
 def snapshot(nodes):
-    return {name: (n['identity'], n['ino']) for name, n in nodes.items()}
+    return {name: (n['identity'], n['serialless'], n['ino']) for name, n in nodes.items()}
 
 
 def gaps(nodes):
@@ -367,8 +462,8 @@ def gaps(nodes):
 def check(busport, rosters, budget, scope='root'):
     """Two walks within one budget; returns the nodes or raises Refused naming every gap."""
     deadline = time.monotonic() + budget
-    first = walk(busport, rosters['identities'], deadline, scope=scope)
-    second = walk(busport, rosters['identities'], deadline, scope=scope)
+    first = walk(busport, rosters, deadline, scope=scope)
+    second = walk(busport, rosters, deadline, scope=scope)
     if snapshot(first) != snapshot(second):
         raise Refused('the subtree changed during the check')
     bad = gaps(second)
@@ -686,6 +781,12 @@ def _not_back(label, n, got):
     """Why the node `n` (pre-operation) is not back as `got` (its fresh sysfs look), or None."""
     if got is None:
         return f'{label} (serial {shown(n)}) not back: absent'
+    if n['serialless']:
+        # by its port path; a controller look matches it by key, so a renumbered bus still finds it
+        if got['serialless'] and (got['vid'], got['pid']) == (n['vid'], n['pid']):
+            return None
+        now = shown(got) if got['serialless'] else got['serial'] or 'unproven'
+        return f'{label} (serial {shown(n)}) not back: serial {now}'
     if n['identity'] is None:
         # a hub without a serial stays without one
         return f'{label} (no serial) not back: serial {got["serial"]}' if got['serial'] is not None else None
@@ -701,7 +802,7 @@ def restoration_gaps(before, busport, rosters, deadline, scope='root'):
     every pre-operation node present with a readable serial matching its identity, and
     nothing new."""
     try:
-        after = walk(busport, rosters['identities'], deadline, cached=False, scope=scope)
+        after = walk(busport, rosters, deadline, cached=False, scope=scope)
     except OverBudget:
         raise
     except Refused as e:                  # the target itself absent, or a node uninspectable: a gap, looked at again
@@ -733,7 +834,7 @@ def controller_state(addr, deadline):
     return {'ids': ids, 'driver': driver}
 
 
-def controller_walk(addr, identities, deadline, cached=True):
+def controller_walk(addr, rosters, deadline, cached=True):
     """Every bus the controller owns, as walk's nodes under their sysfs names, each with a
     `key` that survives a renumbering: its root hub's speed and its port path (`480M-2.7`
     for 17-2.7 under a 480 Mbps usb17). Root hubs are nodes too, covered by the controller."""
@@ -761,8 +862,8 @@ def controller_walk(addr, identities, deadline, cached=True):
             raise Refused(f'{speeds[speed]} and {root} are both {speed} Mbps root hubs of {addr}: '
                           'their buses cannot be told apart across a renumbering')
         speeds[speed] = root
-        nodes[root] = {'serial': None, 'udev': None, 'identity': None, 'cls': HUB_CLASS, 'ino': ino,
-                       'key': f'{speed}M', 'covered': ['controller'], 'why': ''}
+        nodes[root] = {'serial': None, 'udev': None, 'identity': None, 'cls': HUB_CLASS, 'vid': None, 'pid': None,
+                       'serialless': False, 'ino': ino, 'key': f'{speed}M', 'covered': ['controller'], 'why': ''}
         bus = m.group(1)
         for dev in sorted(glob.glob(os.path.join(uo.SYS_USB_DEVICES, f'{bus}-*'))):
             name = os.path.basename(dev)
@@ -772,7 +873,7 @@ def controller_walk(addr, identities, deadline, cached=True):
                 nodes[name] = dict(n, key=f'{speed}M-{name.split("-", 1)[1]}')
     if time.monotonic() > deadline:
         raise OverBudget('coverage check over budget: controller uninspectable')
-    return _judge(nodes, identities)
+    return _judge(nodes, rosters, _port_any(nodes, rosters, deadline))
 
 
 def check_controller(addr, rosters, budget, verb=None):
@@ -784,8 +885,8 @@ def check_controller(addr, rosters, budget, verb=None):
         raise Refused(f'no driver bound to {addr}: pci-bind attaches one')
     if verb == 'pci-bind' and state['driver'] is not None:
         raise Refused(f'{addr} already has a driver bound ({state["driver"]})')
-    first = controller_walk(addr, rosters['identities'], deadline)
-    second = controller_walk(addr, rosters['identities'], deadline)
+    first = controller_walk(addr, rosters, deadline)
+    second = controller_walk(addr, rosters, deadline)
     if snapshot(first) != snapshot(second) or controller_state(addr, deadline) != state:
         raise Refused('the controller changed during the check')
     bad = gaps(second)
@@ -836,7 +937,7 @@ def controller_gaps(state, before, addr, rosters, deadline, seen):
     if state['driver'] is not None and now['driver'] != state['driver']:
         problems.append(f'{addr}: bound to {now["driver"]}, was {state["driver"]}')
     try:
-        after = controller_walk(addr, rosters['identities'], deadline, cached=False)
+        after = controller_walk(addr, rosters, deadline, cached=False)
     except OverBudget:
         raise
     except Refused as e:
