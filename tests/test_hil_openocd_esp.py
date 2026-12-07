@@ -1095,6 +1095,8 @@ class Lifecycle(SessionCase):
         self.assertEqual((op.returncode, op.attempts[0].cleanup), (0, 'done'))
         self.assertIn('No space left on device', op.session['receiptError'])
         self.assertEqual(self.tcl()[-2:], ['reset run', 'shutdown'])
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': op.session['receipt'], 'uid': os.geteuid()}],
+                         'a receipt that does not prove the end keeps its entry (#620)')
 
 
 class EventFailures(unittest.TestCase):
@@ -1577,7 +1579,7 @@ class PendingRegistry(SessionCase):
     def test_a_pending_reset_refuses_the_next_flash_reset_and_read_until_it_ends(self):
         op = self.reset(script={'reset run': 'event:reset-assert-post'})
         self.assertPending(op)
-        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': op.session['receipt']}])
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': op.session['receipt'], 'uid': os.geteuid()}])
         app = self.root / 'app.bin'
         app.write_bytes(b'\xe9' + b'\0' * 4095)
         seg = {'offset': 0x10000, 'file': str(app), 'size': 4096}
@@ -1592,7 +1594,7 @@ class PendingRegistry(SessionCase):
             with self.subTest(op=name), self.assertRaisesRegex(RuntimeError, 'not proven ended.*openocd_esp session'):
                 call()
         self.assertEqual(self.tcl(), tcl, 'a refused operation reaches no server')
-        with mock.patch.object(oe, 'session_state', return_value='ended'):
+        with mock.patch.object(oe, 'session_observation', return_value=('ended', False)):
             self.assertEqual(oe.pending_refusal(SERIAL), '')
         self.assertFalse(os.path.exists(oe.pending(SERIAL).path))
 
@@ -1679,7 +1681,24 @@ class PendingRegistry(SessionCase):
             self.reset(script={'reset run': 'event:reset-assert-post'})
         op = cm.exception.operation
         self.assertPending(op)
-        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': op.session['receipt']}])
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': op.session['receipt'], 'uid': os.geteuid()}])
+
+    def test_an_interrupt_after_an_ended_session_is_built_leaves_nothing_listed(self):
+        """#620: a raised Operation whose session ended withdrew its own entry as its receipt closed, though the
+        raised path through _held_run clears nothing."""
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, old)
+        real = oe._finish
+
+        def finish(*a, **k):
+            op = real(*a, **k)
+            if 'error' not in k and len(a) == 1:
+                signal.raise_signal(signal.SIGINT)
+            return op
+        with mock.patch.object(oe, '_finish', finish), self.assertRaises(KeyboardInterrupt) as cm:
+            self.reset()
+        self.assertEnded(cm.exception.operation)
+        self.assertEqual(oe.pending(SERIAL).read(), [])
 
     def test_a_session_is_listed_before_its_server_is_spawned(self):
         """agentrc#214 (ci.lan P4): a SIGKILL between the spawn and the latch left a live openocd that
@@ -1694,7 +1713,7 @@ class PendingRegistry(SessionCase):
             op = self.reset()
         self.assertEnded(op)
         (listed,), = seen
-        self.assertEqual(listed, {'receipt': op.session['receipt']})
+        self.assertEqual(listed, {'receipt': op.session['receipt'], 'uid': os.geteuid()})
         self.assertEqual(oe.pending(SERIAL).read(), [], 'an ended session clears its entry')
 
     def test_a_receipt_that_could_not_be_written_is_relisted_by_its_record(self):
@@ -1711,7 +1730,7 @@ class PendingRegistry(SessionCase):
         op = cm.exception.operation
         (receipt,) = op.receipts
         self.assertIsInstance(receipt, dict)
-        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': receipt}])
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': receipt, 'uid': os.geteuid()}])
         self.reap()
 
     def test_a_server_that_never_spawned_withdraws_its_entry(self):
@@ -1732,6 +1751,21 @@ class PendingRegistry(SessionCase):
             self.reset()
         self.assertEqual(self.pids(), [])
 
+    def test_a_session_that_ended_withdraws_its_own_entry_and_leaves_the_rest(self):
+        """#620: the owner retires its write-ahead entry once its final receipt proves the end, on any path through
+        _run, beside entries it did not list; a record that cannot change keeps it, said in the operation."""
+        oe.pending(SERIAL).add([{'receipt': '/w/other.json'}])
+        op = self.session()
+        self.assertEnded(op)
+        self.assertIsNone(op.session['withdrawError'])
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': '/w/other.json'}])
+        with mock.patch.object(oe.hil_lock.PendingSessions, 'withdraw', side_effect=OSError(30, 'Read-only file system')):
+            op = self.session()
+        self.assertEnded(op)
+        self.assertIn('Read-only file system', op.session['withdrawError'])
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': '/w/other.json'},
+                                                     {'receipt': op.session['receipt'], 'uid': os.geteuid()}])
+
     def test_an_ended_reset_lists_nothing(self):
         self.assertEnded(self.reset())
         self.assertEqual(oe.pending(SERIAL).read(), [])
@@ -1749,6 +1783,27 @@ class PendingRecord(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = oe.main(['pending', '--serial', SERIAL, *argv])
         return rc, json.loads(out.getvalue())
+
+    def test_a_receipt_this_user_cannot_read_still_refuses_and_names_who_listed_it(self):
+        """#620: a session receipt this user may not read proves nothing, so it still refuses; the refusal says so and
+        names the user that listed it, who can recheck it with `pending`, instead of an `end` this user cannot run."""
+        me = os.geteuid()
+        oe.pending(SERIAL).add([{'receipt': '/w/a/receipt.json', 'uid': me}, {'receipt': '/w/b/receipt.json'},
+                                {'receipt': '/w/c/receipt.json', 'uid': True}])
+        denied = mock.patch.object(oe.receipt_state, 'open', side_effect=PermissionError(13, 'Permission denied'), create=True)
+        with denied:
+            why = oe.pending_refusal(SERIAL)
+            rc, result = self.cli()
+        self.assertIn(f'receipt /w/a/receipt.json (unreadable by uid {me}: permission denied)', why)
+        self.assertIn(f'receipt /w/c/receipt.json (unreadable by uid {me}: permission denied)', why)
+        self.assertIn(f'`hil_openocd_esp.py pending --serial {SERIAL}` run as an unknown user or uid {me} (', why,
+                      'b names no uid and c a bool: both an unknown user')
+        self.assertEqual(len(oe.pending(SERIAL).read()), 3, 'kept: an unreadable receipt proves no end')
+        self.assertEqual((rc, result['outcome']), (1, 'refused'))
+        self.assertIn('permission denied', result['sessions'][2]['describe'])
+        why = oe.pending_refusal(SERIAL)
+        self.assertNotIn('permission denied', why, 'a missing receipt is not a permission problem')
+        self.assertIn('end a session with', why)
 
     def test_latch_lists_an_operations_receipts_or_names_what_left_none(self):
         self.assertEqual(oe.latch(SERIAL, None, 'x'), [])
@@ -1781,7 +1836,7 @@ class PendingRecord(unittest.TestCase):
     def test_an_earlier_versions_port_record_refuses_either_port_uid_until_its_entries_end(self):
         """Greptile: a jtag-port_<bus-port> record the earlier version left was no longer read."""
         legacy = oe.hil_lock.PendingSessions('jtag-port_5-4.2', oe.PENDING_KIND)
-        running = mock.patch.object(oe, 'session_state', return_value='running')
+        running = mock.patch.object(oe, 'session_observation', return_value=('running', False))
         for uid in ('port:5-4.2', 'port:any'):
             with self.subTest(uid=uid), running:
                 for judge in (oe.pending_refusal, lambda u: oe.pending_main(u)[1]['refusal'],
@@ -1793,7 +1848,7 @@ class PendingRecord(unittest.TestCase):
         with running:
             self.assertIn('ftdi-serialless', oe.pending_refusal('port:21-1.3'), 'moved into the one record')
         self.assertEqual((legacy.read(), oe.pending('port:any').read()), ([], [{'receipt': '/w/receipt.json'}]))
-        with mock.patch.object(oe, 'session_state', return_value='ended'):
+        with mock.patch.object(oe, 'session_observation', return_value=('ended', False)):
             self.assertEqual(oe.pending_refusal('port:any'), '')
 
     def test_a_serial_whose_record_an_earlier_port_record_would_be_is_refused(self):
@@ -1826,7 +1881,7 @@ class PendingRecord(unittest.TestCase):
         oe.pending(SERIAL).add([{'receipt': self.tracked}, {'receipt': '/w/receipt.json'}, {'receipt': bare},
                                 {'receipt': '/w/ended.json'}])
         oe._UNLISTED[SERIAL] = [{'receipt': '/w/unlisted.json'}]
-        ended = mock.patch.object(oe, 'session_state', lambda r: 'ended' if r == '/w/ended.json' else 'running')
+        ended = mock.patch.object(oe, 'session_observation', lambda r: ('ended' if r == '/w/ended.json' else 'running', False))
         with ended, mock.patch.object(oe.hil_process, 'recheck', return_value='running'):
             self.assertEqual(oe.pending_entries(SERIAL), {'receipts': [self.tracked],
                                                           'retained': ['/w/unlisted.json', '/w/receipt.json'],
@@ -1997,6 +2052,35 @@ class End(SessionCase):
         self.assertEqual(self.end(path)[0], 0)
         self.assertEqual(self.end(path)[1]['outcome'], 'alreadyEnded')
 
+    def test_end_withdraws_its_entry_from_the_probes_record_and_says_when_it_could_not(self):
+        """#620: the owner's `end` retires the write-ahead entry its receipt proves ended, so another user (a CI runner,
+        who cannot read the owner's 0600 receipt) is not refused for it; a relative --receipt names the same entry."""
+        path = self.pending()
+        oe.pending(SERIAL).add([{'receipt': '/w/other.json'}])
+        alias = self.root / 'alias'
+        alias.symlink_to(self.work)
+        aliased = str(alias / Path(path).relative_to(self.work))
+        oe.pending(SERIAL).add([{'receipt': aliased}])      # a session given its workdir through a symlink
+        rel = os.path.relpath(path)
+        rc, result = self.end(rel)
+        self.assertEqual((rc, result['outcome'], result['withdrawn']), (0, 'ended', True))
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': '/w/other.json'}], 'only its own entries go, by any path')
+        rc, result = self.end(path)
+        self.assertEqual((rc, result['outcome'], result['withdrawn']), (0, 'alreadyEnded', True), 'absent again: idempotent')
+        rec = self.receipt(path)
+        legacy = Path(path).with_name('legacy.json')
+        legacy.write_text(json.dumps({k: v for k, v in rec.items() if k != 'serial'}))
+        rc, result = self.end(str(legacy))
+        self.assertEqual((rc, result['outcome'], result['withdrawn']), (0, 'alreadyEnded', False))
+        self.assertIn('names no probe serial', result['withdrawError'])
+        self.assertIn('pending --serial', result['withdrawError'])
+        oe.pending(SERIAL).add([{'receipt': path}])
+        with mock.patch.object(oe.hil_lock.PendingSessions, 'withdraw', side_effect=OSError(30, 'Read-only file system')):
+            rc, result = self.end(path)
+        self.assertEqual((rc, result['outcome'], result['withdrawn']), (0, 'alreadyEnded', False))
+        self.assertIn('Read-only file system', result['withdrawError'])
+        self.assertIn({'receipt': path}, oe.pending(SERIAL).read(), 'kept, where it refuses as before')
+
     def test_an_interrupt_as_the_lock_is_taken_does_not_keep_it(self):
         path = self.pending()
         old = signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -2042,11 +2126,12 @@ class End(SessionCase):
             oe._latched(BOARD, lambda s: None, workdir=str(self.work), timeout=5, openocd=str(self.exe))
         path = cm.exception.operation.session['receipt']
         self.assertEqual((self.receipt(path)['init'], self.receipt(path)['submitted']), (None, 0))
-        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': path}])
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': path, 'uid': os.geteuid()}])
         self.assertIn('end --receipt', oe.pending_refusal(SERIAL))
         n = len(self.tcl())
         rc, result = self.end(path)
-        self.assertEqual((rc, result['outcome'], result['done']), (0, 'ended', ''))
+        self.assertEqual((rc, result['outcome'], result['done'], result['withdrawn']), (0, 'ended', '', True))
+        self.assertEqual(oe.pending(SERIAL).read(), [], 'end withdrew its own entry, no later recheck needed (#620)')
         self.assertEqual(self.after(n), ['token?', 'done?', 'shutdown'])
         rec = self.receipt(path)
         self.assertEqual((rec['closed'], rec['cleanup'], rec['end']['shutdownOnly']), (True, 'done', 'init never sent'))
@@ -2412,6 +2497,12 @@ class SessionState(unittest.TestCase):
                         {**self.rec, 'startTime': None}, {k: v for k, v in self.rec.items() if k != 'pid'}, []):
             with self.subTest(receipt=receipt):
                 self.assertEqual(oe.session_state(receipt), 'unreadable')
+
+    def test_a_receipt_this_user_may_not_read_is_told_from_a_missing_one(self):
+        with mock.patch.object(oe.receipt_state, 'open', side_effect=PermissionError(13, 'Permission denied'), create=True):
+            self.assertEqual(oe.session_observation(str(self.d / 'r.json')), ('unreadable', True))
+        self.assertEqual(oe.session_observation(str(self.d / 'none.json')), ('unreadable', False))
+        self.assertEqual(oe.session_observation({**self.rec, 'closed': True, 'cleanup': 'done'}), ('ended', False))
 
     def test_the_receipt_reader_loads_alone_with_every_state(self):
         # a lock keeper loads only the reader, so none of the provider's dependencies may be needed

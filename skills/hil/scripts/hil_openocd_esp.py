@@ -61,6 +61,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import pwd
 import re
 import shlex
 import secrets
@@ -102,7 +103,7 @@ hil_flash = hil_load.load_file('skills/hil/scripts/hil_flash.py')
 # Tcl token check, receipts and process identity
 esp_session = hil_load.load_file('skills/target-debug/scripts/esp_session.py')
 receipt_state = hil_load.load_file('skills/hil/scripts/hil_openocd_esp_receipt.py')
-session_state, _int = receipt_state.session_state, receipt_state._int
+session_state, session_observation, _int = receipt_state.session_state, receipt_state.session_observation, receipt_state._int
 receipt_kind, describe = receipt_state.receipt_kind, receipt_state.describe
 hil_lock = hil_load.load_file('skills/hil/scripts/hil_lock.py')
 
@@ -257,7 +258,7 @@ def receipt_ended(receipt) -> bool:
     malformed tracked receipt included, is not: it clears only with a reviewed recovery's note."""
     kind = receipt_kind(receipt)
     if kind == 'session':
-        return session_state(receipt) == 'ended'
+        return session_observation(receipt)[0] == 'ended'
     if kind == 'tracked':
         return _recheckable(receipt) and hil_process.recheck(receipt) == 'done'
     if kind == 'trackedDir':      # tidying nothing: a receipt listed apart rechecks from those files
@@ -344,10 +345,36 @@ def pending_refusal(serial: str) -> str:
     return _legacy_refusal(serial, record) or _list_unlisted(serial, record) or _judge(serial, record)[0]
 
 
+def _observed(receipt) -> tuple:
+    """(receipt_ended, denied) from one read of the receipt: `denied` when this user may not read a session's receipt
+    file, which then proves nothing."""
+    if receipt_kind(receipt) == 'session':
+        state, denied = session_observation(receipt)
+        return state == 'ended', denied
+    return receipt_ended(receipt), False
+
+
+def _lister(entry) -> str:
+    """Who listed a pending entry, by its optional `uid`: diagnostic only, never authority to clear it."""
+    uid = entry.get('uid')
+    if not _int(uid) or uid < 0:
+        return 'an unknown user'
+    try:
+        return f'uid {uid} ({pwd.getpwuid(uid).pw_name})'
+    except KeyError:
+        return f'uid {uid}'
+
+
+def _described(entry, denied) -> str:
+    """describe() of an entry's receipt, saying when this user could not read it (_remedy names who can)."""
+    text = describe(entry['receipt'])
+    return f'{text} (unreadable by uid {os.geteuid()}: permission denied)' if denied else text
+
+
 def _judged(record):
-    """One read of `record` as (entry, receipt_ended) pairs; None when it is unreadable."""
+    """One read of `record` as (entry, receipt_ended, denied) triples (_observed); None when it is unreadable."""
     sessions = record.read()
-    return None if sessions is None else [(e, receipt_ended(e['receipt'])) for e in sessions]
+    return None if sessions is None else [(e, *_observed(e['receipt'])) for e in sessions]
 
 
 def _judge(serial, record) -> tuple:
@@ -358,10 +385,10 @@ def _judge(serial, record) -> tuple:
         judged = _judged(record)
         if judged is None:
             return f'{record} is unreadable: a session may still run on USJ {serial}; {NEEDS_RECOVERY}', None
-        left = [e['receipt'] for e, ended in judged if not ended]
+        left = [(e, denied) for e, ended, denied in judged if not ended]
         if left:
             return (f'USJ {serial} has {len(left)} operation(s) not proven ended ({record}): '
-                    + '; '.join(describe(r) for r in left[:3]) + f'; {_remedy(left, serial)}'), judged
+                    + '; '.join(_described(e, denied) for e, denied in left[:3]) + f'; {_remedy(left, serial)}'), judged
         if judged:
             record.clear(lambda e: receipt_ended(e['receipt']))
     except hil_lock.PendingRefused as e:      # an entry listed since the read: ask again
@@ -372,10 +399,13 @@ def _judge(serial, record) -> tuple:
     return '', judged
 
 
-def _remedy(receipts, serial) -> str:
-    """What ends the refusal for these open receipts, by kind."""
-    kinds = {receipt_kind(r) for r in receipts}
+def _remedy(left, serial) -> str:
+    """What ends the refusal for these open (entry, denied) pairs, by kind."""
+    kinds = {receipt_kind(e['receipt']) for e, _ in left}
     ways = []
+    if listers := sorted({_lister(e) for e, denied in left if denied}):
+        ways.append(f"a receipt this user cannot read is rechecked by its owner: `hil_openocd_esp.py pending --serial {serial}` "
+                    f"run as {' or '.join(listers)}, or `end --receipt <receipt>` there if its session still runs")
     if 'session' in kinds:
         ways.append('end a session with `hil_openocd_esp.py end --receipt <receipt>`')
     if kinds & {'tracked', 'trackedDir'}:
@@ -488,8 +518,8 @@ def pending_main(serial, note=None):
             judged = None
     else:
         why, judged = _judge(serial, record)
-    listed = None if judged is None else [{'kind': receipt_kind(e['receipt']), 'describe': describe(e['receipt']),
-                                           'ended': ended} for e, ended in judged]
+    listed = None if judged is None else [{'kind': receipt_kind(e['receipt']), 'describe': _described(e, denied),
+                                           'ended': ended} for e, ended, denied in judged]
     return (1 if why else 0), dict(result, outcome='refused' if why else 'clear', refusal=why, sessions=listed)
 
 
@@ -944,7 +974,7 @@ class Session:
         self.log, self.receipt = os.path.join(out, 'openocd.log'), os.path.join(out, 'receipt.json')
         self.lock_fd = None
         self.tcl = esp_session.Tcl(tcl_port, token)
-        self.proc = self.rec = self.exit = self.failure = self.receipt_error = None
+        self.proc = self.rec = self.exit = self.failure = self.receipt_error = self.withdraw_error = None
         self.receipt_written = self.closed = self.timed_out = self.listed = False
         self.steps, self.deadline, self.seq = [], None, 0
 
@@ -965,7 +995,7 @@ class Session:
                 if self.serial is not None:
                     # write-ahead: listed before it exists, so a SIGKILL from here on leaves it refusing
                     # (a receipt not yet written reads unreadable, never ended)
-                    pending(self.serial).add([{'receipt': self.receipt}])
+                    pending(self.serial).add([{'receipt': self.receipt, 'uid': os.geteuid()}])
                     self.listed = True
                 # without ENV_DROP, so a CI job's end or a terminal's cleanup cannot kill a session left pending
                 env = {k: v for k, v in os.environ.items() if k not in hil_lock.ENV_DROP}
@@ -974,7 +1004,7 @@ class Session:
                 self.rec = {'pid': self.proc.pid, 'startTime': esp_session.start_time(self.proc.pid),
                             'argv': self.argv, 'ports': [None, None, self.tcl.port], 'token': self.tcl.token,
                             'log': self.log, 'closed': False, 'startedAt': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
-                            'tool': 'hil_openocd_esp', 'init': None, 'submitted': 0}
+                            'tool': 'hil_openocd_esp', 'init': None, 'submitted': 0, 'serial': self.serial}
                 esp_session.write_receipt(self.receipt, self.rec)
                 self.receipt_written = True
             except BaseException:
@@ -1081,6 +1111,9 @@ class Session:
                                                              'exit': self.exit})
                 except OSError as e:
                     self.receipt_error = e     # raised by _finish once the operation is built
+                else:
+                    if self.listed and cleanup == 'done':   # its receipt now proves the end (#620)
+                        self.withdraw_error = _withdraw_own(self.serial, self.receipt)
         return cleanup
 
     def _relist(self, record):
@@ -1090,7 +1123,7 @@ class Session:
         record cannot take that: the path still refuses."""
         try:
             if record is not None:
-                pending(self.serial).add([{'receipt': record}])
+                pending(self.serial).add([{'receipt': record, 'uid': os.geteuid()}])
             pending(self.serial).withdraw(self.receipt)
         except (OSError, hil_lock.PendingRefused):
             pass
@@ -1116,7 +1149,8 @@ class Session:
         op.steps = tuple(self.steps)
         op.session = {**extra, 'dir': self.out, 'log': self.log, 'receipt': self.receipt, 'exit': self.exit,
                       'failure': self.failure,
-                      'receiptError': None if self.receipt_error is None else str(self.receipt_error)}
+                      'receiptError': None if self.receipt_error is None else str(self.receipt_error),
+                      'withdrawError': self.withdraw_error}
         return op
 
 
@@ -1783,7 +1817,7 @@ def _held_run(hold, serial, what, work, partial, segments=None, ahead=None):
     latch(serial, op, what)
     _withdraw_ahead(serial, ahead)
     if op.cleanup == 'done':
-        pending_refusal(serial)         # its write-ahead entry, ended, goes with any other that has
+        pending_refusal(serial)         # clears any entry since ended, its own if cleanup could not withdraw it
     return op
 
 
@@ -1862,7 +1896,10 @@ def end_session(receipt: str, *, timeout: float = END_TIMEOUT) -> tuple:
             if lock is not None:
                 held, hold = hold, None
                 held.release()             # an interrupt that arrived meanwhile raises inside this try
-                return _end_owned(receipt, deadline)
+                rc, result = _end_owned(receipt, deadline)
+                if rc == 0:
+                    _retire(result)
+                return rc, result
         finally:
             if hold is not None:
                 hold.release()
@@ -1874,12 +1911,41 @@ def end_session(receipt: str, *, timeout: float = END_TIMEOUT) -> tuple:
         time.sleep(0.05)
 
 
+def _withdraw_own(serial, receipt):
+    """Withdraw every entry of `serial`'s record naming `receipt` by any path (a session's workdir may be given through
+    a symlink) (#620): None, or why the record kept them, where they refuse as before."""
+    real = os.path.realpath(receipt)
+    try:
+        record = pending(serial)
+        sessions = record.read()
+        if sessions is None:
+            return f'{record} is unreadable: kept as it is'
+        for e in sessions:
+            if isinstance(e['receipt'], str) and os.path.realpath(e['receipt']) == real:
+                record.withdraw(e['receipt'])
+    except (OSError, ValueError, hil_lock.PendingRefused) as e:
+        return str(e)
+    return None
+
+
+def _retire(result):
+    """An ended session's entry withdrawn from its probe's pending record, the receipt's lock still held: result's
+    `withdrawn` (no entry names it now) and, when not, `withdrawError`. The end itself stands."""
+    serial = result['serial']
+    why = (_withdraw_own(serial, result['receipt']) if isinstance(serial, str) else
+           'the receipt names no probe serial (an older receipt): its entry clears with '
+           '`hil_openocd_esp.py pending --serial <serial>`')
+    result['withdrawn'] = why is None
+    if why:
+        result['withdrawError'] = why
+
+
 def _end_owned(receipt, deadline) -> tuple:
     with open(receipt) as f:
         rec = json.load(f)
     if not isinstance(rec, dict) or rec.get('tool') != 'hil_openocd_esp' or any(k not in rec for k in _RECEIPT_KEYS):
         raise ValueError('not a hil_openocd_esp session receipt')
-    result = {'mode': 'end', 'receipt': receipt, 'pid': rec['pid']}
+    result = {'mode': 'end', 'receipt': receipt, 'pid': rec['pid'], 'serial': rec.get('serial')}
 
     def stop(outcome, why):
         result.update(outcome=outcome, error=why)

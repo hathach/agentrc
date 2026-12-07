@@ -22,6 +22,21 @@ def _int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def session_observation(receipt) -> tuple:
+    """(session_state, denied) from one read of the receipt: `denied` when this user may not read it (PermissionError,
+    the file's or a directory's on its path), whose 'unreadable' then says nothing about the session either way."""
+    rec = receipt
+    if not isinstance(rec, dict):
+        try:
+            with open(receipt) as f:
+                rec = json.load(f)
+        except PermissionError:
+            return 'unreadable', True
+        except (OSError, ValueError, TypeError):
+            return 'unreadable', False
+    return _state(rec), False
+
+
 def session_state(receipt) -> str:
     """The state of the session a receipt names (its path, or the record itself when the provider
     could not write it), reread on every call, for lock retention: 'ended' (closed after the
@@ -30,13 +45,10 @@ def session_state(receipt) -> str:
     be read) or 'unreadable' (no well-formed receipt). Liveness by pid and start time only, never
     the argv: whether `end` may address the server is esp_session.same_process's (argv and start
     time), which a 'running' session need not satisfy."""
-    rec = receipt
-    if not isinstance(rec, dict):
-        try:
-            with open(receipt) as f:
-                rec = json.load(f)
-        except (OSError, ValueError, TypeError):
-            return 'unreadable'
+    return session_observation(receipt)[0]
+
+
+def _state(rec) -> str:
     try:
         closed, pid, start = rec['closed'], rec['pid'], rec['startTime']
         if not isinstance(closed, bool) or not _int(pid) or pid <= 0 or not str(start).isdigit():
