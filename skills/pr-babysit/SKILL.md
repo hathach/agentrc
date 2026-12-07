@@ -58,10 +58,11 @@ Launch the workflow from the root its scripts run from (Workflow
 in the shell first), not by its name: a named launch loads the user scope's
 saved `workflows/pr-babysit.js`, which `AGENTRC_DIR` does not change, and a
 session started before an agentrc update may hold an older copy of the script
-while the skills' scripts are already new. A copy whose collector output it
-cannot read stops `collector-skew` (collect.py's `contract`), one calling a
-script the install lacks `stale-workflow`, and one whose `facts.py` lacks
-`emit-dir` stops `preflight-failed` naming both checkouts and their HEADs.
+while the skills' scripts are already new. A copy whose collector prints
+another output contract stops `collector-skew` (collect.py's `contract`; a
+line with none is a failed collection, not skew), one calling a script the
+install lacks `stale-workflow`, and one whose `facts.py` lacks `emit-dir`
+stops `preflight-failed` naming both checkouts and their HEADs.
 
 `launch_result.py` is the caller's, not the workflow's: it condenses a finished
 launch, lists the `blockers` to settle before continuing, and shows as `pinned`
