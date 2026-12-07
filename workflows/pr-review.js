@@ -224,10 +224,10 @@ if (prior.repo !== repo || prior.pr !== pr || prior.head !== head) {
 // A copy missing members must not read as nothing standing: an incremental or discussion run continues the review prepare pinned.
 // After a base merge an incremental scope starts at prepare's synthetic base, not at the last reviewed head it pinned.
 const lastHead = (check.pins || {}).priorHead ?? scopeBase
-// A row without its published text or repair record would restate the draft, or never raise a failed repair again;
-// heldThreads is printed whenever a review is on the ledger.
+// A row without its published text, repair record or resolvedByUs would restate the draft, or never raise a failed
+// repair or a thread our resolve closed again; heldThreads is printed whenever a review is on the ledger.
 const rowOk = (f) => f && typeof f.id === 'string' && (f.published === null || typeof f.published === 'string') &&
-  (f.repair === null || (f.repair && SHA.test(f.repair.head) && typeof f.repair.state === 'string' && typeof f.repair.resolved === 'boolean'))
+  typeof f.resolvedByUs === 'boolean' && (f.repair === null || (f.repair && SHA.test(f.repair.head) && typeof f.repair.state === 'string' && typeof f.repair.resolved === 'boolean'))
 if (!Number.isInteger(prior.reviews) || prior.reviews < 0 || !Array.isArray(prior.open) || !Array.isArray(prior.disputes) || !prior.open.every(rowOk) ||
   (prior.reviews > 0 && !Array.isArray(prior.heldThreads)) ||
   ((args.mode !== 'full' || recheckFrom) && (prior.reviews < 1 || (prior.last || {}).head !== (discussion ? head : recheckFrom || lastHead)))) {

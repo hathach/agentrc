@@ -62,7 +62,7 @@ async function run(args, stubs = {}, opts = {}) {
       if (stubs.ledgerLine !== undefined) return stubs.ledgerLine
       const l = stubs.ledgerAsIs !== undefined ? stubs.ledgerAsIs : v === undefined ? defaults.ledger : v
       if (!l || typeof l !== 'object') return l
-      const rows = Array.isArray(l.open) ? { open: l.open.map(f => f && typeof f === 'object' ? { published: null, repair: null, ...f } : f) } : {}
+      const rows = Array.isArray(l.open) ? { open: l.open.map(f => f && typeof f === 'object' ? { published: null, repair: null, resolvedByUs: false, ...f } : f) } : {}
       const answer = stubs.ledgerAsIs !== undefined ? l
         : { ...(l.reviews > 0 ? { heldThreads: [] } : {}), ...l, ...rows, ...('disputes' in l ? {} : { disputes: stubs.disputes?.disputes ?? [] }) }
       return { repo: args.repo, pr: args.pr, head: args.head, ...answer }
@@ -468,12 +468,13 @@ test('a ledger answer missing its members, or not of the review prepare pinned, 
   assert.equal((await run(BASE, { ledger: { reviews: 2, open: [] } })).result.verdict.event, 'APPROVE', 'a full review rechecks whatever stands')
   assert.equal((await run(BASE, { ledger: { reviews: 2 } })).result.reason, 'ledger-failed')
   assert.equal((await run(BASE, { ledger: { reviews: 0, last: null, open: [], disputes: null } })).result.reason, 'ledger-failed', 'no disputes is no answer')
-  const row = { ...standing, published: null, repair: { head: OLD, state: 'published', resolved: true } }
+  const row = { ...standing, published: null, repair: { head: OLD, state: 'published', resolved: true }, resolvedByUs: false }
   const whole = { reviews: 1, last: { head: OLD }, open: [row], heldThreads: [], disputes: [] }
   assert.equal((await run(inc, { check: pinned(inc), ledgerAsIs: whole, recheck: still })).result.status, 'reviewed')
   const { published, ...unpublished } = row
   const { repair, ...unrepaired } = row
-  for (const ledger of [{ ...whole, open: [unpublished] }, { ...whole, open: [unrepaired] }, { ...whole, open: [{ ...row, repair: { resolved: true } }] },
+  const { resolvedByUs, ...unattributed } = row
+  for (const ledger of [{ ...whole, open: [unpublished] }, { ...whole, open: [unrepaired] }, { ...whole, open: [unattributed] }, { ...whole, open: [{ ...row, repair: { resolved: true } }] },
     (({ heldThreads, ...l }) => l)(whole)]) {
     const { result, labels } = await run(inc, { check: pinned(inc), ledgerAsIs: ledger, recheck: still })
     assert.deepEqual([result.status, result.reason], ['blocked', 'ledger-failed'], JSON.stringify(ledger))
@@ -504,7 +505,7 @@ test('a ledger answer past 64 KiB crosses whole through one emitted file, every 
   const inc = { ...BASE, mode: 'incremental', scopeBase: OLD }
   // As ledger.py's view writes a carried row: without its impact and severityReason.
   const row = (n) => ({ id: `pr7-f${n}`, status: 'open', file: 'src/core/a.c', line: 10 + n, severity: 'low', confidence: 'high', commentId: 900 + n,
-    why: `${wordy(900)} “é” \\ "q" — ${n}`, published: n % 2 ? `**low**: edited by the human — ${n}` : null, repair: null })
+    why: `${wordy(900)} “é” \\ "q" — ${n}`, published: n % 2 ? `**low**: edited by the human — ${n}` : null, repair: null, resolvedByUs: false })
   const open = [...Array(40).keys()].map(row)
   const disputes = [...Array(30).keys()].map(n => ({ findingId: `pr7-f${n}`, key: `k${n}`, rootCommentId: 900 + n, replies: [{ id: 5000 + n, digest: 'd', author: 'c' }] }))
   const still = { state: 'open', reason: 'still' }
@@ -535,7 +536,7 @@ test('a ledger answer past 64 KiB crosses whole through one emitted file, every 
 
 test('a ledger line of another repository, PR or head, an error or a dead relay blocks before any review work', async () => {
   const inc = { ...BASE, mode: 'incremental', scopeBase: OLD }
-  const row = { id: 'pr7-f1', status: 'open', file: 'src/core/a.c', line: 10, severity: 'high', commentId: 901, why: 'w', published: null, repair: null }
+  const row = { id: 'pr7-f1', status: 'open', file: 'src/core/a.c', line: 10, severity: 'high', commentId: 901, why: 'w', published: null, repair: null, resolvedByUs: false }
   const whole = { reviews: 1, last: { head: OLD }, open: [row], heldThreads: [], disputes: [] }
   const still = { state: 'open', reason: 'still' }
   assert.equal((await run(inc, { check: pinned(inc), ledgerAsIs: whole, recheck: still })).result.status, 'reviewed')
