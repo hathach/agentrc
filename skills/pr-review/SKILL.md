@@ -293,11 +293,16 @@ carries the earlier findings, replies and receipts.
   approval needs nothing open above a nit, no finding under dispute, every
   scan and verifier accounted for, green CI (Actions runs awaiting a maintainer's
   approval, lib/check_runs.py's rule that pr-babysit's CI lane shares, read pending,
-  never green: `ci.blocker` names them) and hardware covered when the
+  never green: prepare's `ci.blocker` names them, the verdict reason counts them)
+  and hardware covered when the
   change touches it. On a pending review the human picks the event; auto-post
   never approves.
 - Review comments carry no footer or attribution.
 - The review body repeats no inline comment: at most one direction bullet,
   blocker and dispute places, other reviewers' claims we confirmed by link or
-  place, CI and coverage only when they are not clean, the boards when any
-  ran, and one line per finding off the diff, its comment's first line.
+  place, the failed CI checks by name and link (the first ten, then
+  `- and N more`; cancelled ones last, a stale check not listed), coverage when it
+  is not clean, the boards when any ran, and one line per finding off the diff, its
+  comment's first line. Never a bare CI state: red, pending, unknown or
+  unobserved CI and the count awaiting approval are verdict reasons only,
+  whatever the event.
