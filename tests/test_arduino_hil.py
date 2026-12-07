@@ -931,6 +931,33 @@ class OpenocdEsp(Base):
                     self.flash()
                 self.assertEqual(self.tracker.pending, [{'retained': receipt}])
 
+    def test_a_signal_as_the_operation_returns_waits_until_it_is_noted_and_logged(self):
+        """Copilot 4830401856: a SIGINT landing after the provider returned a retained session, before the tracker
+        noted it, still leaves the session pending and in the board's cleanup log."""
+        self.A.process.InterruptHold = load_arduino_engine('skills/hil/scripts/hil_process.py').InterruptHold
+        prev = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, prev)
+        receipt = self.session_receipt(False)
+        self.esp.reset_openocd_esp.return_value = self.op(cleanup='pending', receipts=[receipt])
+        self.left(retained=[receipt])
+        note_op = H.Tracker.note_op
+
+        def late_signal(tracker, op, uid):
+            signal.raise_signal(signal.SIGINT)
+            note_op(tracker, op, uid)
+        args = argparse.Namespace(board='rig_esp', cmd='reset', roster=str(self.roster), staged=None)
+        ops = {'reset': lambda args, board, run_dir, tracker, manifest: {'pass': not H.reset(board['flasher'],
+                                                                                              tracker)}}
+        with mock.patch.object(H.Tracker, 'note_op', late_signal), mock.patch.object(H, 'OPS', ops), \
+                mock.patch.object(H, 'legacy_pending', return_value=''):
+            try:
+                out, code, interrupt = H._session_op(args, self.dir / 'manual')
+            except KeyboardInterrupt:
+                self.fail('the interrupt unwound past the retained session before it was noted')
+        self.assertIsInstance(interrupt, KeyboardInterrupt)
+        self.assertEqual((code, out['survivors']), (4, [{'retained': receipt}]))
+        self.assertEqual(self.lock.retained, [(['rig_esp'], [receipt])])
+
     def test_a_security_read_left_pending_starts_no_session(self):
         tracked = {'token': 't', 'supervisor': 1, 'lock': '/l', 'record': '/r'}
         self.esp.read_security.return_value = self.op(cleanup='pending', receipts=[tracked])
@@ -1182,6 +1209,38 @@ class ImageIdentity(Base):
             row = H.step('rig_esp', board, image, 'echo', self.dir, mock.Mock())
         self.assertEqual(waited.call_args[0][1]['uid'], 'USJ-SN')
         self.assertIn('no 303a:1001 with serial USJ-SN at 11-1.3 enumerated anew', row['detail'])
+
+    def usj_flasher(self, serial, chip='esp32s3', ftdi=False):
+        """An openocd_esp flasher named `serial`, the provider stubbed to admit it for `chip`."""
+        esp = self.A.esp.return_value
+        esp.admit.return_value, esp.is_port_uid.return_value, esp.is_ftdi.return_value = (chip, []), False, ftdi
+        return {'name': 'openocd_esp', 'uid': serial, 'args': f'-f board/{chip}-builtin.cfg'}
+
+    def test_a_usj_flasher_on_the_duts_phy_refuses_an_image_that_takes_it(self):
+        """Greptile 4830395255: a TinyUSB image takes the S3's one PHY from the USB-Serial/JTAG that flashes it."""
+        self.s3(flasher=self.usj_flasher('USJ-SN'))
+        with self.assertRaisesRegex(H.Refused, r"\['echo'\] enumerate as another serial than the USB-Serial/JTAG "
+                                               r"USJ-SN .*Build every sketch with USBMode=hwcdc, or flash through an "
+                                               r"independent probe"):
+            self.admit({'echo': 'default', 'echo_usj': 'hwcdc'})
+        self.assertEqual(self.admit({'echo_usj': 'hwcdc'})['echo_usj']['uid'], 'USJ-SN')
+        self.s3(uids=None, debug=None, flasher=self.usj_flasher('MAC'))   # the roster never names the S3's USJ
+        with self.assertRaisesRegex(H.Refused, r"\['echo'\] .*USB-Serial/JTAG MAC .*the USBMode whose uids entry is "
+                                               r"MAC"):
+            self.admit({'echo': 'default'})
+
+    def test_an_independent_probe_flashes_any_image(self):
+        for serial, chip, ftdi in (('FTDI-SN', 'esp32s3', True),
+                                   ('60:55:F9', 'esp32p4', False)):   # the P4's USJ on its own port
+            with self.subTest(chip=chip, serial=serial):
+                self.patch(self.BP, 'BOARDS', {**self.BP.BOARDS, 'rig_esp': {**self.BP.BOARDS['rig_esp'],
+                                                                             'chip': chip}})
+                self.s3(debug=None, flasher=self.usj_flasher(serial, chip, ftdi))
+                self.assertEqual(self.admit({'echo': 'default'})['echo']['uid'], 'TUSB-SN')
+        self.s3(debug=None, uids={'default': 'TUSB-SN', 'hwcdc': '60:55:F9'}, flasher=self.usj_flasher('60:55:F9',
+                                                                                                        'esp32p4'))
+        with self.assertRaisesRegex(H.Refused, 'Build every sketch with USBMode=hwcdc'):   # the roster says it shares
+            self.admit({'echo': 'default'})
 
     def gdb(self, board, image):
         args = argparse.Namespace(board='rig_esp', roster=str(self.roster), sketch='echo', ex=[], timeout=5)

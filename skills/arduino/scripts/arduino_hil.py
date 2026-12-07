@@ -102,6 +102,8 @@ PENDING_KIND = 'arduino-hil'   # an older engine's pending-session record, every
 # The FQBN menu whose option picks a roster `uids` identity: an ESP32 core's USB stack, TinyUSB on the OTG or the
 # USB-Serial/JTAG, which share the S3's one internal PHY (ESP32-S3 TRM 33.3.1, 33.4.1) and report different serials
 IDENTITY_MENU = 'USBMode'
+# chips whose USB-Serial/JTAG shares the one internal PHY with the OTG TinyUSB takes (ESP32-S3 TRM 33.4.1)
+USJ_SHARES_OTG_PHY = ('esp32s3',)
 
 
 def _hil_load():
@@ -383,11 +385,34 @@ def admit(record_path, board, roster_path, run_dir, *, manifest=None, experiment
                         'vidPid': s['vidPid'], 'sha256': s['sha256'], 'dir': str(dest), 'fqbn': fqbn,
                         'uid': image_uid(board, entry, fqbn),
                         'segments': s.get('segments'), 'chip': rec.get('chip')}
+    if why := usj_dropped(board, entry, images):
+        raise Refused(f'{record_path}: {why}')
     if rec.get('base'):
         base_image = admit_base(rec, board, Path(base or P.ROOT), Path(run_dir))
         for image in images.values():
             image['base'] = base_image
     return rec, images
+
+
+def usj_dropped(name, board, images):
+    """'' unless the board's openocd_esp flasher is a USB-Serial/JTAG on the DUT's own PHY (its chip's USJ shares the
+    OTG's, or the roster names that serial as the DUT's) and an image enumerates as another serial: once that image
+    boots its stack takes the PHY, the USJ leaves the bus and no later flash or restore reaches the board."""
+    fl = board['flasher']
+    if fl['name'] != 'openocd_esp' or A.esp().is_ftdi(fl):
+        return ''
+    usj, uids = fl['uid'].lower(), board.get('uids') or {}
+    if (B.P.BOARDS[name].get('chip') not in USJ_SHARES_OTG_PHY
+            and usj not in {u.lower() for u in [board['uid'], *uids.values()]}):
+        return ''
+    off = sorted(n for n, image in images.items() if image['uid'].lower() != usj)
+    if not off:
+        return ''
+    mode = next((m for m, u in uids.items() if u.lower() == usj), None)
+    keep = f'{IDENTITY_MENU}={mode}' if mode else f'the {IDENTITY_MENU} whose uids entry is {fl["uid"]}'
+    return (f'{off} enumerate as another serial than the USB-Serial/JTAG {fl["uid"]} its openocd_esp flasher uses, '
+            f'which shares the DUT\'s PHY: once one boots the USJ leaves the bus and no later flash or restore reaches '
+            f'the board. Build every sketch with {keep}, or flash through an independent probe (an FTDI JTAG adapter)')
 
 
 def pinned_copy(src, digest, dest, name):
@@ -554,19 +579,29 @@ def esp_guard(uid, tracker):
 def esp_session(tracker, uid, label, call):
     """call()'s openocd_esp Operation on probe `uid` and '', or why it failed. The Operation, returned or carried by
     what call() raised, is noted (Tracker.note_op) and an interrupt propagates unchanged; what it leaves not proven
-    ended stops the board (Unclean) before anything else runs."""
+    ended stops the board (Unclean) before anything else runs. SIGINT and SIGTERM reach call() and are held from its
+    return (or raise) until the Operation is noted (hil_process.InterruptHold)."""
+    hold, why = A.process.InterruptHold(), ''
     try:
         try:
-            op = call()
-        except BaseException as e:
-            if (failed := getattr(e, 'operation', None)) is not None:
-                tracker.note_op(failed, uid)
-            raise
-    except (ValueError, RuntimeError) as e:
-        tracker.check()
-        return None, f'{label}: {e}'
-    tracker.note_op(op, uid)
+            try:
+                hold.deliver()
+                op = call()
+            except BaseException as e:
+                hold.deferring = True   # an attribute store, no interrupt check: deferred from here
+                if (failed := getattr(e, 'operation', None)) is not None:
+                    tracker.note_op(failed, uid)
+                raise
+        except (ValueError, RuntimeError) as e:
+            why = f'{label}: {e}'
+        else:
+            hold.deferring = True
+            tracker.note_op(op, uid)
+    finally:
+        hold.release()
     tracker.check()
+    if why:
+        return None, why
     return op, f'{label} exit {op.returncode}: {op.session.get("failure")}' if op.returncode else ''
 
 

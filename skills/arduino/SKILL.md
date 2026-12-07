@@ -91,7 +91,11 @@ retries, recovery) apply unchanged; these scripts load its `hil_*` scripts throu
   managed session; each step's and the restore's budget grows by those legs. Before each access the engine checks
   the probe's pending record: anything there or left by the task not proven ended stops the board for the rest of
   the task, logged with its sessions as `retained`, and `restore --report` waits until each reads ended by the
-  cleanup log's rule. Such a board has no console route.
+  cleanup log's rule. Such a board has no console route. A USJ flasher on the DUT's own PHY (an ESP32-S3's, or a
+  serial the roster's `uid`/`uids` names) reaches the board only while its image keeps that stack: admission refuses
+  a record with a sketch that enumerates as another serial, naming the `USBMode` it needs, since that image would
+  take the PHY and leave no route for the next flash or the restore; an FTDI adapter or a USJ on a port of its own
+  (the P4's) flashes any image.
 - **Locks**: every library's harness takes the same physical board lock (`/tmp/tinyusb-hil-locks/<name>.lock`, the
   `hil` skill), so two libraries, and tinyusb or tinyuf2, exclude each other on a shared board. A run's or
   commission's lock ends with it: a cleanup it could not prove (a failed restore, children not proven ended) is a
