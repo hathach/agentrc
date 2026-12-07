@@ -75,6 +75,7 @@ class NoSerialString(unittest.TestCase):
         self.assertFalse(route.no_serial_string(self.d))
 
 
+@unittest.skipIf(os.name == 'nt', 'hil_openocd_esp is Linux only')
 class Reexport(unittest.TestCase):
     def test_hil_openocd_esp_binds_the_same_public_objects(self):
         oe = sys.modules.get('agentrc_hil_openocd_esp') or load('hil_openocd_esp')
