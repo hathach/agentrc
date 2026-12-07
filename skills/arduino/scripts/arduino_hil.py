@@ -496,6 +496,14 @@ class Tracker:
             self.unclean = f'openocd_esp: cleanup {op.cleanup}'
             self._pend(esp.pending_entries(uid))
 
+    def note_record(self, uid):
+        """An interrupt carrying no Operation, one landing after the provider listed it and before it returned: what
+        probe `uid`'s pending record lists not proven ended (pending_refusal) stops the board, pending here."""
+        esp = A.esp()
+        if why := esp.pending_refusal(uid):
+            self.unclean = why
+            self._pend(esp.pending_entries(uid))
+
     def latch_pending(self, why, entries):
         """The provider's refusal of a probe whose pending record lists an operation not proven ended: what it lists
         (pending_entries) pending here, nothing more run on the board, Unclean raised."""
@@ -579,8 +587,9 @@ def esp_guard(uid, tracker):
 
 def esp_session(tracker, uid, label, call):
     """call()'s openocd_esp Operation on probe `uid` and '', or why it failed. The Operation, returned or carried by
-    what call() raised, is noted (Tracker.note_op) and an interrupt propagates unchanged; what it leaves not proven
-    ended stops the board (Unclean) before anything else runs. SIGINT and SIGTERM reach call() and are held from its
+    what call() raised, is noted (Tracker.note_op), an interrupt carrying none takes the probe's pending record
+    (Tracker.note_record), and an interrupt propagates unchanged; what it leaves not proven ended stops the board
+    (Unclean) before anything else runs. SIGINT and SIGTERM reach call() and are held from its
     return (or raise) until the Operation is noted (hil_process.InterruptHold)."""
     hold, why = A.process.InterruptHold(), ''
     try:
@@ -592,6 +601,8 @@ def esp_session(tracker, uid, label, call):
                 hold.deferring = True   # an attribute store, no interrupt check: deferred from here
                 if (failed := getattr(e, 'operation', None)) is not None:
                     tracker.note_op(failed, uid)
+                elif not isinstance(e, Exception):
+                    tracker.note_record(uid)
                 raise
         except (ValueError, RuntimeError) as e:
             why = f'{label}: {e}'

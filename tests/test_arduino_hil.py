@@ -958,6 +958,32 @@ class OpenocdEsp(Base):
         self.assertEqual((code, out['survivors']), (4, [{'retained': receipt}]))
         self.assertEqual(self.lock.retained, [(['rig_esp'], [receipt])])
 
+    def test_a_signal_after_the_provider_listed_its_operation_takes_the_record(self):
+        """CodeRabbit 4830536818: a SIGINT landing after the provider listed a retained session and released its own
+        hold, before call() returned, carries no Operation: the probe's pending record stands for it."""
+        self.A.process.InterruptHold = load_arduino_engine('skills/hil/scripts/hil_process.py').InterruptHold
+        prev = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, prev)
+        receipt = self.session_receipt(False)
+        self.left(retained=[receipt])
+        self.esp.pending_refusal.side_effect = ['', 'USJ 7C:DF: 1 operation not proven ended']
+
+        def listed_then_signalled(*a, **kw):
+            signal.raise_signal(signal.SIGINT)
+            return self.op(cleanup='pending', receipts=[receipt])
+        self.esp.reset_openocd_esp.side_effect = listed_then_signalled
+        args = argparse.Namespace(board='rig_esp', cmd='reset', roster=str(self.roster), staged=None)
+        ops = {'reset': lambda args, board, run_dir, tracker, manifest: {'pass': not H.reset(board['flasher'],
+                                                                                              tracker)}}
+        with mock.patch.object(H, 'OPS', ops), mock.patch.object(H, 'legacy_pending', return_value=''):
+            try:
+                out, code, interrupt = H._session_op(args, self.dir / 'manual')
+            except KeyboardInterrupt:
+                self.fail('the interrupt unwound past the listed session with no survivor')
+        self.assertIsInstance(interrupt, KeyboardInterrupt)
+        self.assertEqual((code, out['survivors']), (4, [{'retained': receipt}]))
+        self.assertEqual(self.lock.retained, [(['rig_esp'], [receipt])])
+
     def test_a_security_read_left_pending_starts_no_session(self):
         tracked = {'token': 't', 'supervisor': 1, 'lock': '/l', 'record': '/r'}
         self.esp.read_security.return_value = self.op(cleanup='pending', receipts=[tracked])
