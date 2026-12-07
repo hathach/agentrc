@@ -16,6 +16,10 @@ python3 "$R" --out <new dir> --worktree <task worktree> --task-file <task.md> \
   --task <key> --permission-mode bypassPermissions
 ```
 
+A session that may not use bypass, such as a project thread the desktop app holds to auto mode, passes
+`--permission-mode auto`: chief then reaches outside its worktree only the directories the script adds, agentrc's
+checkout, the installed workflows with the directories their links resolve to, and the worktree's git common dir.
+
 1. **Before launching**: take the target from the assignment, formed as the
    Report rule in `agents/chief.md` forms it (`owner/repo#N` and the task),
    asking only when it is ambiguous, and name `--out` after it. `--task` is that target as a key

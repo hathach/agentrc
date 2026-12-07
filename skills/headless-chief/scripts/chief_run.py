@@ -48,12 +48,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_cost  # noqa: E402
 import run_ledger  # noqa: E402
-from shadows import on_path, refusal  # noqa: E402
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
+from shadows import AGENTRC, on_path, refusal  # noqa: E402
+sys.path.insert(0, str(AGENTRC / 'lib'))
 import lead_session  # noqa: E402
 import windows  # noqa: E402
 
-GUARD = Path(__file__).resolve().parents[3] / 'hooks' / 'credit-guard' / 'credit_guard.py'
+GUARD = AGENTRC / 'hooks' / 'credit-guard' / 'credit_guard.py'
 spec = importlib.util.spec_from_file_location('credit_guard', GUARD)
 credit_guard = importlib.util.module_from_spec(spec)   # its waiting hooks' records, read the way it reads them
 spec.loader.exec_module(credit_guard)
@@ -504,10 +504,31 @@ def detached_launch(a):
     return launch(a, task)
 
 
+def chief_dirs(worktree):
+    """What chief reaches outside its worktree, refused in any mode but bypass unless added: agentrc's scripts, the
+    workflow root chief launches from (agents/chief.md) with each workflow's resolved directory, since the target of a
+    link is checked too, and the git common dir pr-babysit keeps its emit files in (outside a repository, none)."""
+    dirs = [str(AGENTRC)]
+    workflows = Path(os.environ.get('AGENTRC_DIR') or Path.home() / '.claude') / 'workflows'
+    if workflows.is_dir():
+        dirs += [str(workflows), *(str(p.resolve().parent) for p in sorted(workflows.glob('*.js')))]
+    if (git := on_path('git', ('.exe',))) is not None:
+        try:
+            got = subprocess.run([git, '-C', str(worktree), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                                 capture_output=True, encoding='utf-8', creationflags=NO_WINDOW,
+                                 env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')})
+        except OSError:
+            got = None
+        if got and not got.returncode and (common := got.stdout.strip()):
+            dirs.append(common)
+    return list(dict.fromkeys(dirs))
+
+
 def launch(a, task):
     # Windows: CreateProcess would try only claude.exe, and the working directory and System32 before PATH
     claude = on_path('claude', ('.exe', '.cmd', '.bat'))
-    cmd = [claude, '-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose']
+    cmd = [claude, '-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose',
+           '--add-dir', *chief_dirs(a.worktree)]
     if a.permission_mode:
         cmd += ['--permission-mode', a.permission_mode]
 

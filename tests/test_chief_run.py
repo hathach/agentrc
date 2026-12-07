@@ -92,7 +92,7 @@ class ChiefRun(unittest.TestCase):
         self.out = self.root / 'run'
         # HOME holds the transcripts run_cost.py reads: none, unless a test writes them
         # with no CLAUDE_CONFIG_DIR, the user scope is HOME/.claude
-        self.env = {**{k: v for k, v in os.environ.items() if k != 'CLAUDE_CONFIG_DIR'},
+        self.env = {**{k: v for k, v in os.environ.items() if k not in ('CLAUDE_CONFIG_DIR', 'AGENTRC_DIR')},
                     'PATH': f'{self.bin}{os.pathsep}{os.environ["PATH"]}', 'FAKE_DIR': str(self.fake),
                     'CLAUDECODE': '1', 'HERDR_PANE_ID': 'p1', 'HERDR_ENV': '1', 'HOME': str(self.root),
                     'USERPROFILE': str(self.root),   # Path.home() on Windows
@@ -185,12 +185,35 @@ class ChiefRun(unittest.TestCase):
         self.assertEqual(Path((self.fake / 'cwd').read_text()).resolve(), self.worktree.resolve())
         self.assertEqual(json.loads((self.fake / 'argv.json').read_text()),
                          ['-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose',
-                          '--permission-mode', 'bypassPermissions'])
+                          '--add-dir', str(SCRIPT.parents[3]), '--permission-mode', 'bypassPermissions'])
         env = json.loads((self.fake / 'env.json').read_text())
         self.assertNotIn('CLAUDECODE', env)
         self.assertFalse([k for k in env if k.startswith('HERDR_')], env.keys())
         self.assertFalse(lead.keys() & env.keys(), 'none of the lead session\'s identity reaches chief')
         self.assertEqual(env['CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'], '0')
+
+    def test_chief_gets_agentrc_and_the_git_common_dir_of_a_linked_worktree(self):
+        repo = self.root / 'repo'
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q',
+                        '--allow-empty', '-m', 'init'], check=True)
+        linked = self.root / 'linked'
+        subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-q', str(linked)], check=True)
+        installed = self.root / '.claude' / 'workflows'   # HOME's user scope: a link into another agentrc checkout
+        installed.mkdir(parents=True)
+        elsewhere = self.root / 'other-agentrc' / 'workflows'
+        elsewhere.mkdir(parents=True)
+        (elsewhere / 'pr-babysit.js').write_text('')
+        try:
+            (installed / 'pr-babysit.js').symlink_to(elsewhere / 'pr-babysit.js')
+        except OSError:
+            self.skipTest('no symlinks here')
+        self.stream(init(), result())
+        self.assertEqual(self.run_it('--permission-mode', 'auto', worktree=linked).returncode, 0)
+        argv = json.loads((self.fake / 'argv.json').read_text())
+        dirs = argv[argv.index('--add-dir') + 1:argv.index('--permission-mode')]
+        self.assertEqual([Path(d).resolve() for d in dirs],
+                         [SCRIPT.parents[3], installed.resolve(), elsewhere.resolve(), (repo / '.git').resolve()])
 
     def test_chief_runs_with_this_runs_credit_guard_tag(self):
         self.stream(init(), result())
