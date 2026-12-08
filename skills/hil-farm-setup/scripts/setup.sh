@@ -316,11 +316,9 @@ install_hooks() (  # NAME: its pair; the runner's .env cannot pass its unit, so 
 #!/bin/sh
 set -e
 # runs as $RUNNER_USER before each job: refuse while an earlier job may have left processes behind,
-# then drop what earlier jobs left in /tmp and the caches.
+# then drop what earlier jobs left in /tmp and the caches, keeping what cleanup evidence names (job_hook.py).
 # _work is wiped by the workflow's own step; _work/hil-report stays for re-run attempts.
-/usr/bin/python3 -I $HOOKS/job_hook.py start $RUNNER_UNIT
-find /tmp -mindepth 1 -maxdepth 1 -user "\$(id -un)" -exec rm -rf {} +
-rm -rf "\$HOME/.cache"
+exec /usr/bin/python3 -I $HOOKS/job_hook.py start $RUNNER_UNIT
 EOF
   cat > "$HOOKS/job-completed-$1.sh" <<EOF
 #!/bin/sh

@@ -119,7 +119,9 @@ class TestSetup(unittest.TestCase):
         for name, other in (('tinyusb', 'tinyuf2'), ('tinyuf2', 'tinyusb')):
             started = (self.hooks / f'job-started-{name}.sh').read_text()
             completed = (self.hooks / f'job-completed-{name}.sh').read_text()
-            self.assertIn(f'{self.hooks}/job_hook.py start hil-runner-{name}\n', started)
+            # the sweep is job_hook.py's, which keeps what cleanup evidence names (2026-12-07: a pending receipt deleted)
+            self.assertEqual([ln for ln in started.splitlines() if ln and ln[0] != '#'],
+                             ['set -e', f'exec /usr/bin/python3 -I {self.hooks}/job_hook.py start hil-runner-{name}'])
             self.assertIn(f'{self.hooks}/job_hook.py complete hil-runner-{name}\n', completed)
             self.assertNotIn(other, started + completed)
             for f in (f'job-started-{name}.sh', f'job-completed-{name}.sh'):

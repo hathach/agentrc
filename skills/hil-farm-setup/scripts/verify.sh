@@ -124,6 +124,11 @@ for f in "${hooks[@]}"; do
   check "job hook ${f##*/} root-owned 0755" sh -c "[ \"\$(stat -c %U:%a $f)\" = root:755 ]"
 done
 check "job hooks' paths writable by root only" farm trusted "${hooks[@]}"
+for name in "${RUNNERS[@]}"; do  # an older setup's wrapper swept /tmp and the cache whatever cleanup evidence named
+  f=$HOOKS/job-started-$name.sh
+  check "job-started-$name.sh leaves the sweep to job_hook.py" \
+    sh -c "grep -qx 'exec /usr/bin/python3 -I $HOOKS/job_hook.py start hil-runner-$name' $f && ! grep -q -e 'find /tmp' -e 'rm -rf' $f"
+done
 check "lock dir root-owned 1777" sh -c '[ "$(stat -c %U:%a /tmp/tinyusb-hil-locks)" = root:1777 ]'
 bad=$(find /tmp/tinyusb-hil-locks -mindepth 1 ! -type f)
 [ -z "$bad" ] && ok "lock dir holds regular files only" || fail "non-regular lock entries: $bad"

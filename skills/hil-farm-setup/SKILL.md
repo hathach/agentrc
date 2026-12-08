@@ -40,5 +40,8 @@ mechanics, each with its usage at the top. This page is what to decide around th
   proof. A failed addition keeps the installed host file, so retry the same command.
 - A runner held by `job_hook.py` stays held while a failed job's processes are left; clear it by the README's steps,
   not by restarting the unit.
+- `job_hook.py`'s `/tmp sweep skipped: <why>` is not a hold: the job ran, and the sweep resumes once the named record
+  is readable again; an entry it kept is cleanup evidence, cleared only by the owning project's recovery, never by
+  hand.
 - A tool whose new install fails its check is not switched; the old one keeps serving. Report the check's output
   rather than retrying with `--force`.
