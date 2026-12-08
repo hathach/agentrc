@@ -212,7 +212,7 @@ records the raw stream on the rig before the board's final park, and `sysview_ci
   perturbation").
 - An Espressif rig board's probe serial (its `skills/hil/boards.json` key) is the serial of the port the rig flashes
   through; for a USB-Serial-JTAG that is the chip MAC with colons, the same string openocd's `adapter serial` takes.
-  A serial-less FTDI (the Kaluga's FT2232) is keyed by its bus-port, `port:<bus-port>`.
+  A serial-less FTDI is never a registry key: a roster names it by its own flasher, `port:<bus-port>` or `port:any`.
 - Break in app code for symbolized frames: `thbreak tud_task_ext`, armed once the host shows the device configured (it
   also runs the enumeration events, below); a good backtrace reads `tud_task_ext` ← `tud_task` ← `usb_device_task` ←
   `vPortTaskWrapper`. verified 2026-09-16 espressif_p4_function_ev (ci.lan) and 2026-10-15 espressif_p4_function_ev v1.0
