@@ -435,6 +435,18 @@ class Sweep(unittest.TestCase):
         self.assertNotIn('sweep skipped', self.sweep())
         self.assertEqual(self.left(), ['kept'])
 
+    def test_a_relative_home_skips(self):
+        self.entry('x')
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.base)                           # its cache exists there, so the sweep would list it
+        for home in ('.', 'rel/home'):             # the KeyError, and a cache resolved against cwd
+            cache = Path(home) / '.cache'
+            cache.mkdir(parents=True, exist_ok=True)
+            with self.subTest(home), mock.patch.object(hook, 'CACHE', cache):
+                self.assertIn('is not absolute', self.sweep())
+                self.assertEqual(self.left(), ['x'])
+                self.assertTrue(cache.is_dir())
+
     def test_an_unexpected_error_resolving_a_reference_or_listing_tmp_skips(self):
         target = self.entry('target')
         self.record('a.lock', {'retained': [str(target / 'receipt.json')]})

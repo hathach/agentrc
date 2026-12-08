@@ -27,10 +27,10 @@ or the home dir resolves, its own link unfollowed. Relative strings elsewhere (a
 name no /tmp entry. Any doubt (an unreadable, oversized, too deeply nested or half-rewritten record,
 a line that is not a JSON object, a string no path can hold, a lock dir that is not root's 1777, a
 log mutex held past LOG_WAIT, a symlink loop, an unexpected error resolving a path or listing /tmp,
-a relative path where a receipt belongs) skips the sweep for this job, which proceeds; a failed
-removal holds. Limit: no barrier, so nothing may publish a reference into this runner's entries
-while it sweeps; a reference through a directory this user cannot search is followed no further, its
-rest taken as written.
+a relative path where a receipt belongs), or a home dir that is not absolute, skips the sweep for
+this job, which proceeds; a failed removal holds. Limit: no barrier, so nothing may publish a
+reference into this runner's entries while it sweeps; a reference through a directory this user
+cannot search is followed no further, its rest taken as written.
 
 The marker is the runner user's own file, so each runner has its own: a guard against accidents in
 trusted jobs, not a boundary.
@@ -390,6 +390,8 @@ def _naming(path, inside, above):
 def sweep():
     """Remove this user's top-level /tmp entries and ~/.cache that no cleanup evidence names (module docstring)."""
     try:
+        if not CACHE.is_absolute():                   # evidence is absolute; a relative HOME depends on cwd
+            raise SkipSweep(f'home {str(CACHE.parent)!r} is not absolute')
         found = candidates()
         if not found:
             return
