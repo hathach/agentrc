@@ -255,7 +255,9 @@ that its recovery is a separate dispatch.
 ## Board registry
 
 Each shared-farm board is wired to one probe, so how it is flashed is a farm fact, kept once
-for every project in `boards.json` beside this page and keyed by that probe's serial:
+for every project in `boards.json` beside this page and keyed by that probe's serial
+(never a bus-port, which moves: a board whose probe has no serial, the Kaluga's FT2232,
+keeps its flasher and `dev_attached` in its roster):
 its `flasher` (without `uid`: the key is it) and optional `flasher_recover` (the
 shapes below) and a `name`, the board's lock name on every host (Board locks): unique,
 a plain file name, and renamed only with a migration of the locks and records that
@@ -380,7 +382,8 @@ recovery stay the contract's. Linux only.
   serial-less FTDI, the session gets no `adapter serial`, and
   it programs nothing if the adapter re-enumerated by init (its cleanup still
   resets whatever target answers there). Such an adapter never blocks a lookup
-  by serial. Its probe-busy node is the adapter's (`ftdi_node`) and its pending
+  by serial, and a port uid is never a registry key (Board registry). Its
+  probe-busy node is the adapter's (`ftdi_node`) and its pending
   record `jtag-<uid>`, `ftdi-serialless` for a port uid (an earlier version's
   `jtag-port_<bus-port>` records are moved into it first; `port:any` takes
   every one, so a serial `port_<bus-port>` is refused). Both routes are

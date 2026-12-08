@@ -79,7 +79,7 @@ class Shipped(Base):
 # ci.lan's ESP group (hathach/agentrc#607): probe -> lock name
 ESP_GROUP = {'60:55:F9:F9:91:2C': 'adafruit_metro_esp32p4', '30:ED:A0:E0:C9:02': 'espressif_p4_function_ev',
              '30:ED:A0:F4:0A:94': 'espressif_s31_function_core', '30:ED:A0:F3:FE:04': 'espressif_s31_korvo_1',
-             '86666369': 'adafruit_metro_esp32s3', 'port:21-1.3': 'espressif_kaluga_1'}
+             '86666369': 'adafruit_metro_esp32s3'}
 
 
 class ShippedEspGroup(unittest.TestCase):
@@ -93,7 +93,9 @@ class ShippedEspGroup(unittest.TestCase):
     def test_the_retired_esp_wiring_is_gone(self):
         for probe in ('4ea4f48f6bc3ee11bbb9d00f9e1b1c54', '3ea619acd1cdeb11a0a0b806e93fd3f1'):
             self.assertNotIn(probe, hb.registry())
-        self.assertNotIn('espressif_s3_devkitm', {e['name'] for e in hb.registry().values()})
+        names = {e['name'] for e in hb.registry().values()}
+        for name in ('espressif_s3_devkitm', 'espressif_kaluga_1'):     # the Kaluga's FT2232 has no serial
+            self.assertNotIn(name, names)
 
 
 class Resolve(Base):
@@ -485,6 +487,12 @@ class Registry(Base):
                                             'flasher_recover': {'name': 'openocd', 'uid': '1'}}}}, 'unknown key')):
             with self.subTest(doc):
                 self.refused(doc, why)
+
+    def test_a_bus_port_is_no_probe_serial(self):
+        for key in ('port:any', 'port:21-1.3', 'port:'):
+            with self.subTest(key):
+                self.refused({'boards': {key: {'name': 'a', 'flasher': {'name': 'jlink'}}}},
+                             f'{key}: a bus-port is no probe serial')
 
     def test_a_missing_registry_names_its_path(self):
         with self.assertRaisesRegex(ValueError, 'absent.json'):

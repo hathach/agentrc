@@ -25,8 +25,8 @@ names a serial-less FTDI adapter, an FT2232 without its EEPROM (the ESP32-S2-Kal
 with FTDI_VID_PIDS, no `serial` attribute and a cached iSerialNumber 0, read within one
 enumeration, is covered by `port:<its bus-port>` or by `port:any` when it is the host's only such
 adapter (resolved once per walk). A concrete `port:` uid stays literal: after a controller
-operation renumbers the bus it names nothing, so the node shows uncovered until the roster or
-registry is updated; `port:any` follows it.
+operation renumbers the bus it names nothing, so the node shows uncovered until the roster is
+updated; `port:any` follows it.
 The contract's Hosts/rosters is the roster list: the check refuses what
 the rosters do not explain, it never infers an inventory.
 

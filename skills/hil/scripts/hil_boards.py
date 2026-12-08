@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The farm's board registry (`skills/hil/boards.json`): how each shared-farm board is flashed, keyed by
-the serial of the debug probe it is wired to. Each board has one probe, so its `flasher` and
+the serial of the debug probe it is wired to, never a bus-port. Each board has one probe, so its `flasher` and
 `flasher_recover` are farm facts, not a project's; so are `debug`, the openocd route a GDB session
 attaches through, and `dev_attached`, the devices wired to its USB host port. A project roster names the
 board by `probe` and keeps its own `uid`, the serial its firmware reports, which differs per firmware, and
@@ -199,6 +199,9 @@ def _check(boards: dict, path) -> list:
     for probe, e in boards.items():
         if not probe.strip():
             problems.append('an empty probe serial')
+        if probe.startswith('port:'):
+            problems.append(f'{probe}: a bus-port is no probe serial (it moves); a serial-less adapter keeps its '
+                            'flasher in the roster')
         for other in probes:
             if usb_observe.jlink_serial_match(probe, other):
                 problems.append(f'{probe}: the same probe as {other}')

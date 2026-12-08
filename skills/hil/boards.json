@@ -46,14 +46,6 @@
       "name": "adafruit_metro_esp32s3",
       "flasher": {"name": "openocd_esp", "args": "-f board/esp32s3-ftdi.cfg"}
     },
-    "port:21-1.3": {
-      "name": "espressif_kaluga_1",
-      "flasher": {"name": "openocd_esp", "args": "-f board/esp32s2-kaluga-1.cfg"},
-      "dev_attached": [
-        {"vid_pid": "1a86:55d4", "serial": "52D2005402", "is_cdc": true},
-        {"vid_pid": "048d:04d2", "serial": "\u0409", "is_msc": true, "block_size": 512, "block_count": 30720000, "msc_inquiry": "General  UDisk            5.00", "note": "General UDisk reports iSerialNumber=U+0409"}
-      ]
-    },
     "683944004": {
       "name": "nrf52840dk",
       "flasher": {"name": "jlink", "args": "-device nrf52840_xxaa"},
