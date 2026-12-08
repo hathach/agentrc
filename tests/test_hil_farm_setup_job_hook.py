@@ -348,6 +348,21 @@ class Sweep(unittest.TestCase):
         self.assertEqual(self.left(), ['alias', 'hop', 'target'])
         self.assertTrue(outside.exists())
 
+    def test_a_symlinked_tmp_or_home_matches_references_either_side_of_the_link(self):
+        for name in ('tmp', 'home'):
+            (self.base / name).rename(self.base / f'real{name}')
+            (self.base / name).symlink_to(self.base / f'real{name}')
+        lexical, physical = self.entry('lexical'), self.entry('physical')
+        self.cache.mkdir()
+        self.record('a-pending.json', {'sessions': [
+            {'receipt': str(lexical / 'receipt.json')},
+            {'receipt': str(self.base / 'realtmp' / 'physical' / 'receipt.json')},
+            {'receipt': str(self.base / 'realhome' / '.cache' / 'receipt.json')}]})
+        self.entry('doomed')
+        self.sweep()
+        self.assertEqual(self.left(), ['lexical', 'physical', '.cache'])
+        self.assertTrue((self.base / 'tmp').is_symlink() and (self.base / 'home').is_symlink())
+
     def test_doubt_skips_the_whole_sweep(self):
         cases = {
             'not JSON': lambda: self.record('a.lock', '{'),

@@ -22,7 +22,8 @@ the log's mutex so a torn last line is a dead writer's and ignored; mutexes, *.c
 names (a replace's staging file, the host fence) are not evidence. An entry one of their absolute
 paths falls in, or resolves above, is kept with the record naming it, so a session a cancelled job
 left pending can still be ended from its receipt. A reference is followed through its symlinks,
-kernel-style, and every entry on the way is kept; relative strings elsewhere (a holder's runDir)
+kernel-style, and every entry on the way is kept; an entry is matched as listed and under where /tmp
+or the home dir resolves, its own link unfollowed. Relative strings elsewhere (a holder's runDir)
 name no /tmp entry. Any doubt (an unreadable, oversized, too deeply nested or half-rewritten record,
 a line that is not a JSON object, a string no path can hold, a lock dir that is not root's 1777, a
 log mutex held past LOG_WAIT, a symlink loop, an unexpected error resolving a path or listing /tmp,
@@ -381,6 +382,11 @@ def candidates():
     return found
 
 
+def _naming(path, inside, above):
+    return (inside.get(path) or next((n for r, n in inside.items() if r.startswith(path + '/')), None)
+            or next((n for e, n in above.items() if path.startswith(e)), None))
+
+
 def sweep():
     """Remove this user's top-level /tmp entries and ~/.cache that no cleanup evidence names (module docstring)."""
     try:
@@ -394,13 +400,15 @@ def sweep():
                 inside.setdefault(r, name)
             for e in (os.path.normpath(ref), end):
                 above.setdefault(e.rstrip('/') + '/', name)
+        # where /tmp and the home dir resolve: references are matched there too, the entry's own link left unfollowed
+        real = {str(d): _reached(str(d))[1] for d in (TMP, CACHE.parent)}
     except SkipSweep as e:
         print(f'HIL farm: /tmp sweep skipped: {e}; this job proceeds', file=sys.stderr)
         return
     for path, st in found:
+        head, entry = os.path.split(path)
         # a reference, or a link on its way, is the entry or inside it; or one resolves to above it, as /tmp is
-        why = (inside.get(path) or next((n for r, n in inside.items() if r.startswith(path + '/')), None)
-               or next((n for e, n in above.items() if path.startswith(e)), None))
+        why = next((n for p in (path, os.path.join(real[head], entry)) if (n := _naming(p, inside, above))), None)
         if why:
             print(f'HIL farm: kept {path}: {LOCK_DIR / why} names it', file=sys.stderr)
             continue
