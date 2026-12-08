@@ -204,6 +204,15 @@ says no job process survived, not that its boards were restored. To clear a hold
 processes the failed job names and the boards, then end those processes; any other hold clears once the reason it
 names is resolved.
 
+Once a job may start, the same hook sweeps what earlier jobs of that runner user left: its top-level `/tmp` entries
+and `~/.cache`, except what cleanup evidence in `/tmp/tinyusb-hil-locks` still names (a pending record's receipts, an
+open failure's receipts and retained sessions, a holder record or takeover journal), followed through symlinks. So a
+session a cancelled job left pending keeps its receipt and can still be ended from it; keeping it neither ends the
+session nor closes the failure. Any doubt about that evidence skips the sweep for that job, with the reason on the
+job's log, and the job proceeds. It has no barrier: nothing may publish a reference into the runner's entries while it
+sweeps, and a reference through a directory the runner user cannot search is followed no further. `job_hook.py`'s
+docstring has what it reads and every reason it skips.
+
 Board locks live in `/tmp/tinyusb-hil-locks`, root-owned and sticky (1777) so the admin and `ghrunner` share them.
 They are cooperative: `ghrunner` owns the lock files it creates and can unlink one under a holder, and it opens the
 boards' devices directly anyway, so they keep honest jobs apart and do nothing against a hostile one.
