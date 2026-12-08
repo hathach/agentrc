@@ -1483,18 +1483,22 @@ _HEADER_OPTIONS = {f'--flash{sep}{key}' for sep in '-_' for key in ('mode', 'fre
 
 
 def segments_from_flash_args(build_dir, chip: str, *, timeout, flash_args: str | None = None, run=None,
-                             esptool: str = 'esptool') -> list:
+                             esptool: str = 'esptool', config_env: bool = True) -> list:
     """The ordered {offset, file, size, sha256} segments esptool's write_flash would write from
     an ESP-IDF build's flash_args (`flash_args`, the file's text a caller already checked, else
     read from `build_dir`), for flash_openocd_esp. `chip` must be the build's IDF_TARGET
-    (config.env). openocd writes each file as it is, while esptool rewrites an image header to
-    the options' flash mode, frequency and size: `esptool merge-bin` with the same options, run
+    (config.env); `config_env` False skips that check for a build without one (an Arduino ESP
+    build), whose caller has bound `chip` to the build itself. openocd writes each file as it is,
+    while esptool rewrites an image header to the options' flash mode, frequency and size:
+    `esptool merge-bin` with the same options, run
     through `run` (hil_flash's), must reproduce every file's bytes at its offset, or the build
     is refused. The sha256 binds those checked bytes to what flash_openocd_esp admits."""
     build = os.path.abspath(build_dir)
     try:
-        with open(os.path.join(build, 'config.env')) as f:
-            target = json.load(f).get('IDF_TARGET')
+        target = chip
+        if config_env:
+            with open(os.path.join(build, 'config.env')) as f:
+                target = json.load(f).get('IDF_TARGET')
         text = flash_args if flash_args is not None else open(os.path.join(build, 'flash_args')).read()
     except (OSError, ValueError, AttributeError) as e:
         raise ValueError(f'{build}: {e}') from None
