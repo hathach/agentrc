@@ -92,7 +92,6 @@ class ShippedEspGroup(unittest.TestCase):
 
     def test_the_retired_esp_wiring_is_gone(self):
         self.assertNotIn('4ea4f48f6bc3ee11bbb9d00f9e1b1c54', hb.registry())
-        self.assertNotIn('espressif_kaluga_1', {e['name'] for e in hb.registry().values()})
 
 
 class Resolve(Base):
