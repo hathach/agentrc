@@ -422,7 +422,8 @@ def pending_entries(serial: str) -> dict:
         sessions, error = None, str(e)
     if sessions is None:
         out['unrecheckable'].append({'unreadable': str(record), 'error': error})
-    entries += [e for e in sessions or () if e not in entries]
+    listed = [e['receipt'] for e in entries]
+    entries += [e for e in sessions or () if e['receipt'] not in listed]    # by receipt, as PendingSessions.add
     for e in entries:
         r = e['receipt']
         if receipt_ended(r):

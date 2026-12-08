@@ -1898,6 +1898,13 @@ class PendingRecord(unittest.TestCase):
                                                  'error': 'unparseable, or a malformed entry'}])
         self.assertEqual(out['retained'], ['/w/unlisted.json'])
 
+    def test_pending_entries_lists_a_receipt_once_whatever_its_entries_carry(self):
+        # a session's write-ahead entry carries its uid; latch holds the same receipt unlisted without one
+        oe.pending(SERIAL).add([{'receipt': '/w/session.json', 'uid': os.geteuid()}])
+        oe._UNLISTED[SERIAL] = [{'receipt': '/w/session.json'}]
+        with mock.patch.object(oe, 'session_observation', lambda r: ('running', False)):
+            self.assertEqual(oe.pending_entries(SERIAL)['retained'], ['/w/session.json'])
+
     def test_a_malformed_tracked_receipt_refuses_and_is_unrecheckable_rather_than_raising(self):
         d = self.enterContext(tempfile.TemporaryDirectory())
         lock = os.path.join(d, 'hil_op_t.lock')
