@@ -19,17 +19,17 @@ board lock dir, read as hil_lock reads it: holder records and takeover journals 
 predecessors (one a taker never finished names nothing), <lock>.<kind>-pending.json records, and the
 `failed` events of <board>.cleanup.jsonl that no closing event names by their string id, read under
 the log's mutex so a torn last line is a dead writer's and ignored; mutexes, *.cleared.jsonl and hidden
-names (a replace's staging file, the host fence) are not evidence. An entry one of their absolute paths falls in, or resolves above, is kept with the
-record naming it, so a session a cancelled job left pending can still be ended from its receipt. A
-reference is followed through its symlinks, kernel-style, and every entry on the way is kept;
-relative strings elsewhere (a holder's runDir) name no /tmp entry. Any doubt (an unreadable,
-oversized, too deeply nested or half-rewritten record, a line that is not a JSON object, a string no
-path can hold, a lock dir that is not root's
-1777, a log mutex held past LOG_WAIT, a symlink loop, an unexpected error resolving a path or
-listing /tmp, a relative path where a receipt belongs) skips the sweep for this job, which proceeds;
-a failed removal holds. Limit: no barrier, so nothing may publish a reference into this runner's
-entries while it sweeps; a reference through a directory this user cannot search is followed no
-further, its rest taken as written.
+names (a replace's staging file, the host fence) are not evidence. An entry one of their absolute
+paths falls in, or resolves above, is kept with the record naming it, so a session a cancelled job
+left pending can still be ended from its receipt. A reference is followed through its symlinks,
+kernel-style, and every entry on the way is kept; relative strings elsewhere (a holder's runDir)
+name no /tmp entry. Any doubt (an unreadable, oversized, too deeply nested or half-rewritten record,
+a line that is not a JSON object, a string no path can hold, a lock dir that is not root's 1777, a
+log mutex held past LOG_WAIT, a symlink loop, an unexpected error resolving a path or listing /tmp,
+a relative path where a receipt belongs) skips the sweep for this job, which proceeds; a failed
+removal holds. Limit: no barrier, so nothing may publish a reference into this runner's entries
+while it sweeps; a reference through a directory this user cannot search is followed no further, its
+rest taken as written.
 
 The marker is the runner user's own file, so each runner has its own: a guard against accidents in
 trusted jobs, not a boundary.
@@ -332,6 +332,13 @@ def _reached(path):
     """(every path resolving `path` passes, each link's own location included, as the kernel walks it, `..` after
     a link from its target; where it ends). The walk stops at a component that does not exist or this user cannot
     search, then ends at the rest as written. SkipSweep for a link loop or any other error."""
+    # up front: a walk that stops at a missing component never hands lstat the rest
+    if '\0' in path:
+        raise SkipSweep(f'{path!r}: embedded null character in path')
+    try:
+        os.fsencode(path)                             # as lstat encodes it: surrogateescape bytes pass
+    except UnicodeEncodeError as e:
+        raise SkipSweep(f'{path!r}: {e}')
     reached, cur, todo, links = [], '/', path.split('/')[1:], 0
     while todo:
         part = todo.pop(0)

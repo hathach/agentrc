@@ -393,6 +393,17 @@ class Sweep(unittest.TestCase):
                 self.assertIn(why, err)
                 self.assertIn('doomed', self.left())
 
+    def test_a_string_no_path_can_hold_skips_past_a_missing_component(self):
+        for bad, why in (('\0', 'embedded null'), ('\ud800', 'surrogates not allowed')):
+            with self.subTest(why):
+                self.setUp()
+                self.entry('doomed')
+                self.record('a.lock', {'retained': [str(self.tmp / 'missing') + '/' + bad]})
+                err = self.sweep()
+                self.assertIn('sweep skipped', err)
+                self.assertIn(why, err)
+                self.assertIn('doomed', self.left())
+
     def test_a_record_nested_deeper_than_it_walks_skips(self):
         depth = 3 * sys.getrecursionlimit()       # the decoder's own limit may stop it first
         self.record('a.lock', '{"k": ' * depth + json.dumps(str(self.tmp / 'x')) + '}' * depth)
