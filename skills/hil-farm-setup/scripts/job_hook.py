@@ -408,7 +408,7 @@ def sweep():
     for path, st in found:
         head, entry = os.path.split(path)
         # a reference, or a link on its way, is the entry or inside it; or one resolves to above it, as /tmp is
-        why = next((n for p in (path, os.path.join(real[head], entry)) if (n := _naming(p, inside, above))), None)
+        why = _naming(path, inside, above) or _naming(os.path.join(real[head], entry), inside, above)
         if why:
             print(f'HIL farm: kept {path}: {LOCK_DIR / why} names it', file=sys.stderr)
             continue
