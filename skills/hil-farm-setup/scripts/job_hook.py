@@ -18,12 +18,13 @@ the runner user owns, except what cleanup evidence still names. The evidence is 
 board lock dir, read as hil_lock reads it: holder records and takeover journals with their
 predecessors (one a taker never finished names nothing), <lock>.<kind>-pending.json records, and the
 `failed` events of <board>.cleanup.jsonl that no closing event names by their string id, read under
-the log's mutex so a torn last line is a dead writer's and ignored; mutexes and *.cleared.jsonl are
-not evidence. An entry one of their absolute paths falls in, or resolves above, is kept with the
+the log's mutex so a torn last line is a dead writer's and ignored; mutexes, *.cleared.jsonl and hidden
+names (a replace's staging file, the host fence) are not evidence. An entry one of their absolute paths falls in, or resolves above, is kept with the
 record naming it, so a session a cancelled job left pending can still be ended from its receipt. A
 reference is followed through its symlinks, kernel-style, and every entry on the way is kept;
 relative strings elsewhere (a holder's runDir) name no /tmp entry. Any doubt (an unreadable,
-oversized or half-rewritten record, a line that is not a JSON object, a lock dir that is not root's
+oversized, too deeply nested or half-rewritten record, a line that is not a JSON object, a string no
+path can hold, a lock dir that is not root's
 1777, a log mutex held past LOG_WAIT, a symlink loop, an unexpected error resolving a path or
 listing /tmp, a relative path where a receipt belongs) skips the sweep for this job, which proceeds;
 a failed removal holds. Limit: no barrier, so nothing may publish a reference into this runner's
@@ -185,7 +186,7 @@ def _read_record(dfd, name):
 def _decode(name, text):
     try:
         return json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):        # RecursionError: nested past what the decoder reads
         raise SkipSweep(f'{name}: not JSON')
 
 
@@ -279,7 +280,11 @@ def _paths(name, value, failure=False):
                 _check_receipt(name, item.get('receipt') if key == 'sessions' and isinstance(item, dict) else item)
         for key, v in value.items():
             if key == 'predecessor' and isinstance(v, str):
-                v = _holder(f'{name} predecessor', v.encode())
+                try:
+                    data = v.encode()
+                except UnicodeEncodeError:          # a lone surrogate
+                    raise SkipSweep(f'{name} predecessor: not encodable')
+                v = _holder(f'{name} predecessor', data)
             yield from _paths(name, v)
     elif isinstance(value, list):
         for v in value:
@@ -300,7 +305,8 @@ def evidence():
         if st.st_uid != LOCK_DIR_UID or stat.S_IMODE(st.st_mode) != 0o1777:
             raise SkipSweep(f'lock dir {LOCK_DIR} is not a 1777 directory of uid {LOCK_DIR_UID}')
         for name in sorted(os.listdir(dfd)):
-            if name.endswith(IGNORED):
+            # hidden: a _replace_file staging file, the host fence; hil_lock names no record of a board so
+            if name.startswith('.') or name.endswith(IGNORED):
                 continue
             if name.endswith(CLEANUP_LOG):
                 with _log_mutex(dfd, name):
@@ -309,9 +315,12 @@ def evidence():
                 data = _read_record(dfd, name)
                 read = _holder if name.endswith(HOLDER_RECORDS) else _pending if name.endswith(PENDING) else _object
                 records = [read(name, data)]
-            for rec in records:
-                for p in _paths(name, rec, failure=name.endswith(CLEANUP_LOG)):
-                    named.setdefault(p, name)
+            try:
+                for rec in records:
+                    for p in _paths(name, rec, failure=name.endswith(CLEANUP_LOG)):
+                        named.setdefault(p, name)
+            except RecursionError:
+                raise SkipSweep(f'{name}: nested too deep')
     except OSError as e:
         raise SkipSweep(f'lock dir {LOCK_DIR}: {e.strerror}')
     finally:
@@ -337,6 +346,8 @@ def _reached(path):
             return reached, os.path.join(nxt, *todo)
         except OSError as e:
             raise SkipSweep(f'{path!r}: {nxt}: {e.strerror}')
+        except ValueError as e:                       # a NUL or a lone surrogate: no path
+            raise SkipSweep(f'{path!r}: {e}')
         if target is None:
             cur = nxt
             continue

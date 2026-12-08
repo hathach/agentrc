@@ -378,6 +378,10 @@ class Sweep(unittest.TestCase):
                                      self.record('a.lock', {'x': str(self.tmp / 'loop' / 'r')})),
             'is not a 1777 directory': lambda: self.locks.chmod(0o755),
             'No such file': lambda: self.locks.rmdir(),
+            'a.takeover predecessor: not encodable': lambda: self.record('a.takeover', {'predecessor': '\ud800'}),
+            'surrogates not allowed': lambda: self.record('a.lock', {'retained': ['/\ud800']}),
+            'embedded null': lambda: self.record('a.lock', {'retained': ['/a\0b']}),
+            'a.lock: not JSON;': lambda: self.record('a.lock', '[' * 100000),
         }
         for why, make in cases.items():
             with self.subTest(why):
@@ -388,6 +392,22 @@ class Sweep(unittest.TestCase):
                 self.assertIn('sweep skipped', err)
                 self.assertIn(why, err)
                 self.assertIn('doomed', self.left())
+
+    def test_a_record_nested_deeper_than_it_walks_skips(self):
+        depth = 3 * sys.getrecursionlimit()       # the decoder's own limit may stop it first
+        self.record('a.lock', '{"k": ' * depth + json.dumps(str(self.tmp / 'x')) + '}' * depth)
+        self.entry('doomed')
+        self.assertRegex(self.sweep(), r'sweep skipped: a\.lock: (not JSON|nested too deep)')
+        self.assertEqual(self.left(), ['doomed'])
+
+    def test_hidden_names_are_not_records(self):
+        kept = self.entry('kept')
+        self.record('a-pending.json', {'sessions': [{'receipt': str(kept / 'receipt.json')}]})
+        self.record('.a-pending.json.123.deadbeef', '{"sessions": [')   # a killed _replace_file's staging file
+        self.record('.fence.json', {'token': 't', 'note': str(self.tmp / 'doomed')})
+        self.entry('doomed')
+        self.assertNotIn('sweep skipped', self.sweep())
+        self.assertEqual(self.left(), ['kept'])
 
     def test_an_unexpected_error_resolving_a_reference_or_listing_tmp_skips(self):
         target = self.entry('target')
