@@ -353,8 +353,6 @@ def _reached(path):
             return reached, os.path.join(nxt, *todo)
         except OSError as e:
             raise SkipSweep(f'{path!r}: {nxt}: {e.strerror}')
-        except ValueError as e:                       # a NUL or a lone surrogate: no path
-            raise SkipSweep(f'{path!r}: {e}')
         if target is None:
             cur = nxt
             continue
