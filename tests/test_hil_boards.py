@@ -79,7 +79,7 @@ class Shipped(Base):
 # ci.lan's ESP group (hathach/agentrc#607): probe -> lock name
 ESP_GROUP = {'60:55:F9:F9:91:2C': 'adafruit_metro_esp32p4', '30:ED:A0:E0:C9:02': 'espressif_p4_function_ev',
              '30:ED:A0:F4:0A:94': 'espressif_s31_function_core', '30:ED:A0:F3:FE:04': 'espressif_s31_korvo_1',
-             '86666369': 'adafruit_metro_esp32s3'}
+             '86666369': 'adafruit_metro_esp32s3', '3ea619acd1cdeb11a0a0b806e93fd3f1': 'espressif_s3_devkitm'}
 
 
 class ShippedEspGroup(unittest.TestCase):
@@ -91,11 +91,8 @@ class ShippedEspGroup(unittest.TestCase):
                 self.assertEqual(out['flasher']['uid'], entry['probe'])
 
     def test_the_retired_esp_wiring_is_gone(self):
-        for probe in ('4ea4f48f6bc3ee11bbb9d00f9e1b1c54', '3ea619acd1cdeb11a0a0b806e93fd3f1'):
-            self.assertNotIn(probe, hb.registry())
-        names = {e['name'] for e in hb.registry().values()}
-        for name in ('espressif_s3_devkitm', 'espressif_kaluga_1'):     # the Kaluga's FT2232 has no serial
-            self.assertNotIn(name, names)
+        self.assertNotIn('4ea4f48f6bc3ee11bbb9d00f9e1b1c54', hb.registry())
+        self.assertNotIn('espressif_kaluga_1', {e['name'] for e in hb.registry().values()})
 
 
 class Resolve(Base):

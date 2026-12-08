@@ -46,6 +46,14 @@
       "name": "adafruit_metro_esp32s3",
       "flasher": {"name": "openocd_esp", "args": "-f board/esp32s3-ftdi.cfg"}
     },
+    "3ea619acd1cdeb11a0a0b806e93fd3f1": {
+      "name": "espressif_s3_devkitm",
+      "flasher": {"name": "esptool", "args": "-b 1500000"},
+      "dev_attached": [
+        {"vid_pid": "1a86:55d4", "serial": "52D2005402", "is_cdc": true},
+        {"vid_pid": "048d:04d2", "serial": "\u0409", "is_msc": true, "block_size": 512, "block_count": 30720000, "msc_inquiry": "General  UDisk            5.00", "note": "General UDisk reports iSerialNumber=U+0409"}
+      ]
+    },
     "683944004": {
       "name": "nrf52840dk",
       "flasher": {"name": "jlink", "args": "-device nrf52840_xxaa"},

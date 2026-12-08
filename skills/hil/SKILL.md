@@ -256,8 +256,8 @@ that its recovery is a separate dispatch.
 
 Each shared-farm board is wired to one probe, so how it is flashed is a farm fact, kept once
 for every project in `boards.json` beside this page and keyed by that probe's serial
-(never a bus-port, which moves: a board whose probe has no serial, the Kaluga's FT2232,
-keeps its flasher and `dev_attached` in its roster):
+(never a bus-port, which moves: a board whose probe has no serial keeps its flasher and
+`dev_attached` in its roster):
 its `flasher` (without `uid`: the key is it) and optional `flasher_recover` (the
 shapes below) and a `name`, the board's lock name on every host (Board locks): unique,
 a plain file name, and renamed only with a migration of the locks and records that
