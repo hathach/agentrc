@@ -1,39 +1,18 @@
 #!/usr/bin/env python3
-"""An `openocd_esp` flasher's route and the serial-less FTDI adapters a `port:` uid names, without the
-session machinery: hil_openocd_esp builds on it, and hil_reserve reads it to tell which roster port
-uids name an FTDI adapter and whether a node is one. Stdlib and usb_observe only.
+"""An `openocd_esp` flasher's route, without the session machinery: hil_openocd_esp builds on it.
+Stdlib only.
 
-route(flasher) is (chip, cfg files) of its `args`, refusing a `port:` uid on a USJ route.
-no_serial_string(d) and serialless_ftdi() observe the serial-less adapters such a uid can name.
+route(flasher) is (chip, cfg files) of its `args`. no_serial_string(d) rules a device out of a search by
+serial.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import re
 import shlex
-import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-FILES = ('skills/hil/scripts/hil_load.py', 'skills/hil/scripts/usb_observe.py')
-
-
-def _hil_load():
-    """hil_load.py from beside this file, the process's one `agentrc_hil_load`."""
-    spec = importlib.util.spec_from_file_location('agentrc_hil_load', os.path.join(HERE, 'hil_load.py'))
-    if spec.name not in sys.modules:
-        if not os.path.isfile(spec.origin):
-            raise ImportError(f'{spec.origin} is missing')
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        sys.modules.setdefault(spec.name, mod)
-    return sys.modules[spec.name].load(spec.name, spec.origin)
-
-
-hil_load = _hil_load()
-hil_load.require(__file__, FILES)
-usb_observe = hil_load.load_file('skills/hil/scripts/usb_observe.py')
+FILES = ()
 
 # The FTDI JTAG routes: board cfg -> (chip, the interface cfg it sources, that cfg's lines at
 # VERIFIED_OPENOCD, comments dropped): channel 0, its pin layout and speed, no selector and no command.
@@ -45,37 +24,24 @@ FTDI_BOARDS = {
         *_FTDI_COMMON, 'ftdi layout_init 0x0008 0xf00b', 'ftdi layout_signal LED -data 0x1000',
         'ftdi layout_signal LED2 -data 0x2000', 'ftdi layout_signal LED3 -data 0x4000',
         'ftdi layout_signal LED4 -data 0x8000', 'transport select jtag', 'adapter speed 20000')),
-    'board/esp32s2-kaluga-1.cfg': ('esp32s2', 'interface/ftdi/esp32s2_kaluga_v1.cfg', (
-        *_FTDI_COMMON, 'ftdi layout_init 0x0008 0x180b', 'ftdi layout_signal LED -ndata 0x0800',
-        'ftdi layout_signal LED2 -ndata 0x1000', 'transport select jtag', 'adapter speed 20000')),
 }
 FTDI_VID_PIDS = (('0403', '6010'), ('0403', '6014'))     # those interface cfgs' `adapter usb vid_pid`
-FTDI_IDS_TEXT = ', '.join(':'.join(i) for i in FTDI_VID_PIDS)
+# chips whose USB-Serial/JTAG shares one PHY with the OTG: the S3's single internal PHY (ESP32-S3 TRM 33.3.1, 33.4.1);
+# not the P4, USJ on FS_PHY1 and OTG_FS on FS_PHY2 by EFUSE_USB_PHY_SEL default, OTG HS on its own PHY (ESP32-P4 Chip
+# Revision v1.3 TRM 48.4.1 p2448)
+USJ_SHARES_OTG_PHY = ('esp32s3',)
 CHIP = r'esp32[a-z0-9]*'
-
-PORT_UID = 'port:'
-PORT_ANY = PORT_UID + 'any'
-
-
-def is_port_uid(uid: str) -> bool:
-    """Whether an FTDI route's uid names a serial-less adapter (an FT2232 without its EEPROM, as on
-    ESP32-S2-Kaluga-1), which has nothing else to name it by: `port:<bus-port>`, whatever
-    serial-less adapter is cabled there, or PORT_ANY, the host's only one wherever it is plugged."""
-    return uid == PORT_ANY or (uid.startswith(PORT_UID)
-                               and bool(usb_observe.BUSPORT_RE.fullmatch(uid[len(PORT_UID):])))
 
 
 def route(flasher: dict) -> tuple:
     """(chip, cfg files) of an `openocd_esp` flasher's `args`, or ValueError: one FTDI board cfg, one
-    builtin board cfg, or the USJ interface and a target cfg, and nothing else; a `port:` uid only on
-    an FTDI route."""
-    uid = flasher.get('uid')
-    args = shlex.split(flasher.get('args') or '')
+    builtin board cfg, or the USJ interface and a target cfg, and nothing else."""
+    args = flasher.get('args') or ''
+    if not isinstance(args, str):
+        raise ValueError(f'openocd_esp args {args!r}: want a string of -f cfg arguments')
+    args = shlex.split(args)
     if len(args) == 2 and args[0] == '-f' and args[1] in FTDI_BOARDS:
         return FTDI_BOARDS[args[1]][0], [args[1]]
-    if isinstance(uid, str) and is_port_uid(uid):
-        raise ValueError(f'openocd_esp uid {uid!r}: a port: uid names only a serial-less FTDI adapter; '
-                         'a USJ is named by its serial')
     m = len(args) == 2 and args[0] == '-f' and re.fullmatch(rf'board/({CHIP})-builtin\.cfg', args[1])
     if m:
         return m[1], [args[1]]
@@ -94,7 +60,7 @@ def is_ftdi_route(cfgs) -> bool:
 
 def no_serial_string(d) -> bool:
     """Whether the device at sysfs dir `d` has no serial string at all, such as an FT2232 without its
-    EEPROM (ESP32-S2-Kaluga-1), so it cannot be the adapter asked for: its cached device descriptor
+    EEPROM, so it cannot be the adapter a search by serial asks for: its cached device descriptor
     says iSerialNumber 0 (USB 2.0 9.6.1), and it has no `serial` attribute. An absent attribute
     alone is not proof: the kernel also hides it when reading a nonzero index's string failed."""
     if os.path.lexists(os.path.join(d, 'serial')):
@@ -107,18 +73,3 @@ def no_serial_string(d) -> bool:
         return False
     return len(desc) == 18 and desc[16] == 0
 
-
-def serialless_ftdi() -> str:
-    """The bus-port of the host's only FTDI JTAG adapter (FTDI_VID_PIDS) without a serial string;
-    RuntimeError when there is none, several, or one whose serial cannot be ruled out."""
-    found, unknown = [], []
-    for dev in sorted(usb_observe.usb_devices(vid='0403'), key=lambda x: x['busport']):
-        if (dev['vid'], dev['pid']) not in FTDI_VID_PIDS or os.path.lexists(os.path.join(dev['dir'], 'serial')):
-            continue
-        # no `serial` attribute but a string index: the kernel's read of it failed, so it may have one
-        (found if no_serial_string(dev['dir']) else unknown).append(dev['busport'])
-    if unknown:
-        raise RuntimeError(f'FTDI {PORT_ANY}: cannot rule out {", ".join(unknown)} (serial unreadable)')
-    if len(found) != 1:
-        raise RuntimeError(f'FTDI {PORT_ANY}: want one serial-less {FTDI_IDS_TEXT}, found {", ".join(found) or "none"}')
-    return found[0]

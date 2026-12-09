@@ -462,8 +462,7 @@ class Rosters(Fixture):
         lock = {entry['name']}
         jlink = {probe.lstrip('0'): probe} if entry['flasher']['name'] == 'jlink' and probe.isdigit() else {}
         self.assertEqual(got, {'locks': [entry['name']],
-                               'identities': {'fw-a': lock, 'fw-b': lock, probe.lower(): lock}, 'jlink': jlink,
-                               'ports': {}})
+                               'identities': {'fw-a': lock, 'fw-b': lock, probe.lower(): lock}, 'jlink': jlink})
 
     def test_a_jlink_probe_covers_its_zero_padded_serial(self):
         got = self.roster({'name': 'nrf', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '123456789'}})
@@ -612,117 +611,22 @@ class RealRosters(unittest.TestCase):
             self.assertGreater(compared, 0, fn)
 
 
-KALUGA = {'name': 'espressif_kaluga_1', 'uid': '7CDFA100A60A',
-          'flasher': {'name': 'openocd_esp', 'uid': 'port:any', 'args': '-f board/esp32s2-kaluga-1.cfg'}}
+class SerialLess(Fixture):
+    """A serial-less FTDI adapter (an FT2232 without its EEPROM) has nothing to name it by."""
 
+    def test_a_bus_port_flasher_uid_is_refused(self):
+        for uid in ('port:any', 'port:3-1.5', '3-1.5'):
+            board = {'name': 'esp', 'uid': '7CDFA100A60A',
+                     'flasher': {'name': 'openocd_esp', 'uid': uid, 'args': '-f board/esp32s3-ftdi.cfg'}}
+            with self.subTest(uid=uid), self.assertRaisesRegex(hr.Refused, 'is a bus-port'):
+                self.roster(board)
 
-class Ports(Fixture):
-    """A serial-less FTDI adapter (an FT2232 without its EEPROM, the Kaluga's) named by a `port:` uid."""
-
-    def ftdi(self, name, iserial=0, serial=None, pid='6010'):
-        self.dev(name, serial=serial, vid='0403', pid=pid, iserial=iserial)
-
-    def look(self, rosters, name='3-1.5', deadline=5):
-        return hr.walk('3-1.1', rosters, time.monotonic() + deadline)[name]
-
-    def test_a_port_uid_is_a_selector_not_an_identity(self):
-        got = self.roster(KALUGA, dict(KALUGA, name='other', uid='U2',
-                                       flasher=dict(KALUGA['flasher'], uid='port:3-1.5')))
-        self.assertEqual(got['ports'], {'port:any': {'espressif_kaluga_1'}, 'port:3-1.5': {'other'}})
-        self.assertFalse([i for i in got['identities'] if i.startswith('port')])
-        self.assertIn('7cdfa100a60a', got['identities'])
-
-    def test_a_port_uid_on_a_usj_route_is_refused(self):
-        usj = dict(KALUGA, flasher=dict(KALUGA['flasher'], args='-f board/esp32s3-builtin.cfg'))
-        with self.assertRaisesRegex(hr.Refused, 'names only a serial-less FTDI'):
-            self.roster(usj)
-
-    def test_port_and_port_any_cover_the_adapter(self):
-        self.ftdi('3-1.5')
-        for uid in ('port:3-1.5', 'port:any'):
-            with self.subTest(uid=uid):
-                n = self.look(self.roster(dict(KALUGA, flasher=dict(KALUGA['flasher'], uid=uid))))
-                self.assertEqual((n['covered'], n['identity'], n['serialless']), (['espressif_kaluga_1'], None, True))
-        n = self.look(self.roster(dict(KALUGA, flasher=dict(KALUGA['flasher'], uid='port:3-1.6'))))
-        self.assertEqual((n['covered'], n['why']), (None, 'serial-less FTDI adapter, named by no roster port uid'))
-
-    def test_port_any_needs_the_hosts_only_serial_less_ftdi(self):
-        self.ftdi('3-1.5')
-        self.ftdi('5-1')                                 # another root port: outside the walk, still the host's
-        n = self.look(self.roster(KALUGA))
-        self.assertIsNone(n['covered'])
-        self.assertIn('want one serial-less', n['why'])
-        shutil.rmtree(self.sys / '5-1')
-        self.ftdi('5-1', iserial=3)                      # no serial attribute, but an index: cannot be ruled out
-        self.assertIn('cannot rule out 5-1', self.look(self.roster(KALUGA))['why'])
-
-    def test_no_port_covers_an_adapter_that_has_or_may_have_a_serial(self):
-        rosters = self.roster(dict(KALUGA, flasher=dict(KALUGA['flasher'], uid='port:3-1.5')))
-        for kw, why in (({'serial': 'FT1234'}, 'serial FT1234 matches no roster identity'),
-                        ({'iserial': 2}, 'no identity'),        # its string read failed: not proven serial-less
-                        ({'iserial': None}, 'no identity'),     # no cached descriptor
-                        ({'pid': '6001'}, 'no identity')):      # not a JTAG FTDI of the routes
-            with self.subTest(kw=kw):
-                shutil.rmtree(self.sys / '3-1.5', ignore_errors=True)
-                self.ftdi('3-1.5', **kw)
-                n = self.look(rosters)
-                self.assertIsNone(n['covered'])
-                self.assertIn(why, n['why'])
-        shutil.rmtree(self.sys / '3-1.5')
-        self.dev('3-1.5', udev='FT1234', vid='0403', pid='6010', iserial=0)   # udev says it has one
-        self.assertIn('FT1234', self.look(rosters)['why'])
-
-    def test_two_port_uids_on_one_adapter_must_name_one_board(self):
-        self.ftdi('3-1.5')
-        twin = dict(KALUGA, name='other', uid='U2', flasher=dict(KALUGA['flasher'], uid='port:3-1.5'))
-        n = self.look(self.roster(KALUGA, twin))
-        self.assertEqual((n['covered'], n['why']),
-                         (None, 'serial-less FTDI adapter, named by port uids of different boards'))
-        n = self.look(self.roster(KALUGA, dict(KALUGA, uid='U3', flasher=dict(KALUGA['flasher'], uid='port:3-1.5'))))
-        self.assertEqual(n['covered'], ['espressif_kaluga_1'])       # both name the same board
-
-    def test_an_unused_port_any_refuses_nothing(self):
-        rosters = self.roster(KALUGA, {'name': 'pico2', 'uid': '560AE75E1C7152C9', 'probe': 'E6633861A3978538'})
-        with mock.patch.object(hr.route_mod, 'serialless_ftdi', side_effect=AssertionError('resolved')):
-            n = hr.walk('3-1.1', rosters, time.monotonic() + 5)   # no serial-less node: never resolved
-        self.assertEqual(n['3-1.1']['covered'], ['raspberry_pi_pico2'])
-
-    def test_a_replacement_during_the_proof_refuses_the_walk(self):
-        self.ftdi('3-1.5')
-        rosters = self.roster(KALUGA)
-        real = hr.route_mod.no_serial_string
-
-        def swap(d):
-            if str(d).endswith('3-1.5'):
-                shutil.move(str(self.sys / '3-1.5'), str(self.sys / '.gone'))
-                self.ftdi('3-1.5')
-            return real(d)
-        with mock.patch.object(hr.route_mod, 'no_serial_string', swap), \
-                self.assertRaisesRegex(hr.Refused, '3-1.5: re-enumerated while inspected'):
-            self.look(rosters)
-
-    def test_running_out_of_budget_resolving_port_any_stays_fatal(self):
-        self.ftdi('3-1.5')
-        rosters = self.roster(KALUGA)
-        with mock.patch.object(hr.route_mod, 'serialless_ftdi', lambda: time.sleep(0.3) or '3-1.5'), \
-                self.assertRaises(hr.OverBudget):
-            self.look(rosters, deadline=0.2)
-
-        def late_failure():
-            time.sleep(0.3)
-            raise RuntimeError('FTDI port:any: want one serial-less 0403:6010, found none')
-        with mock.patch.object(hr.route_mod, 'serialless_ftdi', late_failure), self.assertRaises(hr.OverBudget):
-            self.look(rosters, deadline=0.2)
-
-    def test_restoration_wants_it_back_serial_less_with_its_ids(self):
-        self.ftdi('3-1.5')
-        before = self.look(self.roster(KALUGA))
-        self.assertIsNone(hr._not_back('3-1.5', before, dict(before)))
-        for got, why in ((dict(before, pid='6014'), 'not back: serial none, FTDI 0403:6014'),
-                         (dict(before, serialless=False, serial='FT1'), 'not back: serial FT1'),
-                         (dict(before, serialless=False), 'not back: serial unproven')):
-            with self.subTest(why=why):
-                self.assertIn(why, hr._not_back('3-1.5', before, got))
+    def test_it_is_an_unexplained_node(self):
+        self.dev('3-1.5', vid='0403', pid='6010', iserial=0)
+        pico2 = {'name': 'pico2', 'uid': '560AE75E1C7152C9', 'probe': 'E6633861A3978538'}
+        n = hr.walk('3-1.1', self.roster(pico2), time.monotonic() + 5)['3-1.5']
+        self.assertEqual((n['covered'], n['identity']), (None, None))
+        self.assertIn('no identity', n['why'])
 
 
 class Check(Fixture):
@@ -1863,15 +1767,11 @@ class Controller(ControllerFixture):
         self.assertEqual(self.held(), set())
         self.assertTrue(all(self.flock_free(l) for l in self.records()))
 
-    def test_port_any_covers_a_serial_less_adapter_back_on_a_renumbered_bus(self):
-        kaluga = Path(self.td.name) / 'kaluga.json'
-        kaluga.write_text(json.dumps({'boards': [KALUGA]}))
-        self.rosters = lambda: ['--roster', str(TINYUSB), '--roster', str(TINYUF2), '--roster', str(kaluga)]
+    def test_a_serial_less_adapter_on_its_buses_refuses(self):
         self.dev('3-1.5', vid='0403', pid='6010', iserial=0)
-        p = self.run_ctl(action='renumber')
-        out = p.output()
-        self.assertEqual(p.returncode, 0, out)
-        self.assertIn(f'released 5 lock(s); controller {self.ADDR} back, 7 node(s) on its buses', out)
+        rc, out = main('check', self.ADDR, '--scope', 'controller', *self.rosters())
+        self.assertEqual(rc, 1, out)
+        self.assertIn('3-1.5: no identity', out)
 
     def test_every_lock_name_on_the_host_is_held_and_a_held_one_refuses(self):
         hr.hil_lock.release_board_lock(hr.hil_lock.take_board_lock('arduino_board', 'an earlier task'))

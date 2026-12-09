@@ -268,9 +268,11 @@ class Base(unittest.TestCase):
         self.lock = FakeLock()
         self.A = argparse.Namespace(lock=self.lock, flash=mock.Mock(), process=mock.Mock(), report=mock.Mock(),
                                     usb=mock.Mock(), esp=mock.Mock(), root=self.agentrc['root'])
-        self.A.usb.BUSPORT_RE = re.compile(r'^[0-9]+-[0-9]+(\.[0-9]+)*$')   # agentrc usb_observe's
-        self.A.usb.usb_location_ok = lambda bp: bool(self.A.usb.BUSPORT_RE.fullmatch(bp)) and len(bp) <= 15
-        self.A.esp.return_value = mock.Mock(USJ_VID_PID=('303a', '1001'))   # hil_openocd_esp's
+        real_esp = REAL.esp()
+        self.A.esp.return_value = mock.Mock(USJ_VID_PID=('303a', '1001'),   # hil_openocd_esp's
+                                            route_mod=real_esp.route_mod,
+                                            USJ_SHARES_OTG_PHY=real_esp.USJ_SHARES_OTG_PHY)
+        self.A.esp.return_value.admit.side_effect = real_esp.admit   # the provider's route grammar, no hardware
         self.A.esp.return_value.pending_refusal.return_value = ''
         self.A.flash.probe_users.return_value = []
         for target, name, value in ((H, 'P', self.HP), (H.B, 'P', self.BP), (H, 'A', self.A)):
@@ -363,22 +365,29 @@ class Roster(Base):
 
     def test_refusals(self):
         esp_dbg = {'openocd': '-f board/esp32s3-builtin.cfg', 'tool': 'openocd-esp32', 'uid': 'M'}
-        cases = (('rig_ocd', {'flasher': {'name': 'esptool', 'uid': 'x'}, 'usb_port': '1-1'}, 'ESP chip profile'),
+        ftdi_dbg = {'openocd': '-f board/esp32s3-ftdi.cfg', 'tool': 'openocd-esp32', 'uid': '86666369'}
+        usj_target = '-f interface/esp_usb_jtag.cfg -f target/esp32s3.cfg'
+        shared = 'shares the DUT\'s PHY and needs a uids entry naming debug.uid'
+        cases = (('rig_ocd', {'flasher': {'name': 'esptool', 'uid': 'x'}}, 'ESP chip profile'),
                  ('rig_ocd', {'flasher': {'name': 'pyocd', 'uid': 'x'}}, 'flasher must be'),
                  ('rig_host', {'arduino': {'tests': ['echo']}}, 'not host tests'),
                  ('rig_ocd', {'arduino': {'tests': ['info']}}, 'not device tests'),
-                 ('rig_esp', {'usb_port': None, 'no_serial': None}, 'needs usb_port'),
-                 ('rig_ocd', {'no_serial': True}, 'no_serial needs usb_port'),
-                 ('rig_esp', {'usb_port': '/dev/x'}, 'bus port'),
                  ('rig_ocd', {'debug': None}, None),   # absent debug: no GDB route, admitted
                  ('rig_ocd', {'debug': 'x'}, 'debug must be an object'),
                  ('rig_ocd', {'debug': {'openocd': 'x', 'tool': 'pyocd'}}, 'debug.tool is openocd'),
                  ('rig_esp', {'debug': {'openocd': '-f x', 'tool': 'openocd-esp32'}}, 'debug.uid'),
-                 ('rig_esp', {'debug': {**esp_dbg, 'vid_pid': '0x303a 0x1001', 'usb_port': '11-1.2'}}, 'no vid_pid'),
-                 ('rig_esp', {'debug': esp_dbg}, 'debug.usb_port'),
-                 ('rig_esp', {'debug': {**esp_dbg, 'usb_port': '11-1.2.3.4.5.6.78'}}, 'no vid_pid'),   # > 16 chars
-                 ('rig_esp', {'debug': {**esp_dbg, 'openocd': '-f board/esp32p4-builtin.cfg', 'usb_port': '11-1.2'}},
-                  'no vid_pid'))
+                 ('rig_esp', {'debug': ftdi_dbg}, None),   # the S3's FTDI board cfg
+                 ('rig_esp', {'debug': {**ftdi_dbg, 'vid_pid': '0x0403 0x6010'}}, 'debug route takes no vid_pid'),
+                 ('rig_esp', {'debug': {**ftdi_dbg, 'openocd': '-f board/esp32s2-kaluga-1.cfg'}},
+                  r"rig_esp: debug: openocd_esp args '-f board/esp32s2-kaluga-1.cfg': want"),   # the provider's
+                 ('rig_esp', {'debug': {**esp_dbg, 'vid_pid': '0x303a 0x1001'}}, 'debug route takes no vid_pid'),
+                 ('rig_esp', {'debug': {**esp_dbg, 'openocd': '-f board/esp32p4-builtin.cfg'}},
+                  'debug route is an esp32p4, the board is an esp32s3'),
+                 ('rig_ocd', {'debug': esp_dbg}, 'debug route is an esp32s3, the board has no ESP chip profile'),
+                 ('rig_esp', {'debug': {**esp_dbg, 'openocd': usj_target}}, shared),   # the same USJ as builtin
+                 ('rig_esp', {'debug': esp_dbg}, shared),
+                 *(('rig_esp', {'debug': {**ftdi_dbg, 'openocd': bad}}, 'rig_esp: debug: .*want a string')
+                   for bad in (42, ['-f', 'board/esp32s3-ftdi.cfg'], {'f': 'x'})))
         for name, over, why in cases:
             path = fake.roster(self.dir / 'r.json', **{name: over})
             with self.subTest(name=name, over=over):
@@ -602,40 +611,35 @@ class Admission(Base):
 
 
 class Identity(Base):
-    def device(self, busport, ino, serial):
-        d = self.dir / f'dev{ino}'
-        d.mkdir()
-        if serial:   # an iSerialNumber naming an empty string: the kernel then makes no `serial`
-            (d / 'serial').write_text(serial + '\n')
-        return {'busport': busport, 'ino': ino, 'dir': str(d)}
+    def test_the_dut_is_its_serial_at_whatever_bus_port(self):
+        ocd = self.board('rig_ocd')
+        for busport, ino in (('21-1.3', 1), ('21-1.4', 2)):   # replugged elsewhere between two operations
+            with self.subTest(busport):
+                dev = {'busport': busport, 'ino': ino, 'serial': 'OUID'}
+                self.A.usb.usb_scan.return_value = [dev]
+                self.assertEqual(H.dut_devices('239a:cafe', ocd), [dev])
+                self.assertEqual(self.A.usb.usb_scan.call_args[1], {'vid_pid': ('239a', 'cafe'), 'serial': 'OUID'})
+                self.assertEqual(H.enumeration_of('239a:cafe', ocd), ino)
+        self.assertEqual(H.dut_name(ocd), 'with serial OUID')
+        self.A.usb.usb_devices.assert_not_called()
 
-    def test_no_serial_board_is_the_serial_less_device_at_its_port(self):
-        esp = self.board('rig_esp')
-        app, rom = self.device('11-1.3', 5, ''), self.device('11-1.3', 7, '84:F7:03:C0:84:E4')   # the ROM USJ's MAC
-        gone = {'busport': '11-1.3', 'ino': 8, 'dir': str(self.dir / 'gone')}
-        self.A.usb.usb_devices.return_value = [app, rom, gone, self.device('11-1.1', 6, '')]
-        self.A.usb.enumeration_id = lambda d: int(Path(d).name[3:]) if Path(d).exists() else None   # as recorded
-        self.assertEqual(H.dut_devices('303a:1001', esp), [app])
-        self.assertEqual(self.A.usb.usb_devices.call_args[1], {'vid_pid': ('303a', '1001')})
-        self.A.usb.usb_scan.assert_not_called()
-        self.assertEqual(H.enumeration_of('303a:1001', esp), 5)
-        self.A.usb.enumeration_id = lambda d: 99   # re-enumerated since the record was taken
-        self.assertEqual(H.dut_devices('303a:1001', esp), [])
-        self.assertEqual(H.dut_name(esp), 'at 11-1.3 with no serial')
-
-    def test_serial_board_is_its_serial_and_its_usb_port_when_set(self):
-        devs = [{'busport': '21-1.3', 'ino': 1, 'serial': 'OUID'}, {'busport': '21-1.4', 'ino': 2, 'serial': 'OUID'}]
+    def test_two_devices_with_the_duts_serial_are_refused(self):
+        devs = [{'busport': '21-1.3', 'ino': 1, 'serial': 'OUID'}, {'busport': '21-1.4', 'ino': 2, 'serial': 'ouid'}]
         self.A.usb.usb_scan.return_value = devs
         ocd = self.board('rig_ocd')
-        self.assertEqual(H.dut_devices('239a:cafe', ocd), devs)
-        self.assertEqual(self.A.usb.usb_scan.call_args[1], {'vid_pid': ('239a', 'cafe'), 'serial': 'OUID'})
-        self.assertIsNone(H.enumeration_of('239a:cafe', ocd))   # ambiguous: no snapshot
-        self.assertEqual(H.dut_name(ocd), 'with serial OUID')
-        ocd = {**ocd, 'usb_port': '21-1.4'}
-        self.assertEqual(H.dut_devices('239a:cafe', ocd), [devs[1]])
-        self.assertEqual(H.enumeration_of('239a:cafe', ocd), 2)
-        self.assertEqual(H.dut_name(ocd), 'with serial OUID at 21-1.4')
-        self.A.usb.usb_devices.assert_not_called()
+        with self.assertRaisesRegex(H.DuplicateSerial, r"2 239a:cafe devices carry the DUT's serial OUID, at "
+                                                       r"\['21-1.3', '21-1.4'\]"):
+            H.dut_devices('239a:cafe', ocd)
+        image = {'vidPid': '239a:cafe'}
+        with mock.patch.object(H, 'flash') as flash:
+            why, detached, dev = H.flash_and_enumerate('rig_ocd', ocd, image, self.dir, mock.Mock())
+        flash.assert_not_called()   # refused before the board is touched
+        self.assertEqual((why[:12], detached, dev), ('not flashed:', '', None))
+        scans = iter([[devs[0]]] + [devs] * 5)   # a second board with the serial shows up after the flash
+        self.A.usb.usb_scan.side_effect = lambda **k: next(scans)
+        with mock.patch.object(H, 'flash', return_value=''), mock.patch.object(H, 'detach', return_value='n/a'):
+            why, detached, dev = H.flash_and_enumerate('rig_ocd', ocd, image, self.dir, mock.Mock())
+        self.assertEqual((why.split(':')[0], detached, dev), ('flashed, then 2 239a', 'n/a', None))
 
     def test_wait_enumerated_takes_a_new_enumeration_stable_for_a_second(self):
         now = [0.0]
@@ -651,16 +655,21 @@ class Identity(Base):
                 mock.patch.object(H.time, 'monotonic', tick):
             self.assertIsNone(H.wait_enumerated('1:2', {}, 1))   # only the old enumeration
 
-    def test_usb_serial_jtag_is_checked_at_its_roster_port(self):
-        """The provider's port-pinned resolver (its tests have the cases): debug.uid at debug.usb_port only."""
-        esp = mock.MagicMock()
-        esp.usj_location.return_value = '11-1.2'
+    def test_the_debug_adapter_is_located_by_its_serial_at_launch(self):
+        """No roster port: the provider resolves the USJ or FTDI adapter's bus-port from debug.uid (its tests have the
+        cases)."""
+        esp = self.A.esp()
+        esp.find_openocd.return_value = {'exe': '/o/bin/openocd', 'scripts': '/o/scripts'}
+        esp.adapter_location.return_value = '11-1.2'
         self.A.esp = lambda: esp
-        self.assertEqual(H.usj_at({'uid': '60:55:F9', 'usb_port': '11-1.2'}), '11-1.2')
-        esp.usj_location.assert_called_once_with('60:55:F9', '11-1.2')
-        esp.usj_location.side_effect = RuntimeError('USJ serial 60:55:F9: no 303a:1001 with it at 11-1.2')
-        with self.assertRaisesRegex(RuntimeError, 'no 303a:1001 with it at 11-1.2'):
-            H.usj_at({'uid': '60:55:F9', 'usb_port': '11-1.2'})
+        H.esp_openocd({'uid': '60:55:F9', 'openocd': '-f board/esp32s3-builtin.cfg', 'tool': 'openocd-esp32'},
+                      'esp32s3')
+        esp.adapter_location.assert_called_once_with('60:55:F9', ['board/esp32s3-builtin.cfg'])
+        esp.admit.assert_called_once()   # the cfgs it admitted locate the adapter, no second admission
+        esp.adapter_location.side_effect = RuntimeError('USJ serial 60:55:F9: no 303a:1001 with that serial')
+        with self.assertRaisesRegex(RuntimeError, 'no 303a:1001 with that serial'):
+            H.esp_openocd({'uid': '60:55:F9', 'openocd': '-f board/esp32s3-builtin.cfg', 'tool': 'openocd-esp32'},
+                          'esp32s3')
 
     def test_probe_presence(self):
         usb = self.A.usb
@@ -723,13 +732,13 @@ class Esp(Base):
         which.start()
         self.addCleanup(which.stop)
         esp = self.A.esp()
-        esp.admit.return_value = ('esp32s3', ['board/esp32s3-builtin.cfg'])
         esp.find_openocd.return_value = {'exe': '/o/bin/openocd', 'scripts': '/o/scripts'}
         self.A.esp = lambda: esp
-        board = self.board('rig_esp')
-        with mock.patch.object(H, 'usj_at', return_value='11-1.2'):
-            pipe = shlex.split(H.gdb_argv('rig_esp', board, 'fw.elf', [])[4].removeprefix('target extended-remote | '))
-        esp.usj_location.assert_not_called()   # only through usj_at, pinned to the roster port
+        esp.adapter_location.return_value = '11-1.2'
+        board = {**self.board('rig_esp'), 'debug': {'openocd': '-f board/esp32s3-builtin.cfg', 'tool': 'openocd-esp32',
+                                                    'uid': '60:55:F9'}}
+        pipe = shlex.split(H.gdb_argv('rig_esp', board, 'fw.elf', [])[4].removeprefix('target extended-remote | '))
+        esp.adapter_location.assert_called_once_with('60:55:F9', ['board/esp32s3-builtin.cfg'])
         self.assertEqual(esp.admit.call_args[0][0], {'name': 'openocd_esp', 'uid': '60:55:F9',
                                                      'args': '-f board/esp32s3-builtin.cfg'})
         self.assertEqual(esp.find_openocd.call_args[0][0], 'openocd-esp32')
@@ -742,30 +751,49 @@ class Esp(Base):
         self.assertFalse(any('vid_pid' in w for w in pipe))
         self.assertIn('tcl port disabled', pipe)
         self.assertIn('foreach t [target names] { $t configure -event gdb-detach { resume } }', pipe)
+        esp.admit.side_effect = None
         esp.admit.return_value = ('esp32p4', ['board/esp32p4-builtin.cfg'])
         with self.assertRaisesRegex(ValueError, 'names esp32p4'):
             H.gdb_argv('rig_esp', board, 'fw.elf', [])
+
+    def test_gdb_runs_espressif_openocd_on_an_ftdi_adapter(self):
+        which = mock.patch.object(H.shutil, 'which', return_value='/usr/local/bin/xtensa-esp32s3-elf-gdb')
+        which.start()
+        self.addCleanup(which.stop)
+        esp = self.A.esp()
+        esp.find_openocd.return_value = {'exe': '/o/bin/openocd', 'scripts': '/o/scripts'}
+        esp.adapter_location.return_value = '1-4.2'
+        self.A.esp = lambda: esp
+        argv = H.gdb_argv('rig_esp', self.board('rig_esp'), 'fw.elf', [])   # the fixture's route: the Metro's FTDI
+        pipe = shlex.split(argv[4].removeprefix('target extended-remote | '))
+        self.assertEqual(argv[0], 'xtensa-esp32s3-elf-gdb')
+        self.assertEqual(esp.admit.call_args[0][0], {'name': 'openocd_esp', 'uid': '86666369',
+                                                     'args': '-f board/esp32s3-ftdi.cfg'})
+        esp.adapter_location.assert_called_once_with('86666369', ['board/esp32s3-ftdi.cfg'])
+        esp.check_cfgs.assert_called_once_with('esp32s3', ['board/esp32s3-ftdi.cfg'], '/o/scripts')
+        board_cfg = pipe.index('/o/scripts/board/esp32s3-ftdi.cfg')
+        self.assertLess(pipe.index('set ESP_FLASH_SIZE 0'), board_cfg)
+        self.assertEqual(pipe[board_cfg + 1:board_cfg + 5], ['-c', 'adapter usb location 1-4.2',
+                                                             '-c', 'adapter serial 86666369'])
 
     def test_gdb_on_an_espressif_route_is_the_chips(self):
         esp = self.A.esp()
         esp.find_openocd.return_value = {'exe': '/o/bin/openocd', 'scripts': '/o/scripts'}
         self.A.esp = lambda: esp
         board = self.board('rig_esp')
+        esp.admit.side_effect = None
         for chip, gdb in (('esp32s3', 'xtensa-esp32s3-elf-gdb'), ('esp32', 'xtensa-esp32-elf-gdb'),
                           ('esp32p4', 'riscv32-esp-elf-gdb'), ('esp32c6', 'riscv32-esp-elf-gdb')):
             esp.admit.return_value = (chip, [f'board/{chip}-builtin.cfg'])
             with self.subTest(chip), mock.patch.dict(H.B.P.BOARDS['rig_esp'], chip=chip), \
-                    mock.patch.object(H, 'usj_at', return_value='11-1.2'), \
                     mock.patch.object(H.shutil, 'which', return_value=f'/usr/local/bin/{gdb}'):
                 self.assertEqual(H.gdb_argv('rig_esp', board, 'fw.elf', [])[0], gdb)
-        with mock.patch.object(H, 'usj_at', return_value='11-1.2'), mock.patch.object(H.shutil, 'which',
-                                                                                      return_value=None), \
+        with mock.patch.object(H.shutil, 'which', return_value=None), \
                 self.assertRaisesRegex(RuntimeError, 'xtensa-esp32s3-elf-gdb, the esp32s3 gdb, is not on PATH'):
             esp.admit.return_value = ('esp32s3', ['board/esp32s3-builtin.cfg'])
             H.gdb_argv('rig_esp', board, 'fw.elf', [])
         esp.admit.return_value = ('esp32c2', ['board/esp32c2-builtin.cfg'])
         with mock.patch.dict(H.B.P.BOARDS['rig_esp'], chip='esp32c2'), \
-                mock.patch.object(H, 'usj_at', return_value='11-1.2'), \
                 self.assertRaisesRegex(RuntimeError, 'no Espressif gdb listed for esp32c2'):
             H.gdb_argv('rig_esp', board, 'fw.elf', [])
 
@@ -810,8 +838,7 @@ class OpenocdEsp(Base):
     def setUp(self):
         super().setUp()
         self.esp = self.A.esp.return_value
-        self.esp.admit.return_value = ('esp32s3', ['board/esp32s3-builtin.cfg'])
-        self.esp.is_port_uid.return_value = self.esp.is_ftdi.return_value = False
+        self.esp.is_ftdi.return_value = False
         self.esp.CLEANUP_TIMEOUT, self.esp.BOOT_SETTLE = 30, 1.0
         real = REAL.esp()
         self.esp.receipt_kind, self.esp.describe = real.receipt_kind, real.describe
@@ -845,21 +872,18 @@ class OpenocdEsp(Base):
 
     def test_the_roster_admits_an_openocd_esp_board_by_its_provider(self):
         self.assertEqual(self.board('rig_esp')['flasher'], self.USJ)
-        self.esp.admit.assert_called_with(self.USJ)
+        self.esp.admit.assert_any_call(self.USJ)
         self.assertEqual(H.B.IMAGE_KIND['openocd_esp'], 'esptool')
 
     def test_roster_refusals(self):
         for name, entry, setup, why in (
                 ('rig_esp', {}, lambda: setattr(self.esp.admit, 'side_effect', ValueError('args refused')),
                  'rig_esp: args refused'),
-                ('rig_esp', {}, lambda: setattr(self.esp.admit, 'return_value', ('esp32p4', [])),
+                ('rig_esp', {}, lambda: setattr(self.esp.admit, 'side_effect', lambda f: ('esp32p4', [])),
                  'route is an esp32p4, the board is an esp32s3'),
-                ('rig_esp', {}, lambda: setattr(self.esp.is_port_uid, 'return_value', True), 'named by its serial'),
-                ('rig_esp', {'usb_port': None, 'no_serial': None}, lambda: None, 'an openocd_esp board needs usb_port'),
                 ('rig_ocd', {'flasher': self.USJ}, lambda: None, 'ESP chip profile')):
             with self.subTest(why=why):
-                self.esp.admit.side_effect, self.esp.admit.return_value = None, ('esp32s3', [])
-                self.esp.is_port_uid.return_value = False
+                self.esp.admit.side_effect = REAL.esp().admit
                 setup()
                 roster = fake.roster(self.dir / 'r.json', **{name: {'flasher': self.USJ, **entry}})
                 with self.assertRaisesRegex(H.Refused, why):
@@ -1056,11 +1080,11 @@ class OpenocdEsp(Base):
     def test_gdb_on_the_route_is_refused_while_its_usj_is_latched(self):
         self.esp.pending_refusal.return_value = 'USJ listed'
         board = {**self.board('rig_esp'), 'debug': {'openocd': '-f board/esp32s3-builtin.cfg', 'tool': 'openocd-esp32',
-                                                    'uid': '60:55:F9', 'usb_port': '11-1.2'}}
+                                                    'uid': '60:55:F9'}}
         args = argparse.Namespace(board='rig_esp', roster=str(self.roster), sketch='echo', ex=[], timeout=5)
         image = {'uid': '60:55:F9', 'elf': 'e', 'fqbn': 'f'}
         with mock.patch.object(H, 'admit_sketch', return_value=({}, image, {})), \
-                mock.patch.object(H, 'dut_port_debug_mode', return_value=None), \
+                mock.patch.object(H, 'shared_debug_mode', return_value=None), \
                 mock.patch.object(H, 'gdb_argv') as argv, self.assertRaises(H.Unclean):
             H.op_gdb(args, board, self.dir, self.tracker, None)
         self.esp.pending_refusal.assert_called_with('60:55:F9')
@@ -1165,10 +1189,9 @@ class ArduinoEspSegments(unittest.TestCase):
 
 class ImageIdentity(Base):
     """agentrc#487: an ESP32-S3 image identifies by its USB stack (the FQBN's USBMode), TinyUSB and the
-    USB-Serial/JTAG sharing one PHY and one bus port with different serials; the serials here are opaque, as the
-    roster's must be observed ones."""
-    S3_USJ = {'openocd': '-f board/esp32s3-builtin.cfg', 'tool': 'openocd-esp32', 'uid': 'USJ-SN',
-              'usb_port': '11-1.3'}
+    USB-Serial/JTAG sharing one PHY with different serials; the serials here are opaque, as the roster's must be
+    observed ones."""
+    S3_USJ = {'openocd': '-f board/esp32s3-builtin.cfg', 'tool': 'openocd-esp32', 'uid': 'USJ-SN'}
 
     def setUp(self):
         super().setUp()
@@ -1176,8 +1199,9 @@ class ImageIdentity(Base):
             **self.BP.BOARDS['rig_esp'], 'fqbn': 'esp:esp32:s3:USBMode=default,CDCOnBoot=cdc'}})
 
     def s3(self, **over):
-        """rig_esp as the S3: its TinyUSB serial `uid`, the USJ's in `uids`, the debug route on the DUT's port."""
-        entry = {'uid': 'TUSB-SN', 'no_serial': None, 'uids': {'default': 'TUSB-SN', 'hwcdc': 'USJ-SN'},
+        """rig_esp as the S3: its TinyUSB serial `uid`, the USJ's in `uids`, the debug route the USJ on the DUT's
+        PHY."""
+        entry = {'uid': 'TUSB-SN', 'uids': {'default': 'TUSB-SN', 'hwcdc': 'USJ-SN'},
                  'debug': self.S3_USJ, **over}
         self.roster = fake.roster(self.root / 'test/hil/ci.json', rig_esp=entry)
         return self.board('rig_esp')
@@ -1197,14 +1221,14 @@ class ImageIdentity(Base):
             return H.admit(path, 'rig_esp', self.roster, self.dir / 'run')[1]
 
     def test_uids_are_validated(self):
-        cases = (({'uids': 'x'}, 'uids maps each USBMode option'),
+        shape = r'uids maps each USBMode option|uids( \'x\'|\.hwcdc \' \'): want'   # hil_boards refuses some first
+        cases = (({'uids': 'x'}, shape),
                  ({'uids': {}}, 'uids maps each USBMode option'),
-                 ({'uids': {'default': 'TUSB-SN', 'hwcdc': ' '}}, 'uids maps each USBMode option'),
+                 ({'uids': {'default': 'TUSB-SN', 'hwcdc': ' '}}, shape),
                  ({'uids': {'default': 'TUSB-SN', 'hwcdc': 'tusb-sn'}}, 'distinct serials'),
                  ({'uids': {'default': 'OTHER', 'hwcdc': 'USJ-SN'}}, 'uid among them'),
-                 ({'no_serial': True}, 'no no_serial'),
-                 ({'uids': {'default': 'TUSB-SN'}}, "debug route on the DUT's own usb_port needs a uids entry"),
-                 ({'uids': None}, "debug route on the DUT's own usb_port needs a uids entry"))
+                 ({'uids': {'default': 'TUSB-SN'}}, "debug route shares the DUT's PHY and needs a uids entry"),
+                 ({'uids': None}, "debug route shares the DUT's PHY and needs a uids entry"))
         for over, why in cases:
             with self.subTest(over=over), self.assertRaisesRegex(H.Refused, why):
                 self.s3(**over)
@@ -1247,13 +1271,13 @@ class ImageIdentity(Base):
                 mock.patch.object(H, 'wait_enumerated', return_value=None) as waited:
             row = H.step('rig_esp', board, image, 'echo', self.dir, mock.Mock())
         self.assertEqual(waited.call_args[0][1]['uid'], 'USJ-SN')
-        self.assertIn('no 303a:1001 with serial USJ-SN at 11-1.3 enumerated anew', row['detail'])
+        self.assertIn('no 303a:1001 with serial USJ-SN enumerated anew', row['detail'])
 
-    def usj_flasher(self, serial, chip='esp32s3', ftdi=False):
-        """An openocd_esp flasher named `serial`, the provider stubbed to admit it for `chip`."""
-        esp = self.A.esp.return_value
-        esp.admit.return_value, esp.is_port_uid.return_value, esp.is_ftdi.return_value = (chip, []), False, ftdi
-        return {'name': 'openocd_esp', 'uid': serial, 'args': f'-f board/{chip}-builtin.cfg'}
+    @staticmethod
+    def usj_flasher(serial, chip='esp32s3', ftdi=False):
+        """An openocd_esp flasher named `serial`: `chip`'s USB-Serial/JTAG, or with `ftdi` the S3's FTDI board cfg."""
+        return {'name': 'openocd_esp', 'uid': serial,
+                'args': '-f board/esp32s3-ftdi.cfg' if ftdi else f'-f board/{chip}-builtin.cfg'}
 
     def test_a_usj_flasher_on_the_duts_phy_refuses_an_image_that_takes_it(self):
         """A TinyUSB image takes the S3's one PHY from the USB-Serial/JTAG that flashes it."""
@@ -1267,15 +1291,11 @@ class ImageIdentity(Base):
         with self.assertRaisesRegex(H.Refused, r"\['echo'\] .*USB-Serial/JTAG MAC .*the USBMode whose uids entry is "
                                                r"MAC"):
             self.admit({'echo': 'default'})
-        self.s3(uid='USJ-SN', no_serial=True, uids=None, debug=None, flasher=self.usj_flasher('USJ-SN'))
-        with self.assertRaisesRegex(H.Refused, r"\['echo'\] .*USB-Serial/JTAG USJ-SN "):   # a serial-less image is no USJ
-            self.admit({'echo': 'default'})
 
-    def test_a_no_serial_p4_uid_equal_to_its_own_port_usj_flashes_any_image(self):
-        """A no_serial board's uid identifies nothing, so it says nothing of the USJ's PHY."""
+    def test_a_p4_whose_firmware_reports_the_usj_mac_flashes_its_image(self):
+        """Its TinyUSB image enumerates with the MAC the USJ reports too, so that image keeps the USJ's serial."""
         self.patch(self.BP, 'BOARDS', {**self.BP.BOARDS, 'rig_esp': {**self.BP.BOARDS['rig_esp'], 'chip': 'esp32p4'}})
-        self.s3(uid='60:55:F9', no_serial=True, uids=None, debug=None,
-                flasher=self.usj_flasher('60:55:F9', 'esp32p4'))
+        self.s3(uid='60:55:F9', uids=None, debug=None, flasher=self.usj_flasher('60:55:F9', 'esp32p4'))
         self.assertEqual(self.admit({'echo': 'default'})['echo']['uid'], '60:55:F9')
 
     def test_an_independent_probe_flashes_any_image(self):
@@ -1299,25 +1319,36 @@ class ImageIdentity(Base):
             row = H.op_gdb(args, board, self.dir, mock.Mock(unclean=''), None)
         return row, argv
 
-    def test_gdb_on_the_duts_own_port_refuses_under_a_tinyusb_image(self):
-        board = self.s3()
-        images = self.admit({'echo': 'default', 'echo_usj': 'hwcdc'})
-        with self.assertRaisesRegex(H.Refused, r"USB-Serial/JTAG USJ-SN on the DUT's own usb_port 11-1.3, there only "
-                                               r"under a USBMode=hwcdc image; echo is built "
-                                               r"esp:esp32:s3:USBMode=default,CDCOnBoot=cdc and enumerates as TUSB-SN"):
-            self.gdb(board, images['echo'])
-        row, argv = self.gdb(board, images['echo_usj'])
-        self.assertEqual((row['pass'], argv.call_args[0][2]), (True, images['echo_usj']['elf']))
+    def test_gdb_on_the_s3s_usj_refuses_under_a_tinyusb_image(self):
+        """Either spelling of the S3's USB-Serial/JTAG route, its board cfg or the interface and target cfgs."""
+        for openocd in ('-f board/esp32s3-builtin.cfg', '-f interface/esp_usb_jtag.cfg -f target/esp32s3.cfg'):
+            with self.subTest(openocd):
+                board = self.s3(debug={**self.S3_USJ, 'openocd': openocd})
+                self.assertEqual(H.shared_debug_mode('rig_esp', board), 'hwcdc')
+                images = self.admit({'echo': 'default', 'echo_usj': 'hwcdc'})
+                with self.assertRaisesRegex(H.Refused, r"USB-Serial/JTAG USJ-SN, which shares the DUT's PHY and is "
+                                                       r"there only under a USBMode=hwcdc image; echo is built "
+                                                       r"esp:esp32:s3:USBMode=default,CDCOnBoot=cdc and enumerates as "
+                                                       r"TUSB-SN"):
+                    self.gdb(board, images['echo'])
+                row, argv = self.gdb(board, images['echo_usj'])
+                self.assertEqual((row['pass'], argv.call_args[0][2]), (True, images['echo_usj']['elf']))
 
-    def test_gdb_on_a_separate_debug_port_runs_under_a_tinyusb_image(self):
-        """The P4: its USB-Serial/JTAG on its own port (debug.usb_port 11-1.2) is there whatever the image."""
-        p4 = {**self.S3_USJ, 'openocd': '-f board/esp32p4-builtin.cfg', 'uid': '60:55:F9:F9:87:15',
-              'usb_port': '11-1.2'}
-        self.patch(self.BP, 'BOARDS', {**self.BP.BOARDS, 'rig_esp': {**self.BP.BOARDS['rig_esp'], 'chip': 'esp32p4'}})
-        board = self.s3(uid='0', uids=None, debug=p4)
-        row, argv = self.gdb(board, self.admit({'echo': 'default'})['echo'])
-        self.assertTrue(row['pass'])
-        argv.assert_called_once()
+    def test_gdb_on_an_independent_debug_route_runs_under_a_tinyusb_image(self):
+        """The P4's USB-Serial/JTAG on a PHY of its own, or an S3's FTDI adapter, is there whatever the image; neither
+        needs a uids entry."""
+        p4 = {**self.S3_USJ, 'openocd': '-f board/esp32p4-builtin.cfg', 'uid': '30:ED:A0:E0:C9:02'}
+        p4_target = {**p4, 'openocd': '-f interface/esp_usb_jtag.cfg -f target/esp32p4.cfg'}
+        ftdi = {**self.S3_USJ, 'openocd': '-f board/esp32s3-ftdi.cfg', 'uid': '86666369'}
+        for chip, debug in (('esp32p4', p4), ('esp32p4', p4_target), ('esp32s3', ftdi)):
+            with self.subTest(chip=chip, openocd=debug['openocd']):
+                self.patch(self.BP, 'BOARDS', {**self.BP.BOARDS, 'rig_esp': {**self.BP.BOARDS['rig_esp'],
+                                                                             'chip': chip}})
+                board = self.s3(uids=None, debug=debug)
+                self.assertIsNone(H.shared_debug_mode('rig_esp', board))
+                row, argv = self.gdb(board, self.admit({'echo': 'default'})['echo'])
+                self.assertTrue(row['pass'])
+                argv.assert_called_once()
 
 
 class Console(Base):
@@ -1531,22 +1562,8 @@ class Detach(Base):
         dut = self.device('21-1.3', 1)   # its serial string not cached, or its enumeration still being added
         self.assertEqual(self.wait(board, '239a:cafe', [[dut]] * 10, {}),
                          f'still enumerated {H.DETACH_WAIT}s after the detach')
-        self.assertEqual(self.wait({**board, 'usb_port': '21-1.3'}, None, [[dut]] * 10, {}),
-                         f'still enumerated {H.DETACH_WAIT}s after the detach')
-
-    def test_usb_port_scopes_the_wait(self):
-        board = {**self.board('rig_ocd'), 'usb_port': '21-1.3'}
-        dut, peer = self.device('21-1.3', 1, 'OUID'), self.device('21-1.4', 2, 'OUID')
-        self.assertEqual(self.wait(board, '239a:cafe', [[dut, peer], [peer]], {'dev1': 'OUID'}), 'detached')
-        self.assertEqual(self.wait(board, '239a:cafe', [[dut, peer]] * 10, {'dev2': 'OUID'}),
-                         f'still enumerated {H.DETACH_WAIT}s after the detach')   # dut's read inconclusive
-
-    def test_no_serial_board_waits_for_its_port_to_empty(self):
-        board = {**self.board('rig_ocd'), 'usb_port': '21-1.3', 'no_serial': True}
-        dut, peer = self.device('21-1.3', 1), self.device('21-1.4', 2)
-        self.assertEqual(self.wait(board, None, [[dut, peer], [peer]], {}), 'detached')
-        self.assertEqual(self.wait(board, None, [[dut, peer]] * 10, {}),
-                         f'still enumerated {H.DETACH_WAIT}s after the detach')
+        self.A.usb.usb_scan.return_value = [{**dut, 'serial': 'OUID'}]   # at its port before the detach
+        self.assertEqual(self.wait(board, None, [[dut]] * 10, {}), f'still enumerated {H.DETACH_WAIT}s after the detach')
 
     def test_a_failed_detach_is_evidence(self):
         self.A.flash.run_openocd_commands.return_value = mock.Mock(returncode=0, stdout='Error: x', stderr='')
@@ -2245,6 +2262,21 @@ class Manual(Base):
         self.assertEqual(result['survivors'], [{'receipt': {'pid': 5}}])
         self.assertEqual([r for _, _, r in self.lock.logged], [[{'pid': 5}]])
 
+    def test_check_refuses_two_devices_carrying_the_duts_serial(self):
+        """Neither is known to be the DUT: a structured refusal on stdout and in result.json, not a crash."""
+        self.lock.records['rig_jlink'] = {'reason': 'mine', 'pid': 1}
+        self.A.usb.usb_scan.return_value = [{'busport': '21-1.3', 'ino': 1, 'serial': 'JUID'},
+                                            {'busport': '21-1.4', 'ino': 2, 'serial': 'JUID'}]
+        image = {'uid': 'JUID', 'vidPid': '1234:5678'}
+        with mock.patch.object(H, 'admit_sketch', return_value=({'record': 'r'}, image, {})), \
+                mock.patch.object(H, 'run_test') as run_test:
+            code, out = self.main(['check', '-b', 'rig_jlink', '--under-hold', 'mine', '--build-record', 'r.json',
+                                   str(self.roster)])
+        why = "rig_jlink: 2 1234:5678 devices carry the DUT's serial JUID, at ['21-1.3', '21-1.4']"
+        self.assertEqual((code, out), (2, {'pass': False, 'error': why}))
+        self.assertEqual(self.refusal_recorded('check'), {'pass': False, 'board': 'rig_jlink', 'error': why})
+        run_test.assert_not_called()
+
     def test_a_busy_probe_refuses_a_session_command_before_its_tool(self):
         self.lock.records['rig_jlink'] = {'reason': 'mine', 'pid': 1}
         self.lock.failures['rig_jlink'] = [{'id': 'f1', 'receipts': []}]
@@ -2689,7 +2721,8 @@ class Manual(Base):
         args.test = 'inout'
         with mock.patch.object(H, 'admit_sketch', return_value=({}, image, {})) as admitted, \
                 mock.patch.object(H, 'dut_devices', return_value=[]):
-            self.assertIn('found 0', H.op_check(args, self.board('rig_ocd'), self.dir, mock.Mock(), None)['detail'])
+            self.assertEqual(H.op_check(args, self.board('rig_ocd'), self.dir, mock.Mock(), None)['detail'],
+                             '239a:cafe with serial OUID not enumerated')
         self.assertEqual(admitted.call_args[0][1], 'inout')
         args.board = 'rig_host'
         with self.assertRaisesRegex(H.Refused, 'host board'):
@@ -2776,25 +2809,6 @@ class Commission(Base):
             H.cmd_commission(self.args('rig_host'))
         self.assertEqual(self.lock.taken, [])
 
-    def test_by_port(self):
-        ino = [0]
-        self.A.usb.usb_devices.side_effect = lambda **k: [{'busport': '11-1.3', 'ino': ino[0], 'dir': '/x'},
-                                                          {'busport': '11-1.1', 'ino': 1, 'dir': '/y'}]
-
-        def bump(*a):
-            ino[0] += 1
-            return ''
-        test = mock.Mock(return_value=(True, 'echoed'))
-        self.HP.TEST_FUNCS['echo'] = test
-        code, result, _ = self.commission('rig_esp', {'vidPid': '303a:1001'}, flash=bump, reset=bump,
-                                          no_serial=mock.Mock(return_value=True))
-        self.assertEqual(code, 0)
-        self.assertEqual((result['port'], result['matchesRoster'], result['observed']),
-                         ('11-1.3', True, [['11-1.3'], ['11-1.3']]))
-        self.assertEqual(test.call_args[0][0]['busport'], '11-1.3')
-        self.assertEqual(self.lock.taken[0][:3], ('rig_esp', 'hil_test.py commission', True))
-        self.assertEqual((len(self.lock.released), self.lock.verdicts), (1, ['restored']))
-
     def serial_devices(self, ino, *extra):
         """The DUT re-enumerating at 21-1.3 with the roster serial, beside other devices of the same VID:PID."""
         def scan(vid_pid=None, serial=None):
@@ -2817,7 +2831,7 @@ class Commission(Base):
                                                                                              'echoed'))
         self.assertEqual(test.call_args[0][5], self.board('rig_ocd'))
 
-    def test_by_serial_takes_only_the_roster_port_when_set(self):
+    def test_two_serials_re_enumerating_are_ambiguous(self):
         ino = [0]
         self.serial_devices(ino, {'serial': 'OTHER', 'busport': '21-1.4'})
 
@@ -2827,23 +2841,46 @@ class Commission(Base):
         code, result, _ = self.commission('rig_ocd', {'vidPid': '239a:cafe'}, flash=bump, reset=bump)
         self.assertEqual(code, 4)   # two serials re-enumerated: ambiguous, and the board stays held
         self.assertIn('ambiguous', result['error'])
-        fake.roster(self.roster, rig_ocd={'usb_port': '21-1.3'})
-        code, result, _ = self.commission('rig_ocd', {'vidPid': '239a:cafe'}, flash=bump, reset=bump)
-        self.assertEqual((code, result['serial'], result['observed']), (0, 'OUID', [['OUID'], ['OUID']]))
 
-    def test_by_serial_refuses_more_than_one_device_at_the_port(self):
+    def test_a_serial_other_than_the_rosters_is_a_mismatch(self):
         ino = [0]
-        self.serial_devices(ino, {'serial': 'OUID', 'busport': '21-1.3'})
-        fake.roster(self.roster, rig_ocd={'usb_port': '21-1.3'})
+
+        def scan(vid_pid=None, serial=None):   # the DUT, replugged at another port, reports its MAC
+            devs = [{'serial': '30:ED:A0:E0:C9:02', 'busport': '21-2.1', 'ino': ino[0]}]
+            return [d for d in devs if serial is None or d['serial'] == serial]
+        self.A.usb.usb_scan.side_effect = scan
+
+        def bump(*a):
+            ino[0] += 1
+            return ''
+        code, result, _ = self.commission('rig_ocd', {'vidPid': '239a:cafe'}, flash=bump, reset=bump)
+        self.assertEqual((code, result['rosterUid'], result['serial'], result['matchesRoster']),
+                         (1, 'OUID', '30:ED:A0:E0:C9:02', False))
+        self.assertEqual(self.lock.verdicts, ['restored'])   # the restoration sketch still passed
+
+    def test_a_serial_two_devices_carry_is_refused(self):
+        ino = [0]
+        self.serial_devices(ino, {'serial': 'ouid', 'busport': '21-1.4'})
+        with self.assertRaisesRegex(H.Refused, r"several 239a:cafe devices carry the serials \['ouid'\]"):
+            self.commission('rig_ocd', {'vidPid': '239a:cafe'})
+        self.assertEqual(self.lock.verdicts, ['clean'])   # before the board was touched
+        scans = [0]
+
+        def scan(vid_pid=None, serial=None):   # a second board with the serial shows up after the flash
+            scans[0] += 1
+            devs = [{'serial': 'OUID', 'busport': '21-1.3', 'ino': ino[0]}]
+            if scans[0] > 1:
+                devs.append({'serial': 'OUID', 'busport': '21-1.4', 'ino': 9})
+            return [d for d in devs if serial is None or d['serial'] == serial]
+        self.A.usb.usb_scan.side_effect = scan
 
         def bump(*a):
             ino[0] += 1
             return ''
         code, result, _ = self.commission('rig_ocd', {'vidPid': '239a:cafe'}, flash=bump, reset=bump)
         self.assertEqual(code, 4)
-        self.assertIn('want one 239a:cafe with serial OUID, found 2', result['error'])
-        self.assertEqual((result['results'][0]['cleanup']['released'], len(self.lock.ended)), (True, 1))
-        self.assertEqual(self.lock.verdicts, ['failed'])
+        self.assertIn("RuntimeError: several 239a:cafe devices carry the serials ['ouid']", result['error'])
+        self.assertEqual(self.lock.verdicts, ['clean', 'failed'])
 
     def test_a_failed_flash_names_the_base_state(self):
         def flash(f, image, *a):

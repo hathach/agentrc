@@ -102,8 +102,6 @@ PENDING_KIND = 'arduino-hil'   # an older engine's pending-session record, every
 # The FQBN menu whose option picks a roster `uids` identity: an ESP32 core's USB stack, TinyUSB on the OTG or the
 # USB-Serial/JTAG, which share the S3's one internal PHY (ESP32-S3 TRM 33.3.1, 33.4.1) and report different serials
 IDENTITY_MENU = 'USBMode'
-# chips whose USB-Serial/JTAG shares the one internal PHY with the OTG TinyUSB takes (ESP32-S3 TRM 33.4.1)
-USJ_SHARES_OTG_PHY = ('esp32s3',)
 
 
 def _hil_load():
@@ -204,13 +202,6 @@ def load_roster(path):
             raise Refused(f'roster {path}: {name}: tests {sorted(wrong)} are not {role(name)} tests')
         if role(name) == 'host' and not getattr(P, 'step_host', None):
             raise Refused(f'roster {path}: {name}: a host board, and this harness has no host step')
-        if 'usb_port' in b and not A.usb.BUSPORT_RE.fullmatch(b['usb_port']):
-            raise Refused(f'roster {path}: {name}: usb_port {b["usb_port"]!r} is not a sysfs bus port')
-        if b.get('no_serial') and 'usb_port' not in b:
-            raise Refused(f'roster {path}: {name}: no_serial needs usb_port, the only identity left')
-        if esp and 'usb_port' not in b:
-            # Arduino on ESP32 enumerates without an iSerial: the DUT is the device at its port
-            raise Refused(f'roster {path}: {name}: an {flasher} board needs usb_port')
         uids = b.get('uids')
         if uids is not None:
             if not (isinstance(uids, dict) and uids and
@@ -218,9 +209,8 @@ def load_roster(path):
                 raise Refused(f'roster {path}: {name}: uids maps each {IDENTITY_MENU} option to the serial its image '
                               f'enumerates with')
             serials = [v.lower() for v in uids.values()]
-            if b.get('no_serial') or len(set(serials)) != len(serials) or b['uid'].lower() not in serials:
-                raise Refused(f'roster {path}: {name}: uids must name distinct serials, uid among them, and no '
-                              f'no_serial')
+            if len(set(serials)) != len(serials) or b['uid'].lower() not in serials:
+                raise Refused(f'roster {path}: {name}: uids must name distinct serials, uid among them')
         dbg = b.get('debug', {})
         if not isinstance(dbg, dict):
             raise Refused(f'roster {path}: {name}: debug must be an object, or absent for no GDB route')
@@ -228,31 +218,43 @@ def load_roster(path):
         if tool not in ('openocd', 'openocd-esp32') or (tool == 'openocd-esp32') != ('uid' in dbg):
             raise Refused(f'roster {path}: {name}: debug.tool is openocd, or openocd-esp32 with the debug '
                           f'probe\'s debug.uid')
-        chip = B.P.BOARDS[name].get('chip')
-        if tool == 'openocd-esp32' and ('vid_pid' in dbg or dbg.get('openocd') != f'-f board/{chip}-builtin.cfg' or
-                                        not A.usb.usb_location_ok(dbg.get('usb_port', ''))):
-            # the USB-Serial/JTAG is pinned by its bus-port, never by vid_pid
-            raise Refused(f'roster {path}: {name}: an openocd-esp32 debug route is "-f board/{chip}-builtin.cfg", '
-                          f'debug.uid and debug.usb_port (its bus-port), with no vid_pid')
-        if dut_port_debug_mode(b) == '':
-            raise Refused(f'roster {path}: {name}: a debug route on the DUT\'s own usb_port needs a uids entry '
-                          f'naming debug.uid, the image identity it enumerates under')
+        if tool == 'openocd-esp32':
+            esp_debug_admit(path, name, dbg)
+        if shared_debug_mode(name, b) == '':
+            raise Refused(f'roster {path}: {name}: its USB-Serial/JTAG debug route shares the DUT\'s PHY and '
+                          f'needs a uids entry naming debug.uid, the image identity it enumerates under')
         if getattr(P, 'check_board', None):
             P.check_board(name, b, path)
     return boards
 
 
-def esp_admit(path, name, flasher):
-    """An openocd_esp flasher the provider admits, for the chip of the board's profile, named by its serial: a `port:`
-    uid (a serial-less FTDI) serves no Arduino board."""
-    esp = A.esp()
+def debug_probe(dbg):
+    """An openocd-esp32 debug route as the openocd_esp flasher the provider admits; debug.uid names its adapter."""
+    return {'name': 'openocd_esp', 'uid': dbg['uid'], 'args': dbg.get('openocd')}
+
+
+def esp_debug_admit(path, name, dbg):
+    """An openocd-esp32 debug route the provider admits, for the chip of the board's profile: the chip's
+    USB-Serial/JTAG or an FTDI board cfg, its adapter found by debug.uid at launch, never by vid_pid."""
+    if 'vid_pid' in dbg:   # debug_probe drops it, so the provider would never see it
+        raise Refused(f'roster {path}: {name}: an openocd-esp32 debug route takes no vid_pid: debug.uid names its '
+                      f'adapter')
     try:
-        chip, _ = esp.admit(flasher)
+        chip, _ = A.esp().admit(debug_probe(dbg))
+    except ValueError as e:
+        raise Refused(f'roster {path}: {name}: debug: {e}')
+    board_chip = B.P.BOARDS[name].get('chip')
+    if chip != board_chip:
+        raise Refused(f'roster {path}: {name}: its openocd-esp32 debug route is an {chip}, the board '
+                      + (f'is an {board_chip}' if board_chip else 'has no ESP chip profile'))
+
+
+def esp_admit(path, name, flasher):
+    """An openocd_esp flasher the provider admits, for the chip of the board's profile."""
+    try:
+        chip, _ = A.esp().admit(flasher)
     except ValueError as e:
         raise Refused(f'roster {path}: {name}: {e}')
-    if esp.is_port_uid(flasher['uid']):
-        raise Refused(f'roster {path}: {name}: an openocd_esp flasher is named by its serial here, not '
-                      f'{flasher["uid"]!r}')
     if chip != B.P.BOARDS[name]['chip']:
         raise Refused(f'roster {path}: {name}: its openocd_esp route is an {chip}, the board is an '
                       f'{B.P.BOARDS[name]["chip"]}')
@@ -396,17 +398,20 @@ def admit(record_path, board, roster_path, run_dir, *, manifest=None, experiment
 
 def usj_dropped(name, board, images):
     """'' unless the board's openocd_esp flasher is a USB-Serial/JTAG on the DUT's own PHY (its chip's USJ shares the
-    OTG's, or the roster names that serial as the DUT's; a no_serial board's uid names nothing) and an image
-    enumerates as another serial, as every image of a no_serial board does (the USJ reports its MAC): once that image
+    OTG's, or the roster names that serial as the DUT's) and an image enumerates as another serial: once that image
     boots its stack takes the PHY, the USJ leaves the bus and no later flash or restore reaches the board."""
     fl = board['flasher']
-    if fl['name'] != 'openocd_esp' or A.esp().is_ftdi(fl):
+    if fl['name'] != 'openocd_esp':
+        return ''
+    esp = A.esp()
+    cfgs = esp.admit(fl)[1]
+    if esp.route_mod.is_ftdi_route(cfgs):
         return ''
     usj, uids = fl['uid'].lower(), board.get('uids') or {}
-    named = [] if board.get('no_serial') else [board['uid'], *uids.values()]
-    if B.P.BOARDS[name].get('chip') not in USJ_SHARES_OTG_PHY and usj not in {u.lower() for u in named}:
+    if (not usj_route_shares_dut(B.P.BOARDS[name].get('chip'), cfgs) and
+            usj not in {u.lower() for u in [board['uid'], *uids.values()]}):
         return ''
-    off = sorted(n for n, image in images.items() if board.get('no_serial') or image['uid'].lower() != usj)
+    off = sorted(n for n, image in images.items() if image['uid'].lower() != usj)
     if not off:
         return ''
     mode = next((m for m, u in uids.items() if u.lower() == usj), None)
@@ -720,16 +725,16 @@ def detach(name, board, vid_pid, tracker):
     """Take the DUT off the bus through the probe, where DETACH names the openocd flasher's target cfg; evidence
     text. A failed write is evidence, not a failure: a firmware without USB has nothing to detach, and the enumeration
     check after the flash decides. vid_pid None (no record, as for a console reset): the DUT is whatever carries its
-    serial, any VID; without a `usb_port` the wait covers only the ports carrying it before the detach, so a peer's
-    inconclusive serial read elsewhere on the host cannot hold it, and a DUT found at none is evidence, not detached."""
+    serial, any VID, and the wait covers only the ports carrying it before the detach, so a peer's inconclusive serial
+    read elsewhere on the host cannot hold it, and a DUT found at none is evidence, not detached."""
     if board['flasher']['name'] != 'openocd' or role(name) == 'host':
         return ''
     cfgs = shlex.split(board['flasher'].get('args', ''))
     cmds = next((c for cfg, c in DETACH.items() if cfg in cfgs), None)
     if not cmds:
         return ''
-    ports = [board.get('usb_port')]
-    if not (vid_pid or board.get('usb_port')):
+    ports = [None]
+    if not vid_pid:
         # usb_scan leaves out a serial read that was inconclusive, so one empty scan is not proof the DUT is gone.
         # DETACH_WAIT limits retries; the sleep and next scan can overrun it.
         deadline = time.monotonic() + DETACH_WAIT
@@ -754,13 +759,19 @@ def detach(name, board, vid_pid, tracker):
 def flash_and_enumerate(name, board, image, run_dir, tracker):
     """Note the DUT's enumeration, detach, flash, then wait for it to enumerate anew: (why the flash failed or '',
     detach evidence, the new device or None)."""
-    before = enumeration_of(image['vidPid'], board)
+    try:
+        before = enumeration_of(image['vidPid'], board)
+    except DuplicateSerial as e:
+        return f'not flashed: {e}', '', None
     detached = detach(name, board, image['vidPid'], tracker)
     why = flash(board['flasher'], image, run_dir, tracker)
     if why:
         return why, detached, None
     flashed = time.monotonic()
-    dev = wait_enumerated(image['vidPid'], board, before)
+    try:
+        dev = wait_enumerated(image['vidPid'], board, before)
+    except DuplicateSerial as e:
+        return f'flashed, then {e}', detached, None
     if dev:   # seconds from the flash's end, the 1 s stability hold included
         dev = {**dev, 'after': round(time.monotonic() - flashed, 1)}
     return '', detached, dev
@@ -799,13 +810,6 @@ def devices(vid_pid):
     return A.usb.usb_devices(vid_pid=tuple(vid_pid.split(':')))
 
 
-def no_serial(dev):
-    """No cached sysfs `serial` within one enumeration: Arduino on ESP32 points iSerialNumber at an empty string. A
-    failed serial read leaves none too, so this picks the candidate; the test run on it is the evidence."""
-    gone = not (Path(dev['dir']) / 'serial').exists()
-    return gone and A.usb.enumeration_id(dev['dir']) == dev['ino']
-
-
 def identity_option(fqbn):
     """The FQBN's IDENTITY_MENU option, None when it sets none; Refused for a malformed option."""
     try:
@@ -814,11 +818,20 @@ def identity_option(fqbn):
         raise Refused(str(e)) from None
 
 
-def dut_port_debug_mode(board):
-    """For an openocd-esp32 debug route on the DUT's own usb_port, the uids option whose image enumerates as debug.uid
-    ('' when uids names none, which load_roster refuses); None for a route elsewhere or none."""
+def usj_route_shares_dut(chip, cfgs):
+    """Whether an admitted openocd_esp route is a USB-Serial/JTAG sharing the DUT's PHY: its chip's USJ shares the
+    OTG's (USJ_SHARES_OTG_PHY)."""
+    esp = A.esp()
+    return not esp.route_mod.is_ftdi_route(cfgs) and chip in esp.USJ_SHARES_OTG_PHY
+
+
+def shared_debug_mode(name, board):
+    """For an openocd-esp32 debug route on a USB-Serial/JTAG sharing the DUT's PHY (usj_route_shares_dut), the uids
+    option whose image enumerates as debug.uid ('' when uids names none, which load_roster refuses); None for an
+    independent route (an FTDI adapter, another chip's USJ) or none."""
     dbg = board.get('debug', {})
-    if dbg.get('tool') != 'openocd-esp32' or dbg['usb_port'] != board.get('usb_port'):
+    if (dbg.get('tool') != 'openocd-esp32' or
+            not usj_route_shares_dut(B.P.BOARDS[name].get('chip'), A.esp().admit(debug_probe(dbg))[1])):
         return None
     return next((m for m, u in (board.get('uids') or {}).items() if u.lower() == dbg['uid'].lower()), '')
 
@@ -846,26 +859,25 @@ def imaged(board, image):
     return {**board, 'uid': image['uid']}
 
 
+class DuplicateSerial(RuntimeError):
+    """Several devices carry the DUT's serial: none of them is known to be the DUT."""
+
+
 def dut_devices(vid_pid, board):
-    """The DUT's enumerations with this VID:PID. Two independent roster settings: `no_serial` (the firmware reports
-    none: ESP32 under Arduino) picks the serial-less device at `usb_port` (an ESP32-S3's ROM USB-Serial/JTAG,
-    303a:1001 with its MAC as serial, shows at the same port while esptool runs); otherwise the serial must be the
-    `uid` (the image's under imaged()), and a `usb_port` must hold it too."""
-    if board.get('no_serial'):
-        return [d for d in devices(vid_pid) if d['busport'] == board['usb_port'] and no_serial(d)]
+    """The DUT's enumeration with this VID:PID, at whatever bus port: the device whose serial is the `uid` (the
+    image's under imaged()), [] or one; DuplicateSerial when several carry it."""
     found = scan(vid_pid, board['uid'])
-    return [d for d in found if d['busport'] == board['usb_port']] if 'usb_port' in board else found
+    if len(found) > 1:
+        raise DuplicateSerial(f'{len(found)} {vid_pid} devices carry the DUT\'s serial {board["uid"]}, at '
+                              f'{sorted(d["busport"] for d in found)}')
+    return found
 
 
 def dut_absent(vid_pid, board, port=None):
-    """Whether the DUT is off the bus, any VID when vid_pid is None; vid_pid or a port scopes it. A serial-keyed DUT
-    is absent once no candidate (with this VID:PID, at `port`, else its `usb_port`, when set) carries its serial or
-    one whose read was inconclusive (missing, timed out, unreadable, or across a re-enumeration): that device could
-    be it, as in usb_absent."""
-    if board.get('no_serial'):
-        return not (dut_devices(vid_pid, board) if vid_pid else
-                    [d for d in A.usb.usb_devices() if d['busport'] == board['usb_port']])
-    uid, port = board['uid'].lower(), port or board.get('usb_port')
+    """Whether the DUT is off the bus, any VID when vid_pid is None; vid_pid or a port scopes it. The DUT is absent
+    once no candidate (with this VID:PID, at `port` when given) carries its serial or one whose read was inconclusive
+    (missing, timed out, unreadable, or across a re-enumeration): that device could be it, as in usb_absent."""
+    uid = board['uid'].lower()
     for d in devices(vid_pid) if vid_pid else A.usb.usb_devices():
         if port and d['busport'] != port:
             continue
@@ -876,9 +888,7 @@ def dut_absent(vid_pid, board, port=None):
 
 
 def dut_name(board):
-    if board.get('no_serial'):
-        return f'at {board["usb_port"]} with no serial'
-    return f'with serial {board["uid"]}' + (f' at {board["usb_port"]}' if 'usb_port' in board else '')
+    return f'with serial {board["uid"]}'
 
 
 def wait_enumerated(vid_pid, board, before, timeout=ENUM_TIMEOUT):
@@ -1829,26 +1839,22 @@ def op_exec(args, board, run_dir, tracker, manifest):
     return run_child(args.argv, args.timeout, tracker)
 
 
-def usj_at(dbg):
-    """The roster's USB-Serial/JTAG bus-port (debug.usb_port), once the device there is 303a:1001 with serial debug.uid
-    within one enumeration (hil_openocd_esp.usj_location pinned to that port)."""
-    return A.esp().usj_location(dbg['uid'], dbg['usb_port'])
-
-
 def esp_openocd(dbg, chip):
-    """openocd-esp32 on the board's USB-Serial/JTAG through agentrc's hil_openocd_esp checks: the verified build and its
-    own scripts, the USJ pinned by bus-port before its serial (a serial alone opens every 303a:1001 on the host first),
-    and ESP_FLASH_SIZE 0 before the target cfg, so gdb-attach skips its `reset halt` for memory protection
+    """openocd-esp32 on the board's USB-Serial/JTAG or FTDI JTAG adapter through agentrc's hil_openocd_esp checks: the
+    verified build and its own scripts, the adapter's bus-port resolved now from its serial (debug.uid) and passed
+    before that serial (a serial alone opens every adapter of the cfg's VID:PID on the host first), and
+    ESP_FLASH_SIZE 0 before the target cfg, so gdb-attach skips its `reset halt` for memory protection
     (esp_common.cfg:321). ValueError or RuntimeError when the route cannot be built."""
     esp = A.esp()
-    found, cfgs = esp.admit({'name': 'openocd_esp', 'uid': dbg['uid'], 'args': dbg['openocd']})
+    found, cfgs = esp.admit(debug_probe(dbg))
     if found != chip:
         raise ValueError(f'debug.openocd names {found}, the board is an {chip}')
     tool = esp.find_openocd(dbg['tool'])
     esp.check_cfgs(found, cfgs, tool['scripts'])
     files = [os.path.join(tool['scripts'], c) for c in cfgs]
+    location = esp.adapter_location(dbg['uid'], cfgs)
     return [tool['exe'], '-s', tool['scripts'], '-c', 'tcl port disabled', '-c', 'telnet port disabled',
-            '-c', 'set ESP_FLASH_SIZE 0', '-f', files[0], '-c', f'adapter usb location {usj_at(dbg)}',
+            '-c', 'set ESP_FLASH_SIZE 0', '-f', files[0], '-c', f'adapter usb location {location}',
             '-c', f'adapter serial {dbg["uid"]}', *(w for f in files[1:] for w in ('-f', f))]
 
 
@@ -1861,7 +1867,8 @@ def gdb_argv(name, board, elf, commands):
       RP2040's probe leaves the QSPI flash out of XIP mode: no map, no probe;
     - without a map gdb takes flash for RAM and would patch a software breakpoint into it, so every breakpoint is
       made a hardware one (openocd.texi, gdb_breakpoint_override).
-    debug.tool openocd-esp32 runs Espressif's openocd on the chip's USB-Serial/JTAG (debug.uid, esp_openocd)."""
+    debug.tool openocd-esp32 runs Espressif's openocd on the chip's USB-Serial/JTAG or an FTDI JTAG adapter (debug.uid,
+    esp_openocd)."""
     dbg = board['debug']
     gdb = 'gdb-multiarch'
     if dbg.get('tool') == 'openocd-esp32':
@@ -1889,11 +1896,11 @@ def op_gdb(args, board, run_dir, tracker, manifest):
         raise Refused(f"neither agentrc's board registry nor {args.roster} gives {args.board} a debug route "
                       f'(debug.openocd)')
     meta, image, _ = admit_sketch(args, args.sketch, run_dir, manifest, True)
-    dbg, uid, mode = board['debug'], image['uid'], dut_port_debug_mode(board)
+    dbg, uid, mode = board['debug'], image['uid'], shared_debug_mode(args.board, board)
     if mode is not None and uid.lower() != dbg['uid'].lower():
-        # the DUT's own port: its USB-Serial/JTAG is there only while an image on that stack runs
-        raise Refused(f'{args.board}: its debug route is the USB-Serial/JTAG {dbg["uid"]} on the DUT\'s own usb_port '
-                      f'{dbg["usb_port"]}, there only under a {IDENTITY_MENU}={mode} image; {args.sketch} is built '
+        # its USB-Serial/JTAG is on the bus only while an image on that stack runs
+        raise Refused(f'{args.board}: its debug route is the USB-Serial/JTAG {dbg["uid"]}, which shares the DUT\'s '
+                      f'PHY and is there only under a {IDENTITY_MENU}={mode} image; {args.sketch} is built '
                       f'{image["fqbn"]} and enumerates as {uid}')
     if dbg.get('tool') == 'openocd-esp32':
         esp_guard(dbg['uid'], tracker)
@@ -1957,10 +1964,13 @@ def op_check(args, board, run_dir, tracker, manifest):
     test = args.test or P.RESTORE_TEST['device']
     meta, image, _ = admit_sketch(args, P.TESTS[test], run_dir, manifest, True)
     board = imaged(board, image)
-    devs = dut_devices(image['vidPid'], board)
-    if len(devs) != 1:
+    try:
+        devs = dut_devices(image['vidPid'], board)
+    except DuplicateSerial as e:
+        raise Refused(f'{args.board}: {e}') from None
+    if not devs:
         return {**meta, 'test': test, 'pass': False,
-                'detail': f'want one {image["vidPid"]} {dut_name(board)} enumerated, found {len(devs)}'}
+                'detail': f'{image["vidPid"]} {dut_name(board)} not enumerated'}
     ok, detail = run_test(test, devs[0], tracker, run_dir, board)
     return {**meta, 'test': test, 'pass': ok, 'detail': detail,
             'device': {'busport': devs[0]['busport'], 'devnum': devs[0].get('devnum')}}
@@ -1998,8 +2008,8 @@ def flash_only(name, board, image, run_dir, tracker):
 
 def cmd_commission(args):
     """Find the DUT's identity under Arduino firmware: exactly one device of the record's VID:PID must re-enumerate
-    across the flash's reset and again across a probe reset, with one serial (a no_serial board: at one port); the
-    restoration sketch left running must then pass its role's restore test."""
+    across the flash's reset and again across a probe reset, with one serial, which matches the roster's or is reported
+    as a mismatch; the restoration sketch left running must then pass its role's restore test."""
     roster = load_roster(args.roster)
     if args.board not in roster:
         raise Refused(f'{args.board} is not in {args.roster}')
@@ -2052,13 +2062,14 @@ def cmd_commission(args):
 def commission(args, board, run_dir, tracker, out, ledger):
     """The body of a commission's board task, recording in `ledger` what commission_verdict decides on; a failure
     before touching the board is re-raised."""
-    by_port = bool(board.get('no_serial'))
-
-    def enumerated(vid_pid):   # {identity: enumeration id}; a serial board's usb_port, when set, must hold it
-        if by_port:
-            return {d['busport']: d['ino'] for d in devices(vid_pid) if no_serial(d)}
-        return {d['serial']: d['ino'] for d in scan(vid_pid)
-                if 'usb_port' not in board or d['busport'] == board['usb_port']}
+    def enumerated(vid_pid):   # {serial: enumeration id}
+        found = scan(vid_pid)
+        serials = [d['serial'].lower() for d in found]
+        if shared := sorted({s for s in serials if serials.count(s) > 1}):
+            # one key would hide the other device, so its re-enumeration could pass for the DUT's
+            raise (RuntimeError if ledger['touched'] else Refused)(
+                f'several {vid_pid} devices carry the serials {shared}: commission with one device per serial')
+        return {d['serial']: d['ino'] for d in found}
     try:
         if why := legacy_pending(args.board):
             out['previousPending'] = why
@@ -2088,20 +2099,13 @@ def commission(args, board, run_dir, tracker, out, ledger):
         out['observed'] = observed
         found = {s for obs in observed for s in obs}
         if not (all(len(o) == 1 for o in observed) and len(found) == 1):
-            raise RuntimeError(f'ambiguous: not exactly one device re-enumerated with one '
-                               f'{"port" if by_port else "serial"} both times')
-        if by_port:
-            out['port'] = found.pop()
-            out['matchesRoster'] = out['port'] == board['usb_port']
-            dev = next(d for d in devices(image['vidPid']) if d['busport'] == out['port'] and no_serial(d))
-        else:
-            out['serial'] = found.pop()
-            out['matchesRoster'] = out['serial'].lower() == board['uid'].lower()
-            devs = [d for d in scan(image['vidPid'], out['serial'])
-                    if 'usb_port' not in board or d['busport'] == board['usb_port']]
-            if len(devs) != 1:
-                raise RuntimeError(f'want one {image["vidPid"]} with serial {out["serial"]}, found {len(devs)}')
-            dev = devs[0]
+            raise RuntimeError('ambiguous: not exactly one device re-enumerated with one serial both times')
+        out['serial'] = found.pop()
+        out['matchesRoster'] = out['serial'].lower() == board['uid'].lower()
+        devs = scan(image['vidPid'], out['serial'])
+        if len(devs) != 1:
+            raise RuntimeError(f'want one {image["vidPid"]} with serial {out["serial"]}, found {len(devs)}')
+        dev = devs[0]
         test = P.RESTORE_TEST['device']
         ok, out['cleanup'] = run_test(test, dev, tracker, run_dir, board)
         if not ok:

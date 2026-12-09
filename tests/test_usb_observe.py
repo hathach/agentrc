@@ -534,6 +534,15 @@ class FakeRig:
                 f'I:1\nE:ID_SERIAL=X_{udev_serial}\nE:ID_SERIAL_SHORT={udev_serial}\n')
 
 
+class BusPort(unittest.TestCase):
+    def test_a_port_uid_or_a_bus_port_names_where_a_device_is_plugged(self):
+        for value, want in (('port:any', True), ('port:5-3.4', True), ('5-3.4', True), ('5-3', True),
+                            ('30:ED:A0:E0:C9:02', False), ('86666369', False), ('5-3.4\n', False), ('5', False),
+                            ('', False), (None, False), (5, False)):
+            with self.subTest(value=value):
+                self.assertIs(uo.is_bus_port(value), want)
+
+
 class JLinkSerial(unittest.TestCase):
     """J-Link reports a numeric serial zero-padded (681295394 is 000681295394); probe_state keeps
     its own copy of the rule rather than importing it from the hil skill, held to this table."""

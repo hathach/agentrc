@@ -41,10 +41,8 @@ ROSTER = {'boards': [
     {'name': 'rig_host', 'uid': 'HUID', 'flasher': {'name': 'openocd', 'uid': 'H66', 'vid_pid': '0x2e8a 0x000c',
                                                     'args': '-f interface/cmsis-dap.cfg -f target/rp2350.cfg'},
      'debug': {'openocd': '-f interface/cmsis-dap.cfg -f target/rp2350.cfg'}, 'arduino': {'tests': ['info']}},
-    {'name': 'rig_esp', 'uid': 'EUID', 'usb_port': '11-1.3', 'no_serial': True,
-     'flasher': {'name': 'esptool', 'uid': '3ea6', 'args': '-b 1500000'},
-     'debug': {'openocd': '-f board/esp32s3-builtin.cfg', 'tool': 'openocd-esp32', 'uid': '60:55:F9',
-               'usb_port': '11-1.2'},
+    {'name': 'rig_esp', 'uid': 'EUID', 'flasher': {'name': 'esptool', 'uid': '3ea6', 'args': '-b 1500000'},
+     'debug': {'openocd': '-f board/esp32s3-ftdi.cfg', 'tool': 'openocd-esp32', 'uid': '86666369'},
      'arduino': {'tests': ['echo']}},
 ]}
 

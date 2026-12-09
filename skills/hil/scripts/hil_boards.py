@@ -20,6 +20,12 @@ examples print "0" both for iSerialNumber 0 and for a failed read, so "0" is no 
 `name` is the board's lock name on every host, whatever a roster calls the board: unique, a
 plain file name, and renamed only with a migration of the locks and records naming it.
 
+Every board is identified by serials, never a bus-port, which moves (identity_problem): resolve refuses a
+roster entry carrying `usb_port` or `no_serial`, or a `debug` carrying `usb_port`; a `uid` that is empty or
+"0"; a `uids` (image -> serial) value that is not a non-empty string other than "0"; and a `uid`, `uids`
+value, `probe`, flasher `uid` or `debug` `uid` that is `port:...` or bus-port shaped. A probe without a serial
+cannot join.
+
 resolve(entry) is a roster entry with its board's `flasher` (its `uid` the probe serial) and
 `flasher_recover` filled in, and its registered `debug` and `dev_attached` at the top level, a new dict.
 An entry with `probe` that also carries a flasher is refused as a duplicate; one without `probe` (a bench
@@ -165,6 +171,11 @@ def _identity(device, legacy=False) -> tuple:
     return device['vid_pid'], serial
 
 
+def _serial_ok(value) -> bool:
+    """A non-blank serial other than "0", which is no serial (module docstring)."""
+    return isinstance(value, str) and bool(value.strip()) and value != '0'
+
+
 def dev_attached_problem(devices) -> str:
     """Why `devices` is not a well-formed registry `dev_attached` list, or ''."""
     if not (isinstance(devices, list) and devices):
@@ -177,7 +188,7 @@ def dev_attached_problem(devices) -> str:
             return f'[{i}] unknown key(s) {", ".join(sorted(set(d) - _DEV_KEYS))}'
         if not (isinstance(d.get('vid_pid'), str) and DEV_VID_PID_RE.match(d['vid_pid'])):
             return f'[{i}] vid_pid must be lowercase "vvvv:pppp", got {d.get("vid_pid")!r}'
-        if 'serial' in d and not (isinstance(d['serial'], str) and d['serial'].strip() and d['serial'] != '0'):
+        if 'serial' in d and not _serial_ok(d['serial']):
             return f'[{i}] serial must be a non-empty string other than "0", or absent, got {d["serial"]!r}'
         for key in ('is_cdc', 'is_msc'):
             if key in d and not isinstance(d[key], bool):
@@ -194,14 +205,40 @@ def dev_attached_problem(devices) -> str:
     return ''
 
 
+def identity_problem(entry) -> str:
+    """Why a roster entry names its board or a device of it by anything but a serial, or ''."""
+    debug = entry['debug'] if isinstance(entry.get('debug'), dict) else {}
+    flasher = entry['flasher'] if isinstance(entry.get('flasher'), dict) else {}
+    keys = [k for k in ('usb_port', 'no_serial') if k in entry]
+    if 'usb_port' in debug:
+        keys.append('debug.usb_port')
+    if keys:
+        return f'{", ".join(keys)}: a board is identified by its serial, never a bus-port; drop {" and ".join(keys)}'
+    uid = entry.get('uid')
+    if not _serial_ok(uid):
+        return ('uid "0" is no serial: want the serial its firmware reports' if uid == '0' else
+                'no uid (the serial its firmware reports)')
+    uids = entry.get('uids', {})
+    if not isinstance(uids, dict):
+        return f'uids {uids!r}: want an object of image -> the serial it reports'
+    for image, serial in uids.items():
+        if not _serial_ok(serial):
+            return f'uids.{image} {serial!r}: want the serial that image reports ("0" is no serial)'
+    named = [('uid', uid), *((f'uids.{k}', v) for k, v in uids.items()), ('probe', entry.get('probe')),
+             ('flasher.uid', flasher.get('uid')), ('debug.uid', debug.get('uid'))]
+    for where, value in named:
+        if usb_observe.is_bus_port(value):
+            return f'{where} {value!r} is a bus-port, which moves: a board is identified by its serial'
+    return ''
+
+
 def _check(boards: dict, path) -> list:
     problems, probes, locks = [], [], {}
     for probe, e in boards.items():
         if not probe.strip():
             problems.append('an empty probe serial')
-        if probe.startswith('port:'):
-            problems.append(f'{probe}: a bus-port is no probe serial (it moves); a serial-less adapter keeps its '
-                            'flasher in the roster')
+        if usb_observe.is_bus_port(probe):
+            problems.append(f'{probe}: a bus-port is no probe serial (it moves); a probe without a serial cannot join')
         for other in probes:
             if usb_observe.jlink_serial_match(probe, other):
                 problems.append(f'{probe}: the same probe as {other}')
@@ -318,9 +355,9 @@ def _resolve(entry, path, roster=None) -> tuple:
     label = name or '<unnamed>'
     if not isinstance(entry, dict):
         return None, f'{label}: not an object'
-    uid = entry.get('uid')
-    if not (isinstance(uid, str) and uid.strip()):
-        return None, f'{label}: no uid (the serial its firmware reports)'
+    if why := identity_problem(entry):
+        return None, f'{label}: {why}'
+    uid = entry['uid']
     inline = [k for k in PHYSICAL if k in entry]
     if 'probe' in entry:
         probe = entry['probe']

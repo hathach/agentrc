@@ -356,18 +356,16 @@ class Admit(unittest.TestCase):
 
     def test_an_ftdi_board_cfg_is_its_own_route(self):
         self.assertEqual(oe.admit(FTDI_BOARD), ('esp32s3', ['board/esp32s3-ftdi.cfg']))
-        self.assertEqual(oe.admit({**FTDI_BOARD, 'args': '-f board/esp32s2-kaluga-1.cfg'}),
-                         ('esp32s2', ['board/esp32s2-kaluga-1.cfg']))
         self.assertTrue(oe.is_ftdi(FTDI_BOARD))
         self.assertFalse(oe.is_ftdi(BOARD))
         with self.assertRaises(ValueError):
             oe.is_ftdi({**FTDI_BOARD, 'args': '-f board/esp32s3-ftdi.cfg -c init'})
 
-    def test_a_bus_port_uid_names_only_an_ftdi_route(self):
-        self.assertEqual(oe.admit({**FTDI_BOARD, 'uid': 'port:5-4.4'})[0], 'esp32s3')
-        for args in ('-f board/esp32s3-builtin.cfg', '-f interface/esp_usb_jtag.cfg -f target/esp32c3.cfg'):
-            with self.subTest(args=args), self.assertRaisesRegex(ValueError, 'port: uid names only a serial-less FTDI'):
-                oe.admit({**BOARD, 'uid': 'port:5-4.4', 'args': args})
+    def test_a_bus_port_uid_is_refused_on_either_route(self):
+        for board in (FTDI_BOARD, BOARD):
+            for uid in ('port:5-4.4', 'port:any', '5-4.4'):
+                with self.subTest(board=board['args'], uid=uid), self.assertRaisesRegex(ValueError, 'never a bus-port'):
+                    oe.admit({**board, 'uid': uid})
 
     def test_a_vid_pid_another_name_or_an_odd_uid_is_refused(self):
         for f in ({**BOARD, 'vid_pid': '0x303a 0x1001'}, {**BOARD, 'name': 'openocd'}, {**BOARD, 'uid': ''},
@@ -472,10 +470,10 @@ class FtdiCfgs(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, re.escape(repr(extra.strip()))):
                 oe.check_cfgs('esp32s3', ['board/esp32s3-ftdi.cfg'], str(scripts))
         _, scripts = fake_install(self.root / 'ch1')
-        iface = scripts / 'interface' / 'ftdi' / 'esp32s2_kaluga_v1.cfg'
+        iface = scripts / 'interface' / 'ftdi' / 'esp_ftdi.cfg'
         iface.write_text(iface.read_text().replace('channel 0', 'channel 1'))
         with self.assertRaisesRegex(ValueError, "'ftdi channel 1' for 'ftdi channel 0'"):
-            oe.check_cfgs('esp32s2', ['board/esp32s2-kaluga-1.cfg'], str(scripts))
+            oe.check_cfgs('esp32s3', ['board/esp32s3-ftdi.cfg'], str(scripts))
 
     def test_a_board_cfg_that_does_more_or_a_missing_target_is_refused(self):
         _, scripts = fake_install(self.root)
@@ -484,9 +482,9 @@ class FtdiCfgs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not the plain FTDI board cfg'):
             oe.check_cfgs('esp32s3', ['board/esp32s3-ftdi.cfg'], str(scripts))
         _, scripts = fake_install(self.root / 'b')
-        (scripts / 'target' / 'esp32s2.cfg').unlink()
-        with self.assertRaisesRegex(ValueError, 'target/esp32s2.cfg is not in'):
-            oe.check_cfgs('esp32s2', ['board/esp32s2-kaluga-1.cfg'], str(scripts))
+        (scripts / 'target' / 'esp32s3.cfg').unlink()
+        with self.assertRaisesRegex(ValueError, 'target/esp32s3.cfg is not in'):
+            oe.check_cfgs('esp32s3', ['board/esp32s3-ftdi.cfg'], str(scripts))
 
 
 class FtdiLocation(unittest.TestCase):
@@ -500,55 +498,11 @@ class FtdiLocation(unittest.TestCase):
         self.assertEqual(oe.ftdi_location(FTDI_SERIAL), '5-4.4')
         self.assertEqual(oe.ftdi_node(FTDI_SERIAL), '/dev/bus/usb/005/052')
 
-    def test_a_serial_less_ftdi_by_its_port_and_its_usbfs_node(self):
-        self.bus.add('5-4.2', None, vid_pid=FTDI_VID_PID, dev=15)
-        self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
-        self.assertEqual(oe.ftdi_location('port:5-4.2'), '5-4.2')
-        self.assertEqual(oe.ftdi_node('port:5-4.2'), '/dev/bus/usb/005/015')
-
-    def test_port_any_is_the_hosts_only_serial_less_ftdi_wherever_it_is(self):
-        self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)    # a serial: never port:any's
-        self.bus.add('5-1', 'OTHER', vid_pid=('0403', '6014'), dev=3)
-        self.bus.add('7-2', None, dev=9)                                   # serial-less, not an FTDI
-        with self.assertRaisesRegex(RuntimeError, 'port:any: want one serial-less .*, found none'):
-            oe.ftdi_location('port:any')
-        self.bus.add('21-1.3', None, vid_pid=FTDI_VID_PID, bus=21, dev=15)
-        self.assertTrue(oe.is_port_uid('port:any'))
-        self.assertEqual(oe.ftdi_location('port:any'), '21-1.3')
-        self.assertEqual(oe.ftdi_node('port:any'), '/dev/bus/usb/021/015')
-        self.assertEqual(oe.admit({**FTDI_BOARD, 'uid': 'port:any'})[0], 'esp32s3')
-
-    def test_port_any_refuses_several_or_an_unrulable_serial_less_ftdi(self):
-        self.bus.add('21-1.3', None, vid_pid=FTDI_VID_PID, dev=15)
-        self.bus.add('5-4.2', None, vid_pid=FTDI_VID_PID, dev=16, iserial=3)   # string read failed at enumeration
-        with self.assertRaisesRegex(RuntimeError, r'port:any: cannot rule out 5-4\.2'):
-            oe.ftdi_location('port:any')
-        self.bus.add('5-4.5', None, vid_pid=FTDI_VID_PID, dev=17)
-        shutil.rmtree(self.bus.sys / '5-4.2')
-        with self.assertRaisesRegex(RuntimeError, r'port:any: want one serial-less .*, found 21-1\.3, 5-4\.5'):
-            oe.ftdi_location('port:any')
-
-    def test_a_port_shaped_serial_is_still_a_serial(self):
-        self.bus.add('5-4.4', '5-4.4', vid_pid=FTDI_VID_PID, dev=52)
-        self.assertFalse(oe.is_port_uid('5-4.4'))
-        self.assertEqual(oe.ftdi_location('5-4.4'), '5-4.4')
-
     def test_a_hidden_serial_attribute_with_a_string_index_is_not_serial_less(self):
         self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
         self.bus.add('5-4.2', None, vid_pid=FTDI_VID_PID, dev=15, iserial=3)   # string read failed at enumeration
         with self.assertRaisesRegex(RuntimeError, 'cannot rule out 5-4.2'):
             oe.ftdi_location(FTDI_SERIAL)
-        with self.assertRaisesRegex(RuntimeError, 'may have a serial string'):
-            oe.ftdi_location('port:5-4.2')
-
-    def test_a_port_with_no_ftdi_or_one_with_a_serial_is_refused(self):
-        self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID)
-        self.bus.add('5-4.6', None, dev=9)                               # a 303a:1001, not an FTDI
-        with self.assertRaisesRegex(RuntimeError, 'may have a serial string; name it by that serial'):
-            oe.ftdi_location('port:5-4.4')
-        for port in ('5-4.6', '5-4.9'):
-            with self.subTest(port=port), self.assertRaisesRegex(RuntimeError, f'FTDI port:{port}: no 0403:6010'):
-                oe.ftdi_location(f'port:{port}')
 
     def test_an_ftdi_with_no_serial_string_is_ruled_out(self):
         self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
@@ -567,6 +521,16 @@ class FtdiLocation(unittest.TestCase):
         self.bus.add('5-4.7', FTDI_SERIAL, vid_pid=('0403', '6014'), dev=16)
         with self.assertRaisesRegex(RuntimeError, 'ambiguous, at 5-4.4, 5-4.7'):
             oe.ftdi_location(FTDI_SERIAL)
+
+    def test_an_admitted_routes_cfgs_pick_the_adapter_to_locate(self):
+        self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
+        self.bus.add('5-3.4', SERIAL, dev=9)
+        self.assertEqual(oe.adapter_location(FTDI_SERIAL, ['board/esp32s3-ftdi.cfg']), '5-4.4')
+        for cfgs in (['board/esp32p4-builtin.cfg'], ['interface/esp_usb_jtag.cfg', 'target/esp32p4.cfg']):
+            with self.subTest(cfgs=cfgs):
+                self.assertEqual(oe.adapter_location(SERIAL, cfgs), '5-3.4')
+                with self.assertRaisesRegex(RuntimeError, f'USJ serial {FTDI_SERIAL}: no 303a:1001'):
+                    oe.adapter_location(FTDI_SERIAL, cfgs)   # a USJ route never takes the FTDI
 
 
 class JtagSecurity(unittest.TestCase):
@@ -647,39 +611,6 @@ class UsjLocation(unittest.TestCase):
                     oe.usj_location(SERIAL)
                 shutil.rmtree(d)
 
-    def test_a_roster_port_is_checked_alone(self):
-        self.bus.add('5-3.4')
-        self.bus.add('5-3.1', None, dev=9)                    # unreadable: the bus-wide walk refuses
-        self.assertEqual(oe.usj_location(SERIAL, '5-3.4'), '5-3.4')
-        self.bus.add('5-3.2', 'AA:BB', dev=10)
-        self.bus.add('5-3.3', SERIAL, vid_pid=('239a', '00a5'), dev=11)
-        self.bus.add('5-3.5', None, dev=12, udev=False)
-        for port, why in (('5-3.2', "serial 'AA:BB'"), ('5-3.3', "found \\('239a', '00a5'\\)"), ('5-3.5', 'serial None'),
-                          ('5-3.9', 'found None'), ('5-3.1', 'serial None')):
-            with self.subTest(port=port), self.assertRaisesRegex(RuntimeError, f'no 303a:1001 with it at {port}.*{why}'):
-                oe.usj_location(SERIAL, port)
-        with self.assertRaisesRegex(RuntimeError, 'not a location openocd can match'):
-            oe.usj_location(SERIAL, '5-1.2.3.4.5.6.17')
-        with self.assertRaisesRegex(RuntimeError, 'not a location openocd can match'):
-            oe.usj_location(SERIAL, '../5-3.4')
-
-    def test_a_roster_port_takes_the_devices_serial_not_udevs_record(self):
-        """udev's record is keyed by bus and device number: one left from an earlier device proves nothing."""
-        d = self.bus.add('5-3.4', 'AA:BB:CC:DD:EE:FF')
-        (self.bus.udev / f'c189:{4 * 128 + 13}').write_text(f'E:ID_SERIAL_SHORT={SERIAL}\n')
-        with self.assertRaisesRegex(RuntimeError, "no 303a:1001 with it at 5-3.4.*serial 'AA:BB:CC:DD:EE:FF'"):
-            oe.usj_location(SERIAL, '5-3.4')
-        (d / 'serial').unlink()
-        with self.assertRaisesRegex(RuntimeError, 'no 303a:1001 with it at 5-3.4.*serial None'):
-            oe.usj_location(SERIAL, '5-3.4')
-
-    def test_a_roster_port_re_enumerating_as_it_is_checked_is_refused(self):
-        self.bus.add('5-3.4')
-        ids = iter([7, 8])
-        with mock.patch.object(oe.usb_observe, 'enumeration_id', lambda d: next(ids)), \
-                self.assertRaisesRegex(RuntimeError, 'no 303a:1001 with it at 5-3.4'):
-            oe.usj_location(SERIAL, '5-3.4')
-
     def test_a_usj_that_disappears_mid_walk_is_refused(self):
         d = self.bus.add('5-3.4')
         (d / 'devnum').unlink()
@@ -713,13 +644,10 @@ class ServerArgv(unittest.TestCase):
             '-f', '/opt/ocd/share/openocd/scripts/board/esp32p4-builtin.cfg', '-c', 'adapter usb location 5-3.4', '-c', f'adapter serial {SERIAL}',
             '-c', 'noinit', '-l', '/w/openocd.log'])
 
-    def test_a_serial_less_ftdi_by_port_gets_no_adapter_serial(self):
-        argv = oe.server_argv(self.TOOL, ['board/esp32s2-kaluga-1.cfg'], '5-4.4', 'port:5-4.4', tcl_port=4444,
-                              token='t0k', log='/w/openocd.log')
-        self.assertIn('adapter usb location 5-4.4', argv)
-        self.assertFalse(any(a.startswith('adapter serial') for a in argv))
+    def test_an_ftdi_gets_its_location_and_serial(self):
         argv = oe.server_argv(self.TOOL, ['board/esp32s3-ftdi.cfg'], '5-4.4', FTDI_SERIAL, tcl_port=4444,
                               token='t0k', log='/w/openocd.log')
+        self.assertIn('adapter usb location 5-4.4', argv)
         self.assertIn(f'adapter serial {FTDI_SERIAL}', argv)
 
     def test_with_a_pair_the_selectors_sit_between_interface_and_target(self):
@@ -1478,34 +1406,6 @@ class FtdiProgramming(ProgrammingCase):
         self.assertIn(f'openocd JTAG read after reset init on {FTDI_SERIAL}', op.session['security']['source'])
         self.assertTrue(all(r['readBack']['match'] for r in op.segments))
 
-    def test_by_port_the_session_selects_by_location_alone(self):
-        self.bus.add('5-4.2', None, vid_pid=FTDI_VID_PID, dev=15)
-        board = {**FTDI_BOARD, 'uid': 'port:5-4.2'}
-        env = {'FAKE_FLASH': str(self.flash), 'FAKE_BANK_SIZE': hex(self.BANK)}
-        op = self.run_op(lambda timeout: oe.flash_openocd_esp(board, self.segs, workdir=str(self.work), timeout=timeout,
-                                                              openocd=str(self.exe), retains_lock=True),
-                         script={'read_memory': 'ok:0xd1f5 0x400000'}, **env)
-        self.assertEqual(op.returncode, 0)
-        argv = next(e['argv'] for e in self.events() if 'argv' in e)
-        self.assertIn('adapter usb location 5-4.2', argv)
-        self.assertFalse(any(a.startswith('adapter serial') for a in argv))
-
-    def test_by_port_an_adapter_replaced_before_init_is_not_programmed(self):
-        self.bus.add('5-4.2', None, vid_pid=FTDI_VID_PID, dev=15)
-        board = {**FTDI_BOARD, 'uid': 'port:5-4.2'}
-        before = self.flash.read_bytes()
-        env = {'FAKE_FLASH': str(self.flash), 'FAKE_BANK_SIZE': hex(self.BANK)}
-        with mock.patch.object(oe, '_same_port_adapter', return_value=False):
-            op = self.run_op(lambda timeout: oe.flash_openocd_esp(board, self.segs, workdir=str(self.work),
-                                                                  timeout=timeout, openocd=str(self.exe),
-                                                                  retains_lock=True),
-                             script={'read_memory': 'ok:0xd1f5 0x400000'}, **env)
-        self.assertNotEqual(op.returncode, 0)
-        self.assertEnded(op)
-        self.assertIn('replaced between resolution and init', op.session['failure'])
-        self.assertEqual(self.tcl()[1:], ['init', 'reset run', 'shutdown'])  # only the cleanup's reset follows
-        self.assertEqual(self.flash.read_bytes(), before)
-
     def test_security_on_or_an_unreadable_word_writes_nothing_and_ends_the_session(self):
         before = self.flash.read_bytes()
         for words, why in (('0x40000 0x0', 'flashEncryption'), ('0x0 0x100000', 'secureBoot'),
@@ -1828,57 +1728,6 @@ class PendingRecord(unittest.TestCase):
         with mock.patch.object(oe.hil_lock.PendingSessions, 'read', side_effect=PermissionError('denied')):
             self.assertIn('cannot be read or cleared (denied)', oe.pending_refusal(SERIAL))
 
-    def test_an_unlisted_latch_refuses_the_serial_less_adapter_by_either_port_uid(self):
-        op = types.SimpleNamespace(cleanup='pending', receipts=['/w/receipt.json'])
-        with mock.patch.object(oe.hil_lock.PendingSessions, 'add', side_effect=OSError('full')), \
-                self.assertRaises(OSError):
-            oe.latch('port:5-4.2', op, 'flash')
-        with mock.patch.object(oe.hil_lock.PendingSessions, 'add', side_effect=OSError('full')):
-            for uid in ('port:5-4.2', 'port:any'):
-                self.assertIn('could not list', oe.pending_refusal(uid), uid)
-
-    def test_an_earlier_versions_port_record_refuses_either_port_uid_until_its_entries_end(self):
-        """Greptile: a jtag-port_<bus-port> record the earlier version left was no longer read."""
-        legacy = oe.hil_lock.PendingSessions('jtag-port_5-4.2', oe.PENDING_KIND)
-        running = mock.patch.object(oe, 'session_observation', return_value=('running', False))
-        for uid in ('port:5-4.2', 'port:any'):
-            with self.subTest(uid=uid), running:
-                for judge in (oe.pending_refusal, lambda u: oe.pending_main(u)[1]['refusal'],
-                              lambda u: oe.pending_entries(u)['retained']):
-                    fresh_locks(self)
-                    legacy.add([{'receipt': '/w/receipt.json'}])
-                    self.assertIn('/w/receipt.json' if judge is not oe.pending_refusal else 'not proven ended',
-                                  str(judge(uid)))
-        with running:
-            self.assertIn('ftdi-serialless', oe.pending_refusal('port:21-1.3'), 'moved into the one record')
-        self.assertEqual((legacy.read(), oe.pending('port:any').read()), ([], [{'receipt': '/w/receipt.json'}]))
-        with mock.patch.object(oe, 'session_observation', return_value=('ended', False)):
-            self.assertEqual(oe.pending_refusal('port:any'), '')
-
-    def test_a_serial_whose_record_an_earlier_port_record_would_be_is_refused(self):
-        """CodeRabbit: a port uid's access moved the live entries of a serial-bearing FTDI named port_5-4.2."""
-        for serial in ('port_5-4.2', 'port_21-1.3'):
-            with self.subTest(serial=serial):
-                with self.assertRaisesRegex(ValueError, 'earlier version'):
-                    oe.pending(serial)
-                with self.assertRaisesRegex(ValueError, 'earlier version'):
-                    oe.pending_refusal(serial)
-        self.assertEqual(oe.pending('port_x').name, 'jtag-port_x.openocd-esp-pending.json', 'not a bus-port')
-
-    def test_an_unreadable_port_record_of_an_earlier_version_refuses_until_a_note_clears_it(self):
-        legacy = oe.hil_lock.PendingSessions('jtag-port_5-4.2', oe.PENDING_KIND)
-        Path(legacy.path).write_text('{')
-        for uid in ('port:5-4.2', 'port:any'):
-            with self.subTest(uid=uid):
-                self.assertIn(f"{legacy.path}, an earlier version's record, is unreadable", oe.pending_refusal(uid))
-                self.assertEqual(oe.pending_entries(uid)['unrecheckable'][0]['unreadable'], legacy.path)
-                self.assertEqual(oe.pending_main(uid)[0], 1)
-        self.assertEqual(oe.pending_refusal('port:21-1.3'), '', 'another port had no record of its own')
-        rc, out = oe.pending_main('port:any', 'Kaluga openocd gone: ps on ci.lan')
-        self.assertEqual((rc, out['outcome'], out['earlier']), (0, 'cleared', [legacy.path]))
-        self.assertEqual(legacy.cleared()[-1]['unreadable'], '{')
-        self.assertEqual((oe.pending_refusal('port:5-4.2'), os.path.exists(legacy.path)), ('', False))
-
     def test_pending_entries_split_what_is_open_for_cleanup_evidence(self):
         self.assertEqual(oe.pending_entries(SERIAL), {'receipts': [], 'retained': [], 'unrecheckable': []})
         bare = {'unreceipted': 'read_security on tty: cleanup unknown', 'serial': SERIAL}
@@ -2003,10 +1852,6 @@ class ReceiptKind(unittest.TestCase):
     def test_a_serial_maps_to_one_lock_name(self):
         self.assertEqual(oe.pending('60:55:F9:F9:87:15').name, 'usj-60_55_F9_F9_87_15.openocd-esp-pending.json')
         self.assertEqual(oe.pending(FTDI_SERIAL).name, 'jtag-86666369.openocd-esp-pending.json')
-        for uid in ('port:any', 'port:5-4.2', 'port:21-1.3'):     # one serial-less adapter, however named
-            self.assertEqual(oe.pending(uid).name, 'ftdi-serialless.openocd-esp-pending.json')
-        self.assertEqual(oe.pending('serialless').name, 'jtag-serialless.openocd-esp-pending.json',
-                         'a serial-bearing FTDI named serialless keeps a record of its own')
         with self.assertRaises(ValueError):
             oe.pending('../x')
 
@@ -2673,35 +2518,33 @@ class FtdiTty(unittest.TestCase):
         if node:
             (self.dev / name).symlink_to(os.devnull)
 
-    def test_the_tty_of_the_named_interface_by_serial_and_by_port(self):
+    def test_the_tty_of_the_named_interface_by_serial(self):
         self.bus.add('5-4.3', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
-        self.bus.add('5-4.4', None, vid_pid=FTDI_VID_PID, dev=53)
+        self.bus.add('5-4.4', 'OTHER', vid_pid=FTDI_VID_PID, dev=53)
         for busport, base in (('5-4.3', 0), ('5-4.4', 2)):
             self.tty(busport, f'ttyUSB{base}', '1.0')
             self.tty(busport, f'ttyUSB{base + 1}', '1.1')
         self.assertEqual(oe.ftdi_tty(FTDI_SERIAL, 1), str(self.dev / 'ttyUSB1'))
-        self.assertEqual(oe.ftdi_tty('port:5-4.4', 1), str(self.dev / 'ttyUSB3'))
-        self.assertEqual(oe.ftdi_tty('port:any', 1), str(self.dev / 'ttyUSB3'))
-        self.assertEqual(oe.ftdi_tty('port:5-4.4', 0), str(self.dev / 'ttyUSB2'))
+        self.assertEqual(oe.ftdi_tty(FTDI_SERIAL, 0), str(self.dev / 'ttyUSB0'))
+        self.assertEqual(oe.ftdi_tty('OTHER', 1), str(self.dev / 'ttyUSB3'))
 
     def test_a_bad_interface_no_tty_or_no_device_node_is_refused(self):
-        self.bus.add('5-4.4', None, vid_pid=FTDI_VID_PID, dev=53)
+        self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=53)
         for ifnum in (None, '1', '*', -1, True):
             with self.subTest(ifnum=ifnum), self.assertRaisesRegex(RuntimeError, 'want an interface number'):
-                oe.ftdi_tty('port:5-4.4', ifnum)
+                oe.ftdi_tty(FTDI_SERIAL, ifnum)
         with self.assertRaisesRegex(RuntimeError, 'want one tty, found none'):
-            oe.ftdi_tty('port:5-4.4', 1)
+            oe.ftdi_tty(FTDI_SERIAL, 1)
         self.tty('5-4.4', 'ttyUSB3', '1.1', node=False)
         with self.assertRaisesRegex(RuntimeError, 'ttyUSB3'):
-            oe.ftdi_tty('port:5-4.4', 1)
+            oe.ftdi_tty(FTDI_SERIAL, 1)
 
-    def test_a_port_that_re_enumerates_with_the_same_number_is_refused(self):
-        self.bus.add('5-4.4', None, vid_pid=FTDI_VID_PID, dev=53)
+    def test_an_adapter_that_re_enumerates_while_its_tty_is_resolved_is_refused(self):
+        self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=53)
         self.tty('5-4.4', 'ttyUSB3', '1.1')
-        inodes = iter([7, 7, 8, 8])
-        with mock.patch.object(oe.usb_observe, 'enumeration_id', lambda d: next(inodes)), \
+        with mock.patch.object(oe, '_ftdi', side_effect=[('5-4.4', 5, 53), ('5-4.4', 5, 54)]), \
                 self.assertRaisesRegex(RuntimeError, 're-enumerated while its tty was resolved'):
-            oe.ftdi_tty('port:5-4.4', 1)
+            oe.ftdi_tty(FTDI_SERIAL, 1)
 
 OFF = {'flashEncryption': 'off', 'secureBoot': 'off'}
 
