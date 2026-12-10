@@ -134,8 +134,9 @@ sudo <skill dir>/scripts/usb_recover.sh unshield <busport> $$  # restore the rec
 - **Not needed for a convoy-safe flasher**: openocd pinned with `vid_pid` or over
   `interface/jlink.cfg`, `stlink.cfg` or `ti-icdi.cfg` (`hil_flash.convoy_safe`), and
   `STM32_Programmer_CLI`, skip a foreign device before `libusb_open` and read no other
-  device's locking attributes. The contract's Recovery says which of the board's
-  flashers is convoy-safe.
+  device's locking attributes. Over `stlink.cfg` or `ti-icdi.cfg`, another probe of the
+  same kind is skipped only with `adapter usb location` pinned (rung 1). The contract's
+  Recovery says which of the board's flashers is convoy-safe.
 - The state dir is root-owned: `shield-status` without `sudo` cannot read it and says
   so, never "no shields".
 
@@ -146,15 +147,34 @@ names the board's recovery flasher (its `flasher_recover`, else its primary flas
 from agentrc's board registry, `hil` skill) and the probe serial. A convoy-safe one (section 2) needs no shield; for openocd:
 
 ```bash
-openocd -c "adapter serial <probe-sn>" <flasher args> -c "init; reset run; shutdown"
+openocd -c "tcl_port disabled" -c "gdb_port disabled" -c "telnet_port disabled" \
+        -c "adapter serial <probe-sn>" <location> <flasher args> -c "init; reset run; shutdown"
 ```
+
+The listeners are off so another openocd holding their ports cannot fail `init`, as in
+`hil_flash.openocd_cmd_base`. Over `interface/stlink.cfg`, `interface/ti-icdi.cfg` or
+`target/wch-riscv.cfg`, `<location>` is `-c "adapter usb location <bus-port>"`, else
+empty: without it `jtag_libusb_open` opens every probe of that kind to read its serial,
+and blocks on a wedged one. Take the probe's bus-port from udev's record, never from the
+`serial` attribute, which is read under the device lock:
+
+```bash
+for d in /sys/bus/usb/devices/[0-9]*-*/; do
+  grep -qxF "E:ID_SERIAL_SHORT=<probe-sn>" "/run/udev/data/c$(cat $d/dev 2>/dev/null)" 2>/dev/null && basename $d
+done
+```
+
+Exactly one bus-port, else stop: udev records no serial with a byte outside 0x20-0x7f (an
+old ST-LINK/V2's raw one), and normalizes others (`usb_observe.udev_serial`);
+`hil_flash._probe_busport` matches those as openocd does.
 
 When the flasher args name `target/rp2350.cfg`, halt both cores first, as the
 harness's `reset_openocd` does: openocd's SMP reset leaves core1 running while core0
 resets, and an RCP fault there can leave core0 stalled in its NMI handler (`hil_flash.py`):
 
 ```bash
-openocd -c "adapter serial <probe-sn>" <flasher args> -c init -c "catch halt" \
+openocd -c "tcl_port disabled" -c "gdb_port disabled" -c "telnet_port disabled" \
+        -c "adapter serial <probe-sn>" <flasher args> -c init -c "catch halt" \
         -c "init; reset run; shutdown"
 ```
 
