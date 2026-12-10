@@ -69,8 +69,8 @@ always pass them (`--probe` / `adapter serial`).
   bench runs two J-Links, the flash step included. Never set a custom JLinkScript for RP2350 over J-Link. Write path
   untested there only because the flashed example doesn't poll the console
   (the ci row's debugprobe sweep validated RP2350 writes).
-- **ST-Link rows**: flashed by `STM32_Programmer_CLI`; RTT capture is a
-  separate openocd session (`interface/stlink.cfg` + the target cfg above),
+- **ST-Link rows**: flashed by openocd over `interface/stlink.cfg`; RTT capture
+  is a separate openocd session (`interface/stlink.cfg` + the target cfg above),
   attach without reset.
 
 ## Excluded (recorded so absence is never read as "works")
