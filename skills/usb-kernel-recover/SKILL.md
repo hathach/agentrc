@@ -151,10 +151,12 @@ openocd -c "tcl_port disabled" -c "gdb_port disabled" -c "telnet_port disabled" 
         -c "adapter serial <probe-sn>" <vid_pid> <location> <flasher args> -c "init; reset run; shutdown"
 ```
 
-`<vid_pid>` is `-c "adapter usb vid_pid <vid_pid>"` from the roster's `vid_pid` field, which
-`<flasher args>` never carries, else empty. Over `interface/cmsis-dap.cfg` only that pin
-makes the command convoy-safe; an openocd flasher with neither the pin nor a convoy-safe
-interface runs behind the shield (section 2). The gdb port binds in `init`; all three
+`<vid_pid>` is `-c "adapter usb vid_pid <ids>"`, `<ids>` verbatim from the recovery flasher's
+own `vid_pid` roster field (`0xVVVV 0xPPPP` pairs), which `<flasher args>` never carries, else
+empty. Over `interface/cmsis-dap.cfg` only that pin makes the command convoy-safe, and only on
+the bulk backend: the HID fallback a v1 probe or a failed bulk open takes enumerates every HID
+device, so a wedged HID DUT still needs the shield (section 2). An openocd flasher with neither
+the pin nor a convoy-safe interface runs behind the shield too. The gdb port binds in `init`; all three
 listeners are off, as in `hil_flash.openocd_cmd_base`.
 
 Over `interface/stlink.cfg`, `interface/ti-icdi.cfg` or
