@@ -94,6 +94,24 @@ class ShippedEspGroup(unittest.TestCase):
         self.assertNotIn('4ea4f48f6bc3ee11bbb9d00f9e1b1c54', hb.registry())
 
 
+# ci.lan's ST-LINK boards flash through openocd: STM32_Programmer_CLI 2.23.0 given one ST-LINK's
+# sn= drove another on a host with both a V2-1 and a V3 (hfp, 2026-12-10)
+STLINK_GROUP = {'004C00343137510F39383538': ('stm32h743nucleo', 'stm32h7x'),
+                '066FFF495087534867063844': ('stm32g0b1nucleo', 'stm32g0x'),
+                '0668FF575457657187061314': ('stm32u083nucleo', 'stm32u0x')}
+
+
+class ShippedStlinkGroup(unittest.TestCase):
+    def test_each_probe_flashes_its_board_through_openocd(self):
+        roster = {'boards': [{'name': f'b{i}', 'uid': f'U{i}', 'probe': p} for i, p in enumerate(STLINK_GROUP)]}
+        for entry, out in zip(roster['boards'], hb.resolve_roster(roster)['boards']):
+            name, target = STLINK_GROUP[entry['probe']]
+            with self.subTest(name):
+                self.assertEqual(hb.lock_name(entry), name)
+                self.assertEqual(out['flasher'], {'name': 'openocd', 'uid': entry['probe'],
+                                                  'args': f'-f interface/stlink.cfg -f target/{target}.cfg'})
+
+
 class Resolve(Base):
     def setUp(self):
         self.path = self.registry(REG)

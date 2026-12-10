@@ -159,13 +159,11 @@
     },
     "004C00343137510F39383538": {
       "name": "stm32h743nucleo",
-      "flasher": {"name": "stlink", "verify": true},
-      "flasher_recover": {"name": "openocd", "args": "-f interface/stlink.cfg -f target/stm32h7x.cfg", "note": "reset and reflash, demonstrated on ci.lan 2026-10-06 (hathach/tinyusb#4109)"}
+      "flasher": {"name": "openocd", "args": "-f interface/stlink.cfg -f target/stm32h7x.cfg"}
     },
     "066FFF495087534867063844": {
       "name": "stm32g0b1nucleo",
-      "flasher": {"name": "stlink", "verify": true},
-      "flasher_recover": {"name": "openocd", "args": "-f interface/stlink.cfg -f target/stm32g0x.cfg", "note": "reset and reflash, demonstrated on ci.lan 2026-10-06 (hathach/tinyusb#4109)"}
+      "flasher": {"name": "openocd", "args": "-f interface/stlink.cfg -f target/stm32g0x.cfg"}
     },
     "777632258": {
       "name": "stm32l476disco",
@@ -174,8 +172,7 @@
     },
     "0668FF575457657187061314": {
       "name": "stm32u083nucleo",
-      "flasher": {"name": "stlink"},
-      "flasher_recover": {"name": "openocd", "args": "-f interface/stlink.cfg -f target/stm32u0x.cfg", "note": "reset and reflash, demonstrated on ci.lan 2026-10-06 (hathach/tinyusb#4109)"}
+      "flasher": {"name": "openocd", "args": "-f interface/stlink.cfg -f target/stm32u0x.cfg"}
     },
     "A76D8F062C2A": {
       "name": "nanoch32v203",

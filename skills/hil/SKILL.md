@@ -307,6 +307,9 @@ recovery stay the contract's. Linux only.
   runs. openocd over stlink, ti-icdi or WCH-Link (`target/wch-riscv.cfg`)
   also gets its probe's `adapter usb location`, found from `uid`, so it opens
   no other probe of its kind; `adapter serial` still checks the one it opens.
+  `stlink` (STM32_Programmer_CLI) selects by `sn=` alone, which v2.23.0 got
+  wrong on a host with an ST-LINK/V2-1 and a V3 (given the V2-1's serial it
+  drove the V3; hfp, 2026-12-10), so rig ST-LINKs flash through openocd.
   A `uid` that matches no device or several raises `RuntimeError` before the
   tool runs. Every call takes an explicit `timeout`; `run=` injects the caller's
   runner, by default `scripts/hil_process.py`'s `run_cmd`. Every command is an
