@@ -132,9 +132,10 @@ sudo <skill dir>/scripts/usb_recover.sh unshield <busport> $$  # restore the rec
   it reads `product`, `serial` and `bNumInterfaces` of every USB device on the host
   (strace, 2026-09-21), and those are served under each device's lock.
 - **Not needed for a convoy-safe flasher**: openocd pinned with `vid_pid` or over
-  `interface/jlink.cfg`, and `STM32_Programmer_CLI`, skip a foreign device before
-  `libusb_open` and read no other device's locking attributes. The contract's
-  Recovery says which of the board's flashers is convoy-safe.
+  `interface/jlink.cfg`, `stlink.cfg` or `ti-icdi.cfg` (`hil_flash.convoy_safe`), and
+  `STM32_Programmer_CLI`, skip a foreign device before `libusb_open` and read no other
+  device's locking attributes. The contract's Recovery says which of the board's
+  flashers is convoy-safe.
 - The state dir is root-owned: `shield-status` without `sudo` cannot read it and says
   so, never "no shields".
 
@@ -157,7 +158,8 @@ openocd -c "adapter serial <probe-sn>" <flasher args> -c init -c "catch halt" \
         -c "init; reset run; shutdown"
 ```
 
-For stlink: `STM32_Programmer_CLI --connect port=swd sn=<probe-sn> --rst --go`.
+For an ST-LINK, the openocd command above with `-f interface/stlink.cfg`, never `STM32_Programmer_CLI
+sn=`, which can reset another ST-LINK's board (`hil` skill, Flashers).
 
 Any other runs only behind the shield (section 2), then unshield; for JLink:
 
