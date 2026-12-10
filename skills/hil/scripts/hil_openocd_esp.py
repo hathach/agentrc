@@ -119,7 +119,7 @@ USJ_VID_PID = ('303a', '1001')       # interface/esp_usb_jtag.cfg's `adapter usb
 # an app reusing Espressif's default 303a:1001 (TinyUSB's, Arduino's) reports its own product.
 USJ_PRODUCT = 'USB JTAG/serial debug unit'
 FTDI_BOARDS, FTDI_VID_PIDS = route_mod.FTDI_BOARDS, route_mod.FTDI_VID_PIDS
-FTDI_IDS_TEXT = route_mod.FTDI_IDS_TEXT
+USJ_SHARES_OTG_PHY = route_mod.USJ_SHARES_OTG_PHY
 
 CLEANUP_TIMEOUT = 30                 # seconds for the reviewed end: reset run, shutdown, exit
 # seconds from the call to resolving the USJ and starting the server. An empirical workaround, not a
@@ -155,80 +155,16 @@ def _admit_session(retains_lock):
 # board access here refuses while one is listed, whatever process, run dir or project asks. A
 # session is listed before its server is spawned (Session.start), so even a SIGKILL leaves it listed.
 PENDING_KIND = 'openocd-esp'
-_LEGACY_PORT = 'jtag-port_'
 
 
 def pending(serial: str):
     """hil_lock.PendingSessions of the probe with `serial`: usj-<serial>.openocd-esp-pending.json in
     BOARD_LOCK_DIR for a USJ (its MAC, hil_flash.USJ_SERIAL; ':' written '_', which a lock name
-    cannot hold), jtag-<serial>.openocd-esp-pending.json for an FTDI JTAG adapter, and one
-    ftdi-serialless record, a name no serial gives, for every port uid: `port:any` and
-    `port:<bus-port>` can name the same serial-less adapter, so neither may miss what the other
-    left. A serial whose record would be an earlier version's port record (_legacy_records) is
-    ValueError: a port uid's access moves that record's entries away."""
+    cannot hold), jtag-<serial>.openocd-esp-pending.json for an FTDI JTAG adapter."""
     if not isinstance(serial, str) or not hil_flash.UID_RE.fullmatch(serial):
         raise ValueError(f'probe serial {serial!r}: want letters, digits and _ . : + -')
-    if is_port_uid(serial):
-        return hil_lock.PendingSessions('ftdi-serialless', PENDING_KIND)
     kind = 'usj-' if hil_flash.USJ_SERIAL.fullmatch(serial) else 'jtag-'
-    name = kind + serial.replace(':', '_')
-    if name.startswith(_LEGACY_PORT) and usb_observe.BUSPORT_RE.fullmatch(name[len(_LEGACY_PORT):]):
-        raise ValueError(f'probe serial {serial!r}: its record {name} is the name an earlier version gave a port '
-                         "uid's record, whose entries a port uid's access moves away")
-    return hil_lock.PendingSessions(name, PENDING_KIND)
-
-
-def _probe_key(serial: str) -> str:
-    """The probe `serial` names, as pending() keys its record: one for every port uid."""
-    return PORT_ANY if is_port_uid(serial) else serial
-
-
-def _legacy_records(serial: str) -> list:
-    """The records an earlier version kept per port uid, jtag-port_<bus-port>, before ftdi-serialless
-    (pending): `port:<bus-port>`'s own, or for PORT_ANY, which may resolve to any port, every one in
-    BOARD_LOCK_DIR. OSError when that dir cannot be listed."""
-    if not is_port_uid(serial):
-        return []
-    if serial != PORT_ANY:
-        return [hil_lock.PendingSessions(_LEGACY_PORT + serial[len(PORT_UID):], PENDING_KIND)]
-    suffix = f'.{PENDING_KIND}{hil_lock.PENDING}'
-    try:
-        files = os.listdir(hil_lock.BOARD_LOCK_DIR)
-    except FileNotFoundError:
-        return []
-    ports = sorted(f[len(_LEGACY_PORT):-len(suffix)] for f in files
-                   if f.startswith(_LEGACY_PORT) and f.endswith(suffix))
-    return [hil_lock.PendingSessions(_LEGACY_PORT + p, PENDING_KIND) for p in ports
-            if usb_observe.BUSPORT_RE.fullmatch(p)]
-
-
-def _move_legacy(serial, record):
-    """None once every entry of port uid `serial`'s earlier records (_legacy_records) is listed in
-    `record` and gone from them, else (where, why) it stopped. An entry is listed in `record`
-    before it leaves the old one, so no read in between misses it."""
-    where = hil_lock.BOARD_LOCK_DIR
-    try:
-        for old in _legacy_records(serial):
-            where = str(old)
-            sessions = old.read()
-            if sessions is None:
-                return where, 'unparseable, or a malformed entry'
-            if sessions:
-                record.add(sessions)
-            for e in sessions:
-                old.withdraw(e['receipt'])
-    except (OSError, hil_lock.PendingRefused) as e:
-        return where, str(e)
-    return None
-
-
-def _legacy_refusal(serial, record) -> str:
-    """'' once _move_legacy has moved `serial`'s earlier records into `record`, else why not."""
-    if moved := _move_legacy(serial, record):
-        return (f"{moved[0]}, an earlier version's record, is unreadable or cannot be moved into {record} "
-                f'({moved[1]}): a session may still run on {serial}; {NEEDS_RECOVERY}, then '
-                f'`hil_openocd_esp.py pending --serial {serial} --note <recovery>`')
-    return ''
+    return hil_lock.PendingSessions(kind + serial.replace(':', '_'), PENDING_KIND)
 
 
 def _recheckable(receipt) -> bool:
@@ -303,7 +239,7 @@ _UNLISTED_LOCK = threading.Lock()
 def _list_unlisted(serial, record):
     """'' once what this process could not list under `serial` is listed, else why not."""
     with _UNLISTED_LOCK:
-        entries = list(_UNLISTED.get(_probe_key(serial), ()))
+        entries = list(_UNLISTED.get(serial, ()))
     if not entries:
         return ''
     try:
@@ -312,11 +248,11 @@ def _list_unlisted(serial, record):
         return (f'USJ {serial} has {len(entries)} operation(s) not proven ended that {record} could not list ({e}): '
                 + '; '.join(describe(x['receipt']) for x in entries[:3]) + f'; {NEEDS_RECOVERY}')
     with _UNLISTED_LOCK:
-        left = [x for x in _UNLISTED.get(_probe_key(serial), ()) if x not in entries]
+        left = [x for x in _UNLISTED.get(serial, ()) if x not in entries]
         if left:
-            _UNLISTED[_probe_key(serial)] = left
+            _UNLISTED[serial] = left
         else:
-            _UNLISTED.pop(_probe_key(serial), None)
+            _UNLISTED.pop(serial, None)
     return ''
 
 
@@ -325,10 +261,9 @@ def pending_refusal(serial: str) -> str:
     ('' when nothing is pending): a listed receipt not proven ended, one this process could not
     list (retried here first), or a record that cannot be read or cleared. A record whose every
     entry has since ended is cleared. Never raises for the record: a failure to read or clear it
-    is a refusal (a malformed serial stays ValueError). A port uid's earlier records are moved into
-    its record first (_move_legacy)."""
+    is a refusal (a malformed serial stays ValueError)."""
     record = pending(serial)
-    return _legacy_refusal(serial, record) or _list_unlisted(serial, record) or _judge(serial, record)[0]
+    return _list_unlisted(serial, record) or _judge(serial, record)[0]
 
 
 def _observed(receipt) -> tuple:
@@ -406,15 +341,12 @@ def pending_entries(serial: str) -> dict:
     rechecks, 'retained': session receipts, retained by session_state, 'unrecheckable': what
     nothing can recheck (an unreceipted, unrecognised or malformed entry, a state dir entry whose
     owner's marker is held, or {'unreadable':
-    <record>, 'error': why} for a record that cannot be read, or a port uid's earlier record that cannot
-    be moved, _move_legacy)}. Only entries not proven ended, this process's
+    <record>, 'error': why} for a record that cannot be read)}. Only entries not proven ended, this process's
     unlisted ones (latch) included; reads without clearing, and never raises for the record."""
     record = pending(serial)
     out = {'receipts': [], 'retained': [], 'unrecheckable': []}
-    if moved := _move_legacy(serial, record):
-        out['unrecheckable'].append({'unreadable': moved[0], 'error': moved[1]})
     with _UNLISTED_LOCK:
-        entries = list(_UNLISTED.get(_probe_key(serial), ()))
+        entries = list(_UNLISTED.get(serial, ()))
     try:
         sessions = record.read()
         error = 'unparseable, or a malformed entry'
@@ -470,7 +402,7 @@ def latch(serial, op, what):
         pending(serial).add(entries)
     except BaseException as e:
         with _UNLISTED_LOCK:
-            held = _UNLISTED.setdefault(_probe_key(serial), [])
+            held = _UNLISTED.setdefault(serial, [])
             held.extend(x for x in entries if x not in held)
         if getattr(e, 'operation', None) is None:
             e.operation = op
@@ -482,8 +414,7 @@ def pending_main(serial, note=None):
     """(rc, result) of the `pending` command: what the record of the USJ with `serial` lists and
     why access is refused, 0 when nothing is pending and 1 otherwise; with `note`, a separately
     reviewed recovery's, the record is cleared whatever it holds and logged with the note (a blank
-    note is refused, rc 1), and so is each earlier record of a port uid (_legacy_records), named in
-    `earlier`. The status is judged from one read of the record, once those are moved into it."""
+    note is refused, rc 1). The status is judged from one read of the record."""
     record = pending(serial)
     result = {'mode': 'pending', 'serial': serial, 'record': str(record)}
     if note is not None:
@@ -491,14 +422,11 @@ def pending_main(serial, note=None):
             return 1, dict(result, outcome='failed', error='--note is blank: name the reviewed recovery that '
                                                            'proved the listed operations ended')
         try:
-            earlier = [old.clear(lambda e: receipt_ended(e['receipt']), note=note)['mark']
-                       for old in _legacy_records(serial) if os.path.lexists(old.path)]
             cleared = record.clear(lambda e: receipt_ended(e['receipt']), note=note)
         except (OSError, hil_lock.PendingRefused) as e:
             return 1, dict(result, outcome='failed', error=str(e))
-        return 0, dict(result, outcome='cleared', sessions=cleared['sessions'], notEnded=cleared['notEnded'],
-                       **({'earlier': earlier} if earlier else {}))
-    if why := _legacy_refusal(serial, record) or _list_unlisted(serial, record):
+        return 0, dict(result, outcome='cleared', sessions=cleared['sessions'], notEnded=cleared['notEnded'])
+    if why := _list_unlisted(serial, record):
         try:
             judged = _judged(record)
         except OSError:
@@ -517,9 +445,9 @@ def admit(flasher: dict) -> tuple:
     if (flasher.get('name') or '') != 'openocd_esp':
         raise ValueError(f'not an openocd_esp flasher: {flasher.get("name")!r}')
     uid = flasher.get('uid')
-    if not isinstance(uid, str) or not hil_flash.UID_RE.fullmatch(uid):
-        raise ValueError(f'openocd_esp uid {uid!r}: want the USJ or FTDI serial, or port:<bus-port> or '
-                         f'{PORT_ANY} for a serial-less FTDI (letters, digits and _ . : + -)')
+    if not isinstance(uid, str) or not hil_flash.UID_RE.fullmatch(uid) or usb_observe.is_bus_port(uid):
+        raise ValueError(f'openocd_esp uid {uid!r}: want the USJ or FTDI serial (letters, digits and _ . : + -), '
+                         'never a bus-port')
     if 'vid_pid' in flasher:
         raise ValueError('openocd_esp takes no vid_pid: interface/esp_usb_jtag.cfg selects 303a:1001 and the '
                          'bus-port pins the device')
@@ -683,29 +611,10 @@ def _location(serial: str, busport: str, what: str = 'USJ') -> str:
     return busport
 
 
-def _usj_at(serial: str, busport: str) -> str:
-    """`busport` once the device there is 303a:1001 with `serial` within one enumeration."""
-    _location(serial, busport)
-    d = os.path.join(usb_observe.SYS_USB_DEVICES, busport)
-    ino = usb_observe.enumeration_id(d)
-    try:
-        ids = _attr(d, 'idVendor'), _attr(d, 'idProduct')
-    except OSError:
-        ids = None
-    # the device's own serial, never udev's record: that is keyed by bus and device number, not enumeration
-    sn = usb_observe.read_sysfs(os.path.join(d, 'serial')) if ids == USJ_VID_PID else None
-    if ino is None or ids != USJ_VID_PID or sn != serial or usb_observe.enumeration_id(d) != ino:
-        raise RuntimeError(f'USJ serial {serial}: no 303a:1001 with it at {busport} (found {ids}, serial {sn!r})')
-    return busport
-
-
-def usj_location(serial: str, busport: str | None = None) -> str:
+def usj_location(serial: str) -> str:
     """The bus-port of the one USJ with `serial`, for `adapter usb location`; RuntimeError when
     it is missing, ambiguous, unidentifiable or changes between two walks. No serial-only
-    fallback. With `busport` (a roster's port) only that port is checked: the device there must
-    be 303a:1001 with `serial` within one enumeration, whatever else is on the bus."""
-    if busport is not None:
-        return _usj_at(serial, busport)
+    fallback."""
     return _location(serial, _usj(serial)[0])
 
 
@@ -719,50 +628,21 @@ def usj_node(serial: str) -> str:
     return os.path.join(USBFS_ROOT, f'{bus:03d}', f'{dev:03d}')
 
 
-PORT_UID, PORT_ANY, is_port_uid = route_mod.PORT_UID, route_mod.PORT_ANY, route_mod.is_port_uid
-
-
-def _ftdi_port(uid: str) -> tuple:
-    """(busport, bus, dev, enumeration) once the device at `uid`'s bus-port, or PORT_ANY's, is an
-    FTDI JTAG adapter without a serial string, all read within one enumeration: an adapter with a
-    serial is named by it, never by its port."""
-    busport = _location(uid, route_mod.serialless_ftdi() if uid == PORT_ANY else uid[len(PORT_UID):], 'FTDI')
-    d = os.path.join(usb_observe.SYS_USB_DEVICES, busport)
-    ino = usb_observe.enumeration_id(d)
-    try:
-        ids = _attr(d, 'idVendor'), _attr(d, 'idProduct')
-        bus, dev = int(_attr(d, 'busnum')), int(_attr(d, 'devnum'))
-    except (OSError, ValueError):
-        ids = None
-    if ino is None or ids not in FTDI_VID_PIDS:
-        raise RuntimeError(f'FTDI {uid}: no {FTDI_IDS_TEXT} there (found {ids})')
-    no_serial = route_mod.no_serial_string(d)
-    if usb_observe.enumeration_id(d) != ino:
-        raise RuntimeError(f'FTDI {uid}: re-enumerated during resolution')
-    if not no_serial:
-        raise RuntimeError(f'FTDI {uid}: the adapter there may have a serial string; name it by that serial')
-    return busport, bus, dev, ino
-
-
-def _same_port_adapter(uid: str, port_id: tuple) -> bool:
-    try:
-        return _ftdi_port(uid) == port_id
-    except RuntimeError:
-        return False
-
-
 def _ftdi(uid: str) -> tuple:
-    """(busport, bus, dev) of the FTDI JTAG adapter (FTDI_VID_PIDS) `uid` names: by serial, the one
-    with it, as _usj finds a USJ (no serial-only fallback, any FTDI whose serial is unreadable
-    refuses); by bus-port (is_port_uid), the serial-less adapter at that port."""
-    if is_port_uid(uid):
-        return _ftdi_port(uid)[:3]
+    """(busport, bus, dev) of the one FTDI JTAG adapter (FTDI_VID_PIDS) with serial `uid`, as _usj
+    finds a USJ: no serial-only fallback, and any FTDI whose serial is unreadable refuses unless it has
+    no serial string at all."""
     return _stable(_ftdi_walk, uid, 'FTDI')
 
 
 def ftdi_location(uid: str) -> str:
     """The bus-port of the FTDI JTAG adapter `uid` names, for `adapter usb location`."""
     return _location(uid, _ftdi(uid)[0], 'FTDI')
+
+
+def adapter_location(uid: str, cfgs: list) -> str:
+    """The bus-port of an admitted route's adapter, by its cfgs: the FTDI adapter or the USJ `uid` names."""
+    return ftdi_location(uid) if route_mod.is_ftdi_route(cfgs) else usj_location(uid)
 
 
 def ftdi_node(uid: str) -> str:
@@ -800,17 +680,15 @@ def usj_tty(serial: str) -> str:
 
 
 def ftdi_tty(uid: str, ifnum: int) -> str:
-    """The serial device (ttyUSB) of interface `ifnum` of the FTDI bridge `uid` names, by serial or
-    by port (is_port_uid), found as usj_tty finds a USJ's: a multi-port bridge's console port. A
-    port uid is checked by its enumeration as well, a port number being reusable."""
+    """The serial device (ttyUSB) of interface `ifnum` of the FTDI bridge with serial `uid`, found as
+    usj_tty finds a USJ's: a multi-port bridge's console port."""
     if type(ifnum) is not int or ifnum < 0:
         raise RuntimeError(f'FTDI {uid}: want an interface number, got {ifnum!r}')
-    resolve = _ftdi_port if is_port_uid(uid) else _ftdi
-    found = resolve(uid)
+    found = _ftdi(uid)
     busport = found[0]
     tty = _one_tty(os.path.join(usb_observe.SYS_USB_DEVICES, f'{glob.escape(busport)}:1.{ifnum}', 'ttyUSB*'),
                    f'FTDI {uid} interface {ifnum}', f'FTDI {uid}')
-    if resolve(uid) != found:
+    if _ftdi(uid) != found:
         raise RuntimeError(f'FTDI {uid}: re-enumerated while its tty was resolved ({busport})')
     return tty
 
@@ -821,9 +699,7 @@ def server_argv(tool: dict, cfgs: list, location: str, serial: str, *, tcl_port:
     route with `adapter usb location` and `adapter serial` after the interface cfg (inside a
     board cfg, or before the target cfg) and `noinit`, so init runs only when asked over Tcl.
     Each cfg is named by its path in the verified scripts, never relative to a cwd."""
-    selectors = ['-c', f'adapter usb location {location}']
-    if not is_port_uid(serial):   # a serial-less adapter has none to match
-        selectors += ['-c', f'adapter serial {serial}']
+    selectors = ['-c', f'adapter usb location {location}', '-c', f'adapter serial {serial}']
     files = [os.path.join(tool['scripts'], cfg) for cfg in cfgs]
     route = ['-f', files[0], *selectors] + [x for f in files[1:] for x in ('-f', f)]
     return [tool['exe'], '-s', tool['scripts'], '-c', 'gdb port disabled', '-c', 'telnet port disabled',
@@ -1131,11 +1007,7 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
     tool = find_openocd(openocd)
     check_cfgs(chip, cfgs, tool['scripts'])
     time.sleep(max(0, t0 + BOOT_SETTLE - time.monotonic()))
-    port_id = _ftdi_port(flasher['uid']) if is_port_uid(flasher['uid']) else None
-    if port_id is not None:
-        location = port_id[0]
-    else:
-        location = ftdi_location(flasher['uid']) if route_mod.is_ftdi_route(cfgs) else usj_location(flasher['uid'])
+    location = adapter_location(flasher['uid'], cfgs)
     out = tempfile.mkdtemp(prefix='hil_openocd_esp_', dir=workdir)
     port, token = esp_session.free_ports(1)[0], secrets.token_hex(8)
     s = Session(server_argv(tool, cfgs, location, flasher['uid'], tcl_port=port, token=token,
@@ -1152,9 +1024,6 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
             # init runs once even when it fails (openocd.c:115-119): nothing may follow it
             raise _Stop(f'init failed: {answer}')
         try:
-            if port_id is not None and not _same_port_adapter(flasher['uid'], port_id):
-                # selected by location alone: the adapter init opened must be the one resolved
-                raise _Stop(f'FTDI {flasher["uid"]}: replaced between resolution and init', end=True)
             work(s)
         except _Stop as stop:
             if not stop.end:

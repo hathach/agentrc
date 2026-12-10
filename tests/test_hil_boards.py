@@ -191,6 +191,64 @@ class Resolve(Base):
         self.assertIn('y: flasher of probe E661', str(cm.exception))
 
 
+class Identity(Base):
+    """Every board is identified by serials: a bus-port, a serial-less flag or a "0" uid is refused."""
+
+    def setUp(self):
+        self.path = self.registry(REG)
+        self.bench = {'name': 'b', 'uid': 'C', 'flasher': {'name': 'openocd_esp', 'uid': 'FT1',
+                                                           'args': '-f board/esp32s3-ftdi.cfg'}}
+        self.registered = {'name': 'k', 'uid': 'K', 'probe': '000621000000'}
+
+    def refused(self, entry, why):
+        with self.subTest(entry), self.assertRaisesRegex(ValueError, why):
+            hb.resolve(entry, self.path)
+
+    def test_usb_port_and_no_serial_are_refused(self):
+        why = 'a board is identified by its serial, never a bus-port; drop '
+        for entry in (self.bench, self.registered):
+            self.refused({**entry, 'usb_port': '11-1.3'}, f'{entry["name"]}: usb_port: {why}usb_port')
+            for flag in (True, False):
+                self.refused({**entry, 'no_serial': flag}, f'no_serial: {why}no_serial')
+            self.refused({**entry, 'usb_port': '11-1.3', 'no_serial': True},
+                         f'usb_port, no_serial: {why}usb_port and no_serial')
+        self.refused({**self.bench, 'debug': {'openocd': '-f x.cfg', 'usb_port': '11-1.2'}},
+                     f'debug.usb_port: {why}debug.usb_port')
+
+    def test_an_empty_or_zero_uid_is_refused(self):
+        for uid in ('', ' ', None):
+            self.refused({**self.bench, 'uid': uid}, 'b: no uid')
+        self.refused({k: v for k, v in self.bench.items() if k != 'uid'}, 'b: no uid')
+        self.refused({**self.registered, 'uid': '0'}, 'k: uid "0" is no serial')
+
+    def test_a_uids_value_that_is_no_serial_is_refused(self):
+        for uids in ({'default': '0'}, {'default': ''}, {'default': ' '}, {'default': 7}, {'default': None}):
+            self.refused({**self.bench, 'uids': uids}, r'b: uids\.default .*want the serial that image reports')
+        self.refused({**self.bench, 'uids': ['C']}, 'b: uids .*want an object of image')
+        entry = {**self.bench, 'uids': {'hwcdc': 'C', 'default': 'D'}}
+        self.assertEqual(hb.resolve(entry, self.path), entry)
+
+    def test_a_bus_port_identity_is_refused(self):
+        why = 'is a bus-port, which moves: a board is identified by its serial'
+        for value in ('port:any', 'port:3-1.5', 'port:', '3-1.5', '21-1'):
+            self.refused({**self.bench, 'uid': value}, f"b: uid '{re.escape(value)}' {why}")
+            self.refused({**self.bench, 'uids': {'default': value}}, f'b: uids.default .*{why}')
+            self.refused({**self.bench, 'flasher': {**self.bench['flasher'], 'uid': value}}, f'b: flasher.uid .*{why}')
+            self.refused({**self.registered, 'probe': value}, f'k: probe .*{why}')
+            self.refused({**self.registered, 'debug': {'openocd': '-f x.cfg', 'uid': value}}, f'k: debug.uid .*{why}')
+
+    def test_every_list_and_lookup_refuses_them(self):
+        bad = {**self.registered, 'name': 'p', 'usb_port': '11-1.3'}
+        for key in ('boards', 'boards-skip'):
+            roster = {'boards': [self.bench], key: [bad]} if key != 'boards' else {'boards': [bad]}
+            with self.subTest(key), self.assertRaisesRegex(ValueError, 'p: usb_port: a board is identified'):
+                hb.resolve_roster(roster, self.path)
+        path = tmpdir(self) / 'r.json'
+        path.write_text(json.dumps({'boards': [self.bench], 'boards-skip': [bad]}))
+        with self.assertRaisesRegex(ValueError, 'p: usb_port: a board is identified'):
+            hb.board(str(path), 'p', parked=True, path=self.path)
+
+
 UDISK = {'vid_pid': 'abcd:1234', 'serial': '\u0409', 'is_msc': True, 'block_size': 512, 'block_count': 1966080,
          'msc_inquiry': 'General  UDisk            5.00'}
 CH340 = {'vid_pid': '1a86:7523', 'note': 'no serial read'}
@@ -340,7 +398,7 @@ class Debug(Base):
             hb.resolve_roster({'boards': [{'name': 'p', 'uid': 'P', 'probe': 'E663', 'debug': {}}]}, self.path)
 
     def test_without_a_registry_route_and_on_a_bench_board_the_rosters_stands(self):
-        esp = {'openocd': '-f board/esp32p4-builtin.cfg', 'tool': 'openocd-esp32', 'uid': 'M', 'usb_port': '1-1'}
+        esp = {'openocd': '-f board/esp32p4-builtin.cfg', 'tool': 'openocd-esp32', 'uid': 'M'}
         out, err = self.resolve({'name': 'k', 'uid': 'K', 'probe': '000621000000', 'debug': esp})
         self.assertEqual((out['debug'], err), (esp, ''))
         self.assertNotIn('debug', self.resolve({'name': 'k', 'uid': 'K', 'probe': '000621000000'})[0])
@@ -485,10 +543,10 @@ class Registry(Base):
                 self.refused(doc, why)
 
     def test_a_bus_port_is_no_probe_serial(self):
-        for key in ('port:any', 'port:21-1.3', 'port:'):
+        for key in ('port:any', 'port:21-1.3', 'port:', '21-1.3'):
             with self.subTest(key):
                 self.refused({'boards': {key: {'name': 'a', 'flasher': {'name': 'jlink'}}}},
-                             f'{key}: a bus-port is no probe serial')
+                             f'{re.escape(key)}: a bus-port is no probe serial .*a probe without a serial cannot join')
 
     def test_a_missing_registry_names_its_path(self):
         with self.assertRaisesRegex(ValueError, 'absent.json'):

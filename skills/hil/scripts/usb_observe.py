@@ -21,6 +21,13 @@ SYSFS_READ_GRACE = 2.0        # default bound on one attribute read; see read_sy
 
 # a device's bus-port as sysfs names it (5-3.4); `$` still lets .match() accept one trailing newline
 BUSPORT_RE = re.compile(r'^[0-9]+-[0-9]+(\.[0-9]+)*$')
+
+
+def is_bus_port(value) -> bool:
+    """Whether `value` names a device by where it is plugged (a `port:` uid or a bus-port), which moves."""
+    return isinstance(value, str) and (value.startswith('port:') or bool(BUSPORT_RE.fullmatch(value)))
+
+
 # openocd's `adapter usb location`: adapter.c:324-331 warns about one of 16 characters and truncates a longer one
 USB_LOCATION_MAX = 15
 

@@ -256,8 +256,9 @@ that its recovery is a separate dispatch.
 
 Each shared-farm board is wired to one probe, so how it is flashed is a farm fact, kept once
 for every project in `boards.json` beside this page and keyed by that probe's serial
-(never a bus-port, which moves: a board whose probe has no serial keeps its flasher and
-`dev_attached` in its roster):
+(never a bus-port, which moves: every board is identified by its probe serial, and a probe
+without a serial cannot join; `hil_boards.py` refuses a roster's `usb_port`, `no_serial`, a
+`uid` of "0" and any `port:` or bus-port identity):
 its `flasher` (without `uid`: the key is it) and optional `flasher_recover` (the
 shapes below) and a `name`, the board's lock name on every host (Board locks): unique,
 a plain file name, and renamed only with a migration of the locks and records that
@@ -372,21 +373,11 @@ recovery stay the contract's. Linux only.
   `openocd` on PATH. `uid` is the USJ serial; `args` is
   `-f board/<chip>-builtin.cfg` or `-f interface/esp_usb_jtag.cfg -f
   target/<chip>.cfg` and nothing else. Its FTDI JTAG route (`is_ftdi`) takes one
-  board cfg of `FTDI_BOARDS` instead (`-f board/esp32s3-ftdi.cfg`, an ESP-Prog;
-  `-f board/esp32s2-kaluga-1.cfg`), `uid` the FTDI adapter's serial, pinned by
-  bus-port as a USJ is (`ftdi_location`); an adapter with no serial string
-  (iSerialNumber 0, as on the Kaluga, whose FT2232 has no EEPROM fitted) is
-  named `port:<bus-port>` instead (`is_port_uid`), for fixed wiring only, or
-  `port:any`, the host's only serial-less FTDI wherever it is plugged (none,
-  several or one that cannot be ruled out refuses): that port must hold a
-  serial-less FTDI, the session gets no `adapter serial`, and
-  it programs nothing if the adapter re-enumerated by init (its cleanup still
-  resets whatever target answers there). Such an adapter never blocks a lookup
-  by serial, and a port uid is never a registry key (Board registry). Its
-  probe-busy node is the adapter's (`ftdi_node`) and its pending
-  record `jtag-<uid>`, `ftdi-serialless` for a port uid (an earlier version's
-  `jtag-port_<bus-port>` records are moved into it first; `port:any` takes
-  every one, so a serial `port_<bus-port>` is refused). Both routes are
+  board cfg of `FTDI_BOARDS` instead (`-f board/esp32s3-ftdi.cfg`, an ESP-Prog),
+  `uid` the FTDI adapter's serial, pinned by bus-port as a USJ is
+  (`ftdi_location`). An adapter with no serial string (iSerialNumber 0) cannot
+  be named, and never blocks a lookup by serial. Its probe-busy node is the
+  adapter's (`ftdi_node`) and its pending record `jtag-<uid>`. Both routes are
   convoy-safe: openocd-esp32 opens only the FTDI ids, or every 303a:1001 on a
   USJ route's revive, and usbtest, whose testusb ioctl is what wedges a node,
   binds neither. A USJ route's caller

@@ -70,20 +70,24 @@ retries, recovery) apply unchanged; these scripts load its `hil_*` scripts throu
 - **Core TinyUSB** (informational): each build row's `coreTinyUSB` lists, per copy of the TinyUSB an ESP32 core
   bundles (`include/arduino_tinyusb`), the headers the build's `.d` files took from it, its `tusb_option.h` version
   and the lib-builder's `versions.txt` `tinyusb:` ref (null when unreadable). Nothing admits or refuses on it.
-- **DUT identity**: the roster `uid` is the DUT's USB serial; `usb_port` additionally pins its bus port. `no_serial`
-  (with `usb_port`) is for firmware that reports no serial (ESP32 under Arduino): the serial-less device at that port.
-  `hil_test.py commission` finds and confirms either under the restoration sketch.
-- **Identity per USB stack**: an ESP32-S3's TinyUSB and USB-Serial/JTAG share one PHY and bus port but report
-  different serials, so a roster `uids` (`{"<USBMode option>": "<serial>"}`, distinct serials, `uid` among them, no
-  `no_serial`) gives each; admission picks the one a sketch's recorded FQBN `USBMode` names and refuses an image it
-  names none for. Without `uids`, `uid` identifies only images built with the rig FQBN's `USBMode`; another is
-  refused. Each serial is the one observed on the board under that image, never derived from another. An
-  `openocd-esp32` debug route on the DUT's own `usb_port` needs a `uids` entry naming its `debug.uid`, and `gdb`
-  refuses a sketch whose image enumerates as another; a route on a port of its own (the P4's) runs under any image.
+- **DUT identity**: the roster `uid` is the DUT's USB serial, at whatever bus port it enumerates; a roster names no
+  port. Two devices carrying it leave no DUT: a flash, check or commission refuses them. `hil_test.py commission`
+  finds the serial under the restoration sketch and exits 0 only when it matches the roster's (`matchesRoster`).
+- **Identity per USB stack**: an ESP32-S3's TinyUSB and USB-Serial/JTAG share one PHY but report different serials,
+  so a roster `uids` (`{"<USBMode option>": "<serial>"}`, distinct serials, `uid` among them) gives each; admission
+  picks the one a sketch's recorded FQBN `USBMode` names and refuses an image it names none for. Without `uids`,
+  `uid` identifies only images built with the rig FQBN's `USBMode`; another is refused. Each serial is the one
+  observed on the board under that image, never derived from another.
+- **ESP debug route**: `debug.tool` `openocd-esp32` takes a `debug.openocd` the `openocd_esp` provider admits for the
+  board's chip: `-f board/<chip>-builtin.cfg` or `-f interface/esp_usb_jtag.cfg -f target/<chip>.cfg` (the chip's
+  USB-Serial/JTAG, `debug.uid` its MAC serial) or one of the chip's FTDI board cfgs (`debug.uid` the adapter's
+  serial), no `vid_pid`; `gdb` resolves the adapter's location from that serial at launch. A USB-Serial/JTAG route
+  on a chip whose USJ shares the OTG's PHY (the S3) needs a `uids` entry naming its `debug.uid`, and `gdb` refuses a
+  sketch whose image enumerates as another; an FTDI route or a USJ on a PHY of its own (the P4's) runs under any image.
 - **Probe detach**: before a flash or console reset through an openocd flasher whose args name `target/rp2040.cfg`
   or `target/rp2350.cfg`, the engine clears the USB pull-up so the host sees the new image enumerate. A console
-  reset, with no record's VID:PID and no roster `usb_port`, waits only on the ports carrying the DUT's serial before
-  the detach; a DUT found at none fails the reset without issuing the probe detach or reset.
+  reset, with no record's VID:PID, waits only on the ports carrying the DUT's serial before the detach; a DUT found
+  at none fails the reset without issuing the probe detach or reset.
 - **ESP flashers**: a board with an ESP chip profile flashes the record's flash_args images through `esptool` (a
   USB-UART bridge) or `openocd_esp` (the `hil` skill's provider: the chip's USB-Serial/JTAG or an FTDI JTAG adapter,
   named by its serial). An `openocd_esp` flash proves with `esptool merge-bin` that openocd writes what esptool would,
@@ -95,7 +99,7 @@ retries, recovery) apply unchanged; these scripts load its `hil_*` scripts throu
   it once they do. Such a board has no console route. A USJ flasher on the DUT's own PHY (an ESP32-S3's, or a serial the
   roster's `uid`/`uids` names) reaches the board only while its image keeps that stack: admission refuses a record with
   a sketch that enumerates as another serial, naming the `USBMode` it needs, since that image would take the PHY and
-  leave no route for the next flash or the restore; an FTDI adapter or a USJ on a port of its own (the P4's) flashes any
+  leave no route for the next flash or the restore; an FTDI adapter or a USJ on a PHY of its own (the P4's) flashes any
   image.
 - **Locks**: every library's harness takes the same physical board lock (`/tmp/tinyusb-hil-locks/<name>.lock`, the
   `hil` skill), so two libraries, and tinyusb or tinyuf2, exclude each other on a shared board. A run's or
