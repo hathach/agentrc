@@ -148,11 +148,16 @@ from agentrc's board registry, `hil` skill) and the probe serial. A convoy-safe 
 
 ```bash
 openocd -c "tcl_port disabled" -c "gdb_port disabled" -c "telnet_port disabled" \
-        -c "adapter serial <probe-sn>" <location> <flasher args> -c "init; reset run; shutdown"
+        -c "adapter serial <probe-sn>" <vid_pid> <location> <flasher args> -c "init; reset run; shutdown"
 ```
 
-The listeners are off so another openocd holding their ports cannot fail `init`, as in
-`hil_flash.openocd_cmd_base`. Over `interface/stlink.cfg`, `interface/ti-icdi.cfg` or
+`<vid_pid>` is `-c "adapter usb vid_pid <vid_pid>"` from the roster's `vid_pid` field, which
+`<flasher args>` never carries, else empty. Over `interface/cmsis-dap.cfg` only that pin
+makes the command convoy-safe; an openocd flasher with neither the pin nor a convoy-safe
+interface runs behind the shield (section 2). The gdb port binds in `init`; all three
+listeners are off, as in `hil_flash.openocd_cmd_base`.
+
+Over `interface/stlink.cfg`, `interface/ti-icdi.cfg` or
 `target/wch-riscv.cfg`, `<location>` is `-c "adapter usb location <bus-port>"`, else
 empty: without it `jtag_libusb_open` opens every probe of that kind to read its serial,
 and blocks on a wedged one. Take the probe's bus-port from udev's record, never from the
@@ -164,9 +169,10 @@ for d in /sys/bus/usb/devices/[0-9]*-*/; do
 done
 ```
 
-Exactly one bus-port, else stop: udev records no serial with a byte outside 0x20-0x7f (an
-old ST-LINK/V2's raw one), and normalizes others (`usb_observe.udev_serial`);
-`hil_flash._probe_busport` matches those as openocd does.
+Exactly one bus-port of at most 15 characters, else stop: a longer one does not fit
+`adapter usb location` (`usb_observe.usb_location_ok`); udev records no serial with a
+byte outside 0x20-0x7f (an old ST-LINK/V2's raw one), and normalizes others
+(`usb_observe.udev_serial`); `hil_flash._probe_busport` matches those as openocd does.
 
 When the flasher args name `target/rp2350.cfg`, halt both cores first, as the
 harness's `reset_openocd` does: openocd's SMP reset leaves core1 running while core0
@@ -174,7 +180,7 @@ resets, and an RCP fault there can leave core0 stalled in its NMI handler (`hil_
 
 ```bash
 openocd -c "tcl_port disabled" -c "gdb_port disabled" -c "telnet_port disabled" \
-        -c "adapter serial <probe-sn>" <flasher args> -c init -c "catch halt" \
+        -c "adapter serial <probe-sn>" <vid_pid> <flasher args> -c init -c "catch halt" \
         -c "init; reset run; shutdown"
 ```
 
