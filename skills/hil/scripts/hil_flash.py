@@ -587,7 +587,8 @@ def _halt_first(flasher: dict) -> list:
 # `verify` is on by default, opted out per board with "verify": false. ch32v103r and
 # ch582m opt out: a raw dump_image of their flash is not the image just written (~85% of
 # bytes differ, the same at 0x0 and 0x08000000, shifting with halt vs reset halt, and
-# abstract memory reads fail), so verify_image always fails there.
+# abstract memory reads fail), so verify_image always fails there. ch569 opts out too: verify
+# fails on a checksum mismatch although the image written runs (hydrausb3_v1, htpc, 2026-12-11).
 # ch32v203 and ch32v307 read back byte-exact and verify, and catch a one-byte negative
 # control, over progbuf and abstract alike (ci.lan, 2026-09-21). Do NOT drop verify
 # fleet-wide -- without it a partial or corrupt write exits 0 and the tests run bad firmware.
