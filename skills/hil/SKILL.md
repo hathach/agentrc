@@ -478,12 +478,17 @@ recovery stay the contract's. Linux only.
   receipt's, no pidfd is available, init failed or is unproven (that board
   needs a separately reviewed recovery), or the last command sent is not known
   to have run. A server whose owner left before init (init never sent, nothing
-  submitted) gets `shutdown` alone, once it proves no command ran. Init puts
-  only the owner's own Tcl connection in exec mode, so on an orphan `reset run`
-  is refused before 'init' and touches nothing: `end` then shuts the server
-  down alone, leaves the target as the session left it (`targetReset: false`)
-  and exits 0. Exit 0 closes the receipt with the results and keeps it, and a
-  rerun on it exits 0 again; either withdraws its entry from the probe's pending
+  submitted) gets `shutdown` alone, once it proves no command ran. An
+  initialised FTDI session whose adapter is proven disconnected (every usbfs
+  file the server holds polls POLLHUP: `adapter_gone`) gets `shutdown` alone
+  too, the target left as the session left it (`targetReset: false`); the
+  session itself does the same after a failed `reset run`. Any other
+  initialised orphan gets `reset run`, which openocd refuses before 'init' on
+  `end`'s own connection, so it fails with the receipt open: a server that may
+  still reach its target is never shut down without the reviewed reset, and
+  that board needs a separately reviewed recovery. Exit 0 closes the receipt
+  with the results and keeps it, and a rerun on it exits 0 again; either
+  withdraws its entry from the probe's pending
   record (`withdrawn`, with `withdrawError` when it could not: a receipt from
   before receipts named their serial, or a record that cannot change);
   anything else (refusal, failure, timeout,

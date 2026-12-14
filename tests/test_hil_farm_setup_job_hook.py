@@ -125,6 +125,24 @@ class JobHook(unittest.TestCase):
         self.assertEqual(self.run_hook('complete')[0], 0)
         self.assertEqual(self.marker(), '70-1-hil-tinyusb')
 
+    def test_one_boards_open_cleanup_without_a_live_process_refuses_no_job(self):
+        """ci.lan 2026-12-13: only a live survivor holds the farm. A board's pending session record and open cleanup
+        failure (its server since ended) hold that board through hil_lock, not every job, and keep its receipt."""
+        receipt = self.tmp / 'tmp' / 'tinyusb-hil-openocd-esp-1001' / 'hil_openocd_esp_x' / 'receipt.json'
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text('{}')
+        locks = self.tmp / 'locks'
+        (locks / 'jtag-86666369.openocd-esp-pending.json').write_text(json.dumps({'sessions': [{'receipt': str(receipt)}]}))
+        (locks / 'metro_s3.cleanup.jsonl').write_text(json.dumps({'event': 'failed', 'id': '702447f1429348cd',
+                                                                  'retained': [str(receipt)]}) + '\n')
+        (locks / 'metro_s3.cleanup.jsonl.mutex').write_text('')
+        rc, err = self.run_hook('start')
+        self.assertEqual(rc, 0)
+        self.assertNotIn('held', err)
+        self.assertIn(f'kept {receipt.parent.parent}', err)
+        self.assertEqual(self.marker(), '77-1-hil-tinyusb')
+        self.assertTrue(receipt.exists(), 'kept for its end and the failure')
+
     def test_a_leftover_process_holds_root_owned_and_orphaned_ones_included(self):
         for left in ({900: 1}, {900: 130}, {900: 1, 901: 900}):
             with self.subTest(left=left):
