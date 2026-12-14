@@ -1631,7 +1631,7 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
     with `session['romRewrite']`: the first session's dir and failure and the child's write results.
     The child runs with the esptool, baud, reap grace and verbosity of `security`'s read (its `rom`).
     The three share one session's bound, BOOT_SETTLE plus `timeout`, beside each one's cleanup
-    allowance; with none left before a step, the first session's Operation is returned, carrying
+    allowance and the admission _run does before its timeout starts; with none left before a step, the first session's Operation is returned, carrying
     `romRewrite` with `unverified` when the rewrite ran. A rewrite that fails raises as
     read_security does.
 
