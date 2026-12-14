@@ -2,6 +2,7 @@
 tinyuf2's .claude/skills/hil-contract/scripts/esp_session.py (ce6db76) with its tests (test_hil.py EspSession):
 its dispatch, arguments, guards, reset order and JSON/exit contract, run as a real child over a stub esptool
 package. Stubs prove the plumbing only: the ROM loader and the chip's answers are proven only on the rig."""
+import hashlib
 import json
 import os
 import subprocess
@@ -19,8 +20,9 @@ T = 30   # a bound no test here should reach
 STUB_ESPTOOL = {
     'esptool/__init__.py': "__version__ = '5.3.1'\n",
     'esptool/cmds.py': textwrap.dedent('''
-        import json, os
+        import hashlib, json, os
         LOG = os.environ['STUB_LOG']
+        FLASH = {}
         def log(*a):
             open(LOG, 'a').write(json.dumps(a) + '\\n')
         class Port:
@@ -32,7 +34,9 @@ STUB_ESPTOOL = {
             def read_flash(self, addr, size):
                 if os.environ.get('STUB_FAIL_READ'): raise IOError('timed out')
                 return bytes([addr & 0xff]) * size
-            def flash_md5sum(self, addr, size): return f'md5-{addr:x}-{size:x}'
+            def flash_md5sum(self, addr, size):
+                if addr in FLASH: return hashlib.md5(FLASH[addr][:size]).hexdigest()
+                return f'md5-{addr:x}-{size:x}'
             IS_STUB = bool(os.environ.get('STUB_IS_STUB'))
             SEC = json.loads(os.environ.get('STUB_SECURITY', '[0, 0, 0, 0]'))   # flags, flash_crypt_cnt, eFuse FE, eFuse SB
             def get_security_info(self, cache=True):
@@ -46,6 +50,10 @@ STUB_ESPTOOL = {
         def run_stub(esp): log('stub'); return esp
         def attach_flash(esp): log('attach')
         def reset_chip(esp, mode): log('reset', mode)
+        def write_flash(esp, addr_data, **kw):
+            for addr, data in addr_data:
+                log('write', addr, len(data), kw)
+                FLASH[addr] = b'X' + data[1:] if os.environ.get('STUB_CORRUPT') else data
     '''),
 }
 
@@ -90,11 +98,38 @@ class EsptoolSession(unittest.TestCase):
         self.assertEqual(calls[2], ['baud', 921600])
         self.assertEqual(calls[-2], ['reset', 'hard-reset'])
 
-    def test_a_write_is_refused(self):
-        code, out, calls = self.session([{'op': 'write', 'addr': 0x8000, 'file': str(self.tmp / 'seg.bin')}])
-        self.assertEqual((code, out['ok'], out['results']), (1, False, []))
-        self.assertIn("unknown op 'write'", out['error'])
-        self.assertEqual(calls[-1], ['close'])
+    def test_a_write_keeps_the_header_and_checks_the_md5_after_a_security_read_finds_both_off(self):
+        seg = self.tmp / 'seg.bin'
+        seg.write_bytes(b'\xe9' + os.urandom(999))
+        code, out, calls = self.session([{'op': 'security'}, {'op': 'write', 'addr': 0x10000, 'file': str(seg)}])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out['results'][1], {'op': 'write', 'size': 1000,
+                                             'md5': hashlib.md5(seg.read_bytes()).hexdigest()})
+        self.assertIn(['write', 0x10000, 1000, {'flash_freq': 'keep', 'flash_mode': 'keep', 'flash_size': 'keep'}],
+                      calls)
+        self.assertEqual(calls[-2], ['reset', 'hard-reset'])
+
+    def test_a_write_is_refused_without_a_security_read_that_finds_both_off(self):
+        seg = self.tmp / 'seg.bin'
+        seg.write_bytes(b'\x01' * 16)
+        write = {'op': 'write', 'addr': 0x8000, 'file': str(seg)}
+        for ops, env in (([write], {}), ([{'op': 'security'}, write], {'STUB_SECURITY': '[1, 0, 0, 0]'}),
+                         ([{'op': 'security'}, write], {'STUB_SECURITY': '[0, 0, 1, 0]'})):
+            with self.subTest(ops=ops, env=env):
+                code, out, calls = self.session(ops, **env)
+                self.assertEqual((code, out['ok']), (1, False))
+                self.assertIn('flash encryption and secure boot off', out['error'])
+                self.assertNotIn('write', [c[0] for c in calls])
+                self.assertNotIn('reset', [c[0] for c in calls])
+                self.assertEqual(calls[-1], ['close'])
+
+    def test_a_write_whose_md5_differs_fails_without_a_reset(self):
+        seg = self.tmp / 'seg.bin'
+        seg.write_bytes(b'\x01' * 16)
+        code, out, calls = self.session([{'op': 'security'}, {'op': 'write', 'addr': 0x8000, 'file': str(seg)}],
+                                        STUB_CORRUPT='1')
+        self.assertEqual((code, [r['op'] for r in out['results']]), (1, ['security']))
+        self.assertIn('differs', out['error'])
         self.assertNotIn('reset', [c[0] for c in calls])
 
     def test_no_reset_leaves_the_chip_alone(self):

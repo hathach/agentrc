@@ -5,15 +5,17 @@ besides the esptool it drives, whose version the result line reports.
 
   esptool_session.py --port DEV --chip CHIP --baud N --after hard-reset|no-reset OPS.json
 
-OPS.json is a list of {"op": "read", "addr", "size", "file"} and {"op": "md5", "addr", "size"}: no write, which
-is the provider's flash. A {"op": "security"} first reads the chip's flash encryption and secure boot state on the
-ROM loader, before the stub runs.
+OPS.json is a list of {"op": "read", "addr", "size", "file"}, {"op": "md5", "addr", "size"} and {"op": "write",
+"addr", "file"}. A {"op": "security"} first reads the chip's flash encryption and secure boot state on the ROM loader,
+before the stub runs; a write is refused unless that read found both off. A write keeps the image header as given
+(flash mode, frequency and size `keep`) and compares the flash's MD5 with the file's.
 The last stdout line is JSON: {"ok": true, "esptool", "results": [...]} or {"ok": false, "esptool", "error",
 "results"}, the results of the ops that completed and `esptool` null when it could not be imported; exit 0 or 1
 with it.
 """
 
 import argparse
+import hashlib
 import json
 import sys
 
@@ -50,7 +52,23 @@ def run(esp, op):
         return {'size': len(data)}
     if kind == 'md5':
         return {'md5': esp.flash_md5sum(op['addr'], op['size'])}
+    if kind == 'write':
+        from esptool import cmds
+        with open(op['file'], 'rb') as f:
+            data = f.read()
+        cmds.write_flash(esp, [(op['addr'], data)], flash_freq='keep', flash_mode='keep', flash_size='keep')
+        md5 = esp.flash_md5sum(op['addr'], len(data))
+        if md5 != hashlib.md5(data).hexdigest():
+            raise RuntimeError(f'flash MD5 {md5} at 0x{op["addr"]:x} differs from {op["file"]}\'s')
+        return {'size': len(data), 'md5': md5}
     raise ValueError(f'unknown op {kind!r}')
+
+
+def writable(sec) -> bool:
+    """Did the security read find flash encryption and secure boot off on both sources? A plaintext write to a chip
+    with either on would not boot."""
+    return sec is not None and all(sec[src][key] == 'off' for src in ('rom', 'efuse')
+                                   for key in ('flashEncryption', 'secureBoot'))
 
 
 def main():
@@ -72,9 +90,13 @@ def main():
         esp = cmds.detect_chip(args.port, connect_mode='default-reset')
         if esp.CHIP_NAME.lower().replace('-', '') != args.chip:
             raise RuntimeError(f'the port reaches a {esp.CHIP_NAME}, not an {args.chip}')
+        sec = None
         if ops and ops[0]['op'] == 'security':
-            results.append(dict(security(esp), op='security'))
+            sec = security(esp)
+            results.append(dict(sec, op='security'))
             ops = ops[1:]
+        if any(op['op'] == 'write' for op in ops) and not writable(sec):
+            raise RuntimeError('a write needs a security op first that reads flash encryption and secure boot off')
         esp = cmds.run_stub(esp)
         esp.change_baud(args.baud)
         cmds.attach_flash(esp)

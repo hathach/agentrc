@@ -390,7 +390,11 @@ recovery stay the contract's. Linux only.
   `sha256`), verifies each and reads every one back;
   `segments_from_flash_args(build_dir, chip, timeout=)` gives them from an
   ESP-IDF build's `flash_args`, refusing a build openocd would not write as
-  esptool does.
+  esptool does. A USJ flash whose probe fails as `stub_cannot_map` says (the
+  flasher stub faults reading the flash map of an image the bootloader did not
+  boot) rewrites the segments on the ROM loader through `esptool_session.py`,
+  whose security read must find both off first, then flashes again; the
+  Operation is the second session's, with `session['romRewrite']`.
   A USJ flash also requires `security`, the Operation `read_security(serial,
   chip=, workdir=, timeout=, retains_lock=True)` returns: its child proven
   ended (cleanup `done`) and its evidence, `{"flashEncryption": "off",

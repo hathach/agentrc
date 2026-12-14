@@ -1388,14 +1388,22 @@ def read_security(serial: str, *, chip: str, workdir, timeout, retains_lock=Fals
     serial's pending record lists an operation not proven ended (pending_refusal). SIGINT and
     SIGTERM reach the child's run but are held from its end until what it left is listed
     (hil_process.InterruptHold), then delivered: an interrupt never unwinds past an unlisted child."""
-    _admit_session(retains_lock)
-    _security_chip(chip)
     ops = list(ops)
     if not all(isinstance(o, dict) and o.get('op') in ('read', 'md5') for o in ops):
         raise ValueError(f'ops {ops!r:.200}: only esptool_session read and md5 ops follow the security read')
+    return _rom_session(serial, chip=chip, workdir=workdir, timeout=timeout, retains_lock=retains_lock,
+                        esptool=esptool, run=run, baud=baud, ops=ops, reap_grace=reap_grace, verbose=verbose,
+                        quiet=quiet, what='read_security')
+
+
+def _rom_session(serial, *, chip, workdir, timeout, retains_lock, esptool, run, baud, ops, reap_grace, verbose,
+                 quiet, what):
+    """read_security's child, its security read followed by `ops`, any esptool_session op."""
+    _admit_session(retains_lock)
+    _security_chip(chip)
     _refuse_pending(serial)
     tty, python = usj_tty(serial), hil_flash.tool_python(esptool)
-    what = f'read_security on {tty}'
+    what = f'{what} on {tty}'
     ahead = marker = None
     hold, op = hil_process.InterruptHold(), None
     try:
@@ -1613,6 +1621,13 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
     (_program) and `readBack` (file, length, match, firstMismatch). Refusals raise ValueError
     or RuntimeError before anything starts.
 
+    A USJ session that stub_cannot_map is followed by a ROM-loader rewrite of the admitted bytes: one
+    esptool_session child as read_security runs it, which reads the security state again, writes each
+    segment only once that read finds both off, checks its MD5 and hard-resets the chip into the new
+    image, then by a second session, which programs and reads back as above and returns its Operation
+    with `session['romRewrite']`: the first session's dir and failure and the child's write results.
+    Each of the three runs within `timeout`. A rewrite that fails raises as read_security does.
+
     An FTDI route (is_ftdi) takes no `security`: its ROM loader is out of reach, so the session
     reads EFUSE_RD_REPEAT_DATA1/2 over JTAG after its `reset init` (_read_security_jtag) and
     writes nothing unless admit_security admits that evidence, recorded as `session['security']`."""
@@ -1629,6 +1644,39 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
                              f'Operation of the flashed USJ {flasher.get("uid")!r}')
         security = admit_read(security)
     admitted = admit_segments(segments)
+    first = _flash_session(flasher, admitted, chip, ftdi, security, workdir=workdir, timeout=timeout, openocd=openocd)
+    if ftdi or not stub_cannot_map(first):
+        return first
+    # the image the bootloader cannot map stays out of openocd's reach: rewrite it on the ROM loader, whose
+    # hard reset boots it, then program and read it back as any flash
+    rescue = _rom_session(flasher['uid'], chip=chip, workdir=workdir, timeout=timeout, retains_lock=True,
+                          esptool='esptool', run=None, baud=ESP_BAUD, reap_grace=None, verbose=False, quiet=True,
+                          ops=[{'op': 'write', 'addr': rec['offset'], 'file': rec['copy']} for rec in first.segments],
+                          what='ROM rewrite')
+    return _flash_session(flasher, admitted, chip, ftdi, admit_read(rescue), workdir=workdir, timeout=timeout,
+                          openocd=openocd, rom_rewrite={'session': first.session['dir'],
+                                                        'failure': first.session['failure'],
+                                                        'writes': list(rescue.results)})
+
+
+# flash_algorithm's log of a flasher stub that faulted in cmd_flash_map_get (esp_flash.c esp_algo_flash_mapping)
+_STUB_MAP_FAULT = re.compile(r'Failed to get flash maps: \(0x[0-9A-Fa-f]+\) Exception happened during stub execution')
+
+
+def stub_cannot_map(op) -> bool:
+    """Did the session end, having written nothing, because the flasher stub faulted reading the flash map at
+    `flash probe 0`? On the ESP32-P4 (v1.0, openocd-esp32 20260703) it does whenever the bootloader did not map a
+    valid app before the session's `reset init`: an image an interrupted write left, or a chip left in its ROM
+    loader. Every openocd_esp flash then fails the same way until another route writes a bootable image."""
+    if op.returncode != 1 or op.cleanup != 'done':
+        return False
+    probe = next((st for st in op.steps if st['cmd'] == 'flash probe 0'), None)
+    return probe is not None and probe['outcome'] == 'error' and any(map(_STUB_MAP_FAULT.search, probe['log']))
+
+
+def _flash_session(flasher, admitted, chip, ftdi, security, *, workdir, timeout, openocd, rom_rewrite=None):
+    """One flash_openocd_esp session on records of its own, so a second attempt leaves the first's as they were."""
+    admitted = [(dict(rec), data) for rec, data in admitted]
     records = [rec for rec, _ in admitted]
 
     def work(s):
@@ -1674,7 +1722,8 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
             if diff is not None:
                 raise _Stop(f"read-back of {rec['file']} at 0x{rec['offset']:x} differs at +0x{diff:x}", end=True)
 
-    return _latched(flasher, work, workdir=workdir, timeout=timeout, openocd=openocd, record={'security': security},
+    record = {'security': security, **({'romRewrite': rom_rewrite} if rom_rewrite else {})}
+    return _latched(flasher, work, workdir=workdir, timeout=timeout, openocd=openocd, record=record,
                     segments=tuple(records))
 
 

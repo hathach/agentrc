@@ -1389,6 +1389,88 @@ class Programming(ProgrammingCase):
         self.assertEnded(op)
 
 
+STUB_MAP_FAULT = 'err:Failed to get flash maps: (0x2000) Exception happened during stub execution'
+
+
+class StubCannotMap(unittest.TestCase):
+    @staticmethod
+    def op(log, rc=1, cleanup='done', cmd='flash probe 0', outcome='error'):
+        return types.SimpleNamespace(returncode=rc, cleanup=cleanup,
+                                     steps=({'cmd': 'reset init', 'outcome': 'ok', 'log': []},
+                                            {'cmd': cmd, 'outcome': outcome, 'log': log}))
+
+    def test_only_the_probes_stub_fault_in_an_ended_session_counts(self):
+        fault = ['Error: Stub exception on hart 0 @ 0x4fc19fac: PMP Load access fault',
+                 'Error: Failed to get flash maps: (0x2000) Exception happened during stub execution',
+                 'Error: Failed to probe flash, size 0 KB']
+        self.assertTrue(oe.stub_cannot_map(self.op(fault)))
+        for op in (self.op(['Error: Failed to probe flash, size 0 KB']), self.op(fault, cleanup='pending'),
+                   self.op(fault, rc=124), self.op(fault, cmd='flash list'), self.op(fault, outcome='ok')):
+            with self.subTest(op=op):
+                self.assertFalse(oe.stub_cannot_map(op))
+
+
+class RomRewrite(ProgrammingCase):
+    """A USJ flash whose probe hits the stub's map fault: the ROM loader rewrites the image, then a second session."""
+    flash_op, expected, read_cmds = Programming.flash_op, Programming.expected, Programming.read_cmds
+    copies = staticmethod(Programming.copies)
+    PREFIX, PER_SEGMENT, RESTORE = Programming.PREFIX, Programming.PER_SEGMENT, Programming.RESTORE
+
+    def rewrite(self, fail=None):
+        """oe._rom_session, recording each call and, as the rewrite would, letting the next probe pass."""
+        self.calls = []
+
+        def rom_session(serial, **kw):
+            self.calls.append((serial, kw))
+            os.environ.pop('FAKE_SCRIPT', None)
+            if fail:
+                raise fail
+            return types.SimpleNamespace(security=SECURITY, cleanup='done', serial=serial,
+                                         results=tuple({'op': 'write', 'size': 1} for _ in kw['ops']))
+        return mock.patch.object(oe, '_rom_session', rom_session)
+
+    def test_a_stub_map_fault_is_rewritten_on_the_rom_loader_then_programmed_and_read_back(self):
+        with self.rewrite():
+            op = self.flash_op(script={'flash probe 0': STUB_MAP_FAULT})
+        (serial, kw), = self.calls
+        rewrite = op.session['romRewrite']
+        first = Path(rewrite['session'])
+        self.assertEqual(serial, SERIAL)
+        self.assertEqual((kw['what'], kw['retains_lock'], kw['chip']), ('ROM rewrite', True, 'esp32p4'))
+        self.assertEqual(kw['ops'], [{'op': 'write', 'addr': seg['offset'],
+                                      'file': str(first / f"segment_{i}_0x{seg['offset']:x}.bin")}
+                                     for i, seg in enumerate(self.segs)])
+        for w in kw['ops']:
+            self.assertEqual(Path(w['file']).read_bytes(),
+                             Path(next(s['file'] for s in self.segs if s['offset'] == w['addr'])).read_bytes())
+        self.assertIn('Failed to get flash maps', rewrite['failure'])
+        self.assertEqual(len(rewrite['writes']), 3)
+        self.assertNotEqual(Path(op.session['dir']), first)
+        self.assertEqual(op.returncode, 0)
+        self.assertEqual(op.session['security'], SECURITY)
+        self.assertTrue(all(r['readBack']['match'] and r['copy'].startswith(op.session['dir']) for r in op.segments))
+        tcl = self.tcl()
+        self.assertEqual(tcl[:6], ['token?', 'init', 'reset init', 'flash probe 0', 'reset run', 'shutdown'])
+        self.assertEqual(tcl[6:], ['token?', 'init', *self.expected(self.copies(op)), *self.RESTORE,
+                                   *self.read_cmds(op), 'reset run', 'shutdown'])
+        self.assertEqual(oe.pending_entries(SERIAL), {'receipts': [], 'retained': [], 'unrecheckable': []})
+
+    def test_any_other_probe_failure_is_returned_with_no_rewrite(self):
+        with self.rewrite():
+            op = self.flash_op(script={'flash probe 0': 'err:Failed to probe flash, size 0 KB'})
+        self.assertEqual((self.calls, op.returncode), ([], 1))
+        self.assertNotIn('romRewrite', op.session)
+        self.assertEnded(op)
+
+    def test_a_failed_rewrite_raises_and_starts_no_second_session(self):
+        failure = RuntimeError('esptool_session on /dev/ttyACM3 (rc 1): flash MD5 differs')
+        failure.operation = types.SimpleNamespace(returncode=1, cleanup='done')
+        with self.rewrite(fail=failure), self.assertRaises(RuntimeError) as cm:
+            self.flash_op(script={'flash probe 0': STUB_MAP_FAULT})
+        self.assertIs(cm.exception, failure)
+        self.assertEqual(self.tcl(), ['token?', 'init', 'reset init', 'flash probe 0', 'reset run', 'shutdown'])
+
+
 class FtdiProgramming(ProgrammingCase):
     """An FTDI route: no caller's security read; the session reads the eFuses after its reset init."""
     EFUSE = 'read_memory 0x60007034 32 2'
