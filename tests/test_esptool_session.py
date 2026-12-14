@@ -114,7 +114,8 @@ class EsptoolSession(unittest.TestCase):
         seg.write_bytes(b'\x01' * 16)
         write = {'op': 'write', 'addr': 0x8000, 'file': str(seg)}
         for ops, env in (([write], {}), ([{'op': 'security'}, write], {'STUB_SECURITY': '[1, 0, 0, 0]'}),
-                         ([{'op': 'security'}, write], {'STUB_SECURITY': '[0, 0, 1, 0]'})):
+                         ([{'op': 'security'}, write], {'STUB_SECURITY': '[0, 0, 1, 0]'}),
+                         *(([{'op': 'security'}, write], {'STUB_SECURITY': f'[0, {n}, 0, 0]'}) for n in (3, 5, 6))):
             with self.subTest(ops=ops, env=env):
                 code, out, calls = self.session(ops, **env)
                 self.assertEqual((code, out['ok']), (1, False))

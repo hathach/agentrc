@@ -1600,8 +1600,9 @@ def _program(s, rec):
 def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeout, openocd=None, retains_lock=False):
     """Program `segments` in order, each verified, stopping at the first failure, then read every
     segment back with `flash read_bank` and compare it byte for byte with the bytes admitted. One
-    managed session (module docstring) within `timeout` seconds, files in a new directory under
-    `workdir`. The chip must not sit in its ROM loader (the `hil` skill's Flashers).
+    managed session (module docstring; three runs with a ROM rewrite, below) within `timeout`
+    seconds, files in a new directory under `workdir`. The chip must not sit in its ROM loader
+    (the `hil` skill's Flashers).
 
     `security` is read_security's Operation of the flasher's USJ (its `serial` the `uid`; another
     USJ's read is refused before any access): its child proven ended (cleanup `done`) and its

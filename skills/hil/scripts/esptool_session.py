@@ -65,10 +65,11 @@ def run(esp, op):
 
 
 def writable(sec) -> bool:
-    """Did the security read find flash encryption and secure boot off on both sources? A plaintext write to a chip
-    with either on would not boot."""
-    return sec is not None and all(sec[src][key] == 'off' for src in ('rom', 'efuse')
-                                   for key in ('flashEncryption', 'secureBoot'))
+    """Is a plaintext write admitted, as the provider's security_evidence admits a flash: SPI_BOOT_CRYPT_CNT 0 and
+    SECURE_BOOT_EN clear (a nonzero even count reads off on both sources here, yet the ESP32-S3 TRM's XTS-AES chapter
+    reads 3 as on), and both sources off?"""
+    return (sec is not None and sec['flashCryptCnt'] == 0 and not sec['flags'] & 1
+            and all(sec[src][key] == 'off' for src in ('rom', 'efuse') for key in ('flashEncryption', 'secureBoot')))
 
 
 def main():
