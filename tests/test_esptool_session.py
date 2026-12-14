@@ -45,6 +45,8 @@ STUB_ESPTOOL = {
             log('connect', port, connect_mode); return Esp()
         def run_stub(esp): log('stub'); return esp
         def attach_flash(esp): log('attach')
+        def detect_flash_size(esp): return os.environ.get('STUB_FLASH_SIZE', '16MB') or None
+        def flash_size_bytes(size): return None if size is None else int(size[:-2]) << {'KB': 10, 'MB': 20}[size[-2:]]
         def reset_chip(esp, mode): log('reset', mode)
         def write_flash(esp, addr_data, **kw):
             for addr, data in addr_data:
@@ -128,6 +130,24 @@ class EsptoolSession(unittest.TestCase):
         self.assertEqual((code, [r['op'] for r in out['results']]), (1, ['security']))
         self.assertIn('MD5 of file does not match', out['error'])
         self.assertNotIn('reset', [c[0] for c in calls])
+
+    def test_no_write_runs_unless_every_write_fits_the_detected_flash(self):
+        small, big = self.tmp / 'small.bin', self.tmp / 'big.bin'
+        small.write_bytes(b'\x01' * 16)
+        big.write_bytes(b'\x02' * 0x1001)
+        ops = [{'op': 'security'}, {'op': 'write', 'addr': 0x0, 'file': str(small)},
+               {'op': 'write', 'addr': 0x10000, 'file': str(small)}, {'op': 'write', 'addr': 0x3f000, 'file': str(big)}]
+        for size, error in (('256KB', 'ends at 0x40001, past the 262144-byte flash'), ('', 'not detected')):
+            with self.subTest(size=size):
+                code, out, calls = self.session(ops, STUB_FLASH_SIZE=size)
+                self.assertEqual((code, out['ok'], [r['op'] for r in out['results']]), (1, False, ['security']))
+                self.assertIn(error, out['error'])
+                self.assertNotIn('write', [c[0] for c in calls])
+                self.assertNotIn('reset', [c[0] for c in calls])
+                self.assertEqual(calls[-1], ['close'])
+        code, out, calls = self.session(ops, STUB_FLASH_SIZE='512KB')
+        self.assertEqual(code, 0, out)
+        self.assertEqual([c[1] for c in calls if c[0] == 'write'], [0x0, 0x10000, 0x3f000])
 
     def test_no_reset_leaves_the_chip_alone(self):
         code, out, calls = self.session([{'op': 'md5', 'addr': 0, 'size': 0x1000}], after='no-reset')

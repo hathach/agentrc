@@ -1633,7 +1633,7 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
     The three share one session's bound, BOOT_SETTLE plus `timeout`, beside each one's cleanup
     allowance and the admission _run does before its timeout starts; with none left before a step, the first session's Operation is returned, carrying
     `romRewrite` with `unverified` when the rewrite ran. A rewrite that fails raises as
-    read_security does.
+    read_security does, the exception also carrying `rom_rewrite`, the first session's dir and failure.
 
     An FTDI route (is_ftdi) takes no `security`: its ROM loader is out of reach, so the session
     reads EFUSE_RD_REPEAT_DATA1/2 over JTAG after its `reset init` (_read_security_jtag) and
@@ -1658,10 +1658,15 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
     rom = getattr(read, 'rom', None)
     if not isinstance(rom, dict):
         raise ValueError(f'security read {read!r:.200} carries no `rom` settings: want read_security\'s Operation')
-    rescue = _rom_session(flasher['uid'], chip=chip, workdir=workdir, timeout=deadline - time.monotonic(),
-                          retains_lock=True, quiet=True, what='ROM rewrite', **rom,
-                          ops=[{'op': 'write', 'addr': rec['offset'], 'file': rec['copy']} for rec in first.segments])
-    rewrite = {'session': first.session['dir'], 'failure': first.session['failure'], 'writes': list(rescue.results)}
+    rewrite = {'session': first.session['dir'], 'failure': first.session['failure']}
+    writes = [{'op': 'write', 'addr': rec['offset'], 'file': rec['copy']} for rec in first.segments]
+    try:
+        rescue = _rom_session(flasher['uid'], chip=chip, workdir=workdir, timeout=deadline - time.monotonic(),
+                              retains_lock=True, quiet=True, what='ROM rewrite', **rom, ops=writes)
+    except BaseException as e:
+        e.rom_rewrite = rewrite
+        raise
+    rewrite['writes'] = list(rescue.results)
     left = deadline - time.monotonic() - BOOT_SETTLE
     if left <= 0:
         first.session['romRewrite'] = {**rewrite, 'unverified': 'no time left for the openocd session'}

@@ -8,7 +8,8 @@ besides the esptool it drives, whose version the result line reports.
 OPS.json is a list of {"op": "read", "addr", "size", "file"}, {"op": "md5", "addr", "size"} and {"op": "write",
 "addr", "file"}. A {"op": "security"} first reads the chip's flash encryption and secure boot state on the ROM loader,
 before the stub runs; a write is refused unless that read found both off. A write keeps the image header as given
-(flash mode, frequency and size `keep`); esptool's write_flash checks the flash's MD5 after it.
+(flash mode, frequency and size `keep`); esptool's write_flash checks the flash's MD5 after it. No write runs unless
+every write fits the detected flash size, so a later write's refusal never follows an earlier one's write.
 The last stdout line is JSON: {"ok": true, "esptool", "results": [...]} or {"ok": false, "esptool", "error",
 "results"}, the results of the ops that completed and `esptool` null when it could not be imported; exit 0 or 1
 with it.
@@ -16,6 +17,7 @@ with it.
 
 import argparse
 import json
+import os
 import sys
 
 sys.dont_write_bytecode = True
@@ -60,6 +62,19 @@ def run(esp, op):
     raise ValueError(f'unknown op {kind!r}')
 
 
+def check_fit(esp, ops):
+    """Refuse every write op unless all end within the flash size esptool detects, the bound its write_flash checks
+    per call (cmds.write_flash), so no write lands before a later one is refused, leaving a mixed image."""
+    from esptool import cmds
+    size = cmds.flash_size_bytes(cmds.detect_flash_size(esp))
+    if size is None:
+        raise RuntimeError('the flash size is not detected: a write is refused without it')
+    for op in (o for o in ops if o['op'] == 'write'):
+        if (end := op['addr'] + os.path.getsize(op['file'])) > size:
+            raise ValueError(f"write of {op['file']} at 0x{op['addr']:x} ends at 0x{end:x}, past the {size}-byte "
+                             f"flash: nothing written")
+
+
 def writable(sec) -> bool:
     """Is a plaintext write admitted, as the provider's security_evidence admits a flash: SPI_BOOT_CRYPT_CNT 0 and
     SECURE_BOOT_EN clear (a nonzero even count reads off on both sources here, yet the ESP32-S3 TRM's XTS-AES chapter
@@ -97,6 +112,8 @@ def main():
         esp = cmds.run_stub(esp)
         esp.change_baud(args.baud)
         cmds.attach_flash(esp)
+        if any(op['op'] == 'write' for op in ops):
+            check_fit(esp, ops)
         for op in ops:
             results.append(dict(run(esp, op), op=op['op']))
         if args.after == 'hard-reset':

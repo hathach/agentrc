@@ -1492,6 +1492,11 @@ class RomRewrite(ProgrammingCase):
         with self.rewrite(fail=failure), self.assertRaises(RuntimeError) as cm:
             self.flash_op(script={'flash probe 0': STUB_MAP_FAULT})
         self.assertIs(cm.exception, failure)
+        self.assertIs(cm.exception.operation, failure.operation)
+        first = cm.exception.rom_rewrite
+        self.assertEqual(set(first), {'session', 'failure'})
+        self.assertTrue((Path(first['session']) / 'segment_0_0x0.bin').exists(), first)
+        self.assertIn('Failed to get flash maps', first['failure'])
         self.assertEqual(self.tcl(), ['token?', 'init', 'reset init', 'flash probe 0', 'reset run', 'shutdown'])
 
 
