@@ -801,9 +801,9 @@ def _usbfs_events(fd):
     return dict(poller.poll(0)).get(fd, 0)
 
 
-def adapter_gone(pid, pidfd) -> tuple:
-    """(True, evidence) when every usbfs file the server `pid` (pinned by `pidfd`) holds, at least
-    one, is disconnected, else (False, why); an interrupt propagates. Read on the server's own open
+def adapter_gone(pid, pidfd) -> dict:
+    """{'gone': True, 'evidence'} when every usbfs file the server `pid` (pinned by `pidfd`) holds, at least
+    one, is disconnected, else gone False and why; an interrupt propagates once its duplicates are closed. Read on the server's own open
     files, duplicated by pidfd_getfd: usbdev_poll sets POLLHUP exactly when !connected(ps)
     (devio.c:2839), every ioctl but a reap then fails -ENODEV (devio.c:2634), and it never becomes
     connected again (ps->list is never re-added, NOTATTACHED is terminal). A re-enumerated adapter
@@ -814,41 +814,38 @@ def adapter_gone(pid, pidfd) -> tuple:
     (usb_new_device's failure path deletes it before usbfs disconnects) is this evidence.
     If the server dropped its own reference meanwhile, closing a duplicate runs usbdev_release here,
     unbounded by any of this module's timeouts; it closes its adapter only on exit (ftdi_quit)."""
+    def no(why):
+        return {'gone': False, 'evidence': why}
     getfd = _pidfd_getfd()
     if getfd is None:
-        return False, f'pidfd_getfd is not known as syscall {_PIDFD_GETFD} on this machine'
+        return no(f'pidfd_getfd is not known as syscall {_PIDFD_GETFD} on this machine')
     try:
         names = os.listdir(f'/proc/{pid}/fd')
     except OSError as e:
-        return False, f'its open files could not be listed ({e})'
+        return no(f'its open files could not be listed ({e})')
     dups, usbfs = [], []
-    hold = hil_process.InterruptHold()     # deferring from here: a duplicate is listed before any signal acts
+    hold = hil_process.InterruptHold()     # no signal acts until every duplicate taken is closed
     try:
         for name in names:
-            hold.rearm()
             dup = getfd(pidfd, int(name))
-            if dup >= 0:
-                dups.append(dup)
-            err = ctypes.get_errno()
-            hold.deliver()
             if dup < 0:
-                return False, f'its fd {name} could not be inspected ({os.strerror(err)})'
+                return no(f'its fd {name} could not be inspected ({os.strerror(ctypes.get_errno())})')
+            dups.append(dup)
             events = _usbfs_events(dup)
             if events is None:
                 continue
             if not events & select.POLLHUP or events & select.POLLNVAL:
-                return False, f'its usbfs fd {name} is still connected (poll revents {events:#x})'
+                return no(f'its usbfs fd {name} is still connected (poll revents {events:#x})')
             usbfs.append(name)
         if not usbfs:
-            return False, 'it holds no usbfs file'
+            return no('it holds no usbfs file')
         if _exited(pidfd, 0):
-            return False, 'it exited while its files were inspected'
-        return True, (f'every usbfs file it holds (fd {", ".join(usbfs)}) reports POLLHUP: its device is '
-                      f'disconnected, so nothing it sends reaches the target')
+            return no('it exited while its files were inspected')
+        return {'gone': True, 'evidence': f'every usbfs file it holds (fd {", ".join(usbfs)}) reports POLLHUP: '
+                                          f'its device is disconnected, so nothing it sends reaches the target'}
     except (OSError, ValueError) as e:
-        return False, f'its open files could not be inspected ({e})'
+        return no(f'its open files could not be inspected ({e})')
     finally:
-        hold.deferring = True       # a store, no interrupt check: every duplicate is closed before a signal acts
         for dup in dups:
             with contextlib.suppress(OSError):
                 os.close(dup)
@@ -859,8 +856,8 @@ class Session:
     """One managed openocd-esp32 server (module docstring). `ask` and `check` send one command
     and record it in `steps` with its outcome, answer and the log lines it produced."""
 
-    def __init__(self, argv, out, tcl_port, token, serial=None, ftdi=False):
-        self.argv, self.out, self.serial, self.ftdi = argv, out, serial, ftdi
+    def __init__(self, argv, out, tcl_port, token, serial=None):
+        self.argv, self.out, self.serial = argv, out, serial
         self.log, self.receipt = os.path.join(out, 'openocd.log'), os.path.join(out, 'receipt.json')
         self.lock_fd = None
         self.tcl = esp_session.Tcl(tcl_port, token)
@@ -989,21 +986,19 @@ class Session:
             raise _Stop(f'openocd exited {self.proc.returncode} after shutdown')
 
     def _lost_adapter(self) -> bool:
-        """After a reset run that failed and returned: whether this initialised FTDI session's adapter
-        is proven disconnected (adapter_gone), so shutdown alone cannot reach the target."""
-        if not self.ftdi or self.rec['init'] != 'ok':
+        """After a reset run that failed and returned: shutdown alone cannot reach the target."""
+        if self.rec['init'] != 'ok' or not _receipt_is_ftdi(self.rec):
             return False
         try:
             pidfd = os.pidfd_open(self.proc.pid)      # not reaped while it runs, so the pid is still its
         except OSError as e:
-            gone, evidence = False, f'pidfd_open: {e}'
+            self.adapter_loss = {'gone': False, 'evidence': f'pidfd_open: {e}'}
         else:
             try:
-                gone, evidence = adapter_gone(self.proc.pid, pidfd)
+                self.adapter_loss = adapter_gone(self.proc.pid, pidfd)
             finally:
                 os.close(pidfd)
-        self.adapter_loss = {'gone': gone, 'evidence': evidence}
-        return gone
+        return self.adapter_loss['gone']
 
     def fail(self, stop):
         self.failure = self.failure or str(stop)
@@ -1120,8 +1115,7 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
     out = tempfile.mkdtemp(prefix='hil_openocd_esp_', dir=workdir)
     port, token = esp_session.free_ports(1)[0], secrets.token_hex(8)
     s = Session(server_argv(tool, cfgs, location, flasher['uid'], tcl_port=port, token=token,
-                            log=os.path.join(out, 'openocd.log')), out, port, token, serial=flasher['uid'],
-                ftdi=route_mod.is_ftdi_route(cfgs))
+                            log=os.path.join(out, 'openocd.log')), out, port, token, serial=flasher['uid'])
     if box is not None:
         box.append(s)
     info = {'openocd': tool['banner'], 'scripts': tool['scripts'], 'location': location, 'serial': flasher['uid'],
@@ -1909,15 +1903,14 @@ def _end_owned(receipt, deadline) -> tuple:
             return stop('refused', f"command #{rec['submitted']} is not known to have run (the server has run "
                                    f"#{done or 'none'}): nothing sent; rerun later")
         if _receipt_is_ftdi(rec):
-            gone, evidence = adapter_gone(rec['pid'], pidfd)
-            result['adapterLoss'] = {'gone': gone, 'evidence': evidence}
-            if gone:
+            loss = result['adapterLoss'] = adapter_gone(rec['pid'], pidfd)
+            if loss['gone']:
                 result['targetReset'] = False
                 _shutdown(tcl)
                 if not _exited(pidfd, deadline):
                     return stop('failed', 'openocd exit not confirmed after shutdown (still running?); rerun end')
                 esp_session.write_receipt(receipt, {**rec, 'closed': True, 'cleanup': 'done',
-                                                    'end': {'shutdownOnly': evidence, 'targetReset': False,
+                                                    'end': {'shutdownOnly': loss['evidence'], 'targetReset': False,
                                                             'at': time.strftime('%Y-%m-%dT%H:%M:%S%z')}})
                 result['outcome'] = 'ended'
                 return 0, result
@@ -1955,7 +1948,7 @@ def _receipt_is_ftdi(rec) -> bool:
         scripts, cfg = argv[argv.index('-s') + 1], argv[argv.index('-f') + 1]
     except (ValueError, IndexError):
         return False
-    return os.path.relpath(cfg, scripts) in FTDI_BOARDS
+    return route_mod.is_ftdi_route([os.path.relpath(cfg, scripts)])
 
 
 def _end_uninitialised(receipt, rec, pidfd, deadline, result, stop) -> tuple:

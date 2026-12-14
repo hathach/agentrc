@@ -730,9 +730,19 @@ class SessionCase(unittest.TestCase):
         with mock.patch.dict(os.environ, env):
             return op(timeout=timeout)
 
-    def session(self, work=lambda s: None, **kw):
-        return self.run_op(lambda timeout: oe._run(BOARD, work, workdir=str(self.work), timeout=timeout,
+    def session(self, work=lambda s: None, board=BOARD, **kw):
+        return self.run_op(lambda timeout: oe._run(board, work, workdir=str(self.work), timeout=timeout,
                                                    openocd=str(self.exe)), **kw)
+
+    def fake_adapter_gone(self, gone=True):
+        """adapter_gone, recording each pid it is asked about in self.asked."""
+        self.asked = []
+
+        def adapter_gone(pid, pidfd):
+            self.asked.append(pid)
+            return {'gone': gone, 'evidence': 'every usbfs file it holds (fd 7) reports POLLHUP' if gone
+                    else 'its usbfs fd 7 is still connected'}
+        return mock.patch.object(oe, 'adapter_gone', adapter_gone)
 
     @staticmethod
     def unreadable_log(after=0):
@@ -1455,11 +1465,11 @@ class AdapterGone(unittest.TestCase):
         self.addCleanup(os.close, self.pidfd)
         self.usbfs = {}         # inode -> revents of a file treated as usbfs
         self.dups = []
-        real_getfd = oe._pidfd_getfd()
+        self.real_getfd = oe._pidfd_getfd()
 
         def getfd():
             def dup(pidfd, fd):
-                d = real_getfd(pidfd, fd)
+                d = self.real_getfd(pidfd, fd)
                 if d >= 0:
                     self.dups.append(d)
                 return d
@@ -1472,8 +1482,10 @@ class AdapterGone(unittest.TestCase):
     def mark(self, fd, revents):
         self.usbfs[os.fstat(fd).st_ino] = revents
 
-    def gone(self):
-        return oe.adapter_gone(self.child.pid, self.pidfd)
+    def gone(self, pid=None):
+        loss = oe.adapter_gone(pid or self.child.pid, self.pidfd)
+        self.assertEqual(set(loss), {'gone', 'evidence'})
+        return loss['gone'], loss['evidence']
 
     def assertClosed(self):
         self.assertTrue(self.dups, 'the child was inspected')
@@ -1522,7 +1534,7 @@ class AdapterGone(unittest.TestCase):
                         if len(calls) == 2:
                             ctypes.set_errno(err)
                             return -1
-                        d = oe.ctypes.CDLL(None, use_errno=True).syscall(438, pidfd, fd, 0)
+                        d = self.real_getfd(pidfd, fd)
                         self.dups.append(d)
                         return d
                     return dup
@@ -1534,7 +1546,7 @@ class AdapterGone(unittest.TestCase):
                 self.assertClosed()
 
     def test_an_unlistable_process_or_unsupported_machine_is_no_proof(self):
-        gone, why = oe.adapter_gone(2 ** 22 + 12345, self.pidfd)
+        gone, why = self.gone(2 ** 22 + 12345)
         self.assertFalse(gone)
         self.assertIn('could not be listed', why)
         with mock.patch.object(oe, '_pidfd_getfd', lambda: None):
@@ -1618,7 +1630,6 @@ class UsbfsEvents(unittest.TestCase):
                     mock.patch.object(oe.os, 'uname', lambda: types.SimpleNamespace(machine=machine)):
                 self.assertEqual(oe._pidfd_getfd() is not None, ok)
 
-
     @unittest.skipUnless(os.access('/dev/bus/usb/001/001', os.R_OK), 'no readable usbfs root hub node')
     def test_a_live_usbfs_file_through_the_real_kernel_is_no_proof(self):
         if oe._pidfd_getfd() is None:
@@ -1631,9 +1642,9 @@ class UsbfsEvents(unittest.TestCase):
         child.stdout.readline()
         pidfd = os.pidfd_open(child.pid)
         self.addCleanup(os.close, pidfd)
-        gone, why = oe.adapter_gone(child.pid, pidfd)
-        self.assertFalse(gone)
-        self.assertRegex(why, r'usbfs fd \d+ is still connected \(poll revents 0x0\)')
+        loss = oe.adapter_gone(child.pid, pidfd)
+        self.assertFalse(loss['gone'])
+        self.assertRegex(loss['evidence'], r'usbfs fd \d+ is still connected \(poll revents 0x0\)')
 
 
 class FtdiLoss(SessionCase):
@@ -1643,17 +1654,13 @@ class FtdiLoss(SessionCase):
     def setUp(self):
         super().setUp()
         self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
-        self.asked = []
 
-    def op(self, board=FTDI_BOARD, gone=True, **kw):
-        def adapter_gone(pid, pidfd):
-            self.asked.append(pid)
-            return (gone, 'every usbfs file it holds (fd 7) reports POLLHUP' if gone else 'its usbfs fd 7 is still connected')
-        with mock.patch.object(oe, 'adapter_gone', adapter_gone):
+    def op(self, board=FTDI_BOARD, gone=True,
+           script={'reset': 'err:libusb_handle_events() failed with LIBUSB_ERROR_NO_DEVICE'}, **kw):
+        with self.fake_adapter_gone(gone):
             return self.run_op(lambda timeout: oe.reset_openocd_esp(board, workdir=str(self.work), timeout=timeout,
                                                                      openocd=str(self.exe), retains_lock=True),
-                               script={'reset': 'err:libusb_handle_events() failed with LIBUSB_ERROR_NO_DEVICE'},
-                               **kw)
+                               script=script, **kw)
 
     def test_a_lost_adapter_is_shut_down_and_the_operation_still_fails(self):
         op = self.op()
@@ -1685,14 +1692,7 @@ class FtdiLoss(SessionCase):
         self.assertPending(op)
 
     def test_a_failed_init_is_never_asked(self):
-        def adapter_gone(pid, pidfd):
-            self.asked.append(pid)
-            return True, 'gone'
-        with mock.patch.object(oe, 'adapter_gone', adapter_gone):
-            op = self.run_op(lambda timeout: oe.reset_openocd_esp(FTDI_BOARD, workdir=str(self.work),
-                                                                     timeout=timeout, openocd=str(self.exe),
-                                                                     retains_lock=True),
-                             script={'init': 'err:LIBUSB_ERROR_NO_DEVICE'})
+        op = self.op(script={'init': 'err:LIBUSB_ERROR_NO_DEVICE'})
         self.assertEqual((self.tcl(), self.asked), (['token?', 'init'], []))
         self.assertPending(op)
 
@@ -2139,12 +2139,12 @@ class ReceiptKind(unittest.TestCase):
 class End(SessionCase):
     """`end` from a pending session's receipt, against the fake server the session left running."""
 
-    def pending(self, script=None, release=True, **kw):
+    def pending(self, script=None, release=True, board=BOARD, **kw):
         """A session that timed out on `work`; by default `work` is gated, and once the fake is known
         to be running it, `release` lets it finish."""
         gate = self.root / 'gate'
         script = {'work': f'gate:{gate}', **(script or {})}
-        op = self.session(lambda s: s.check('work'), timeout=1, script=script, **kw)
+        op = self.session(lambda s: s.check('work'), board=board, timeout=1, script=script, **kw)
         self.assertEqual(op.attempts[0].cleanup, 'pending')
         if script['work'].startswith('gate:'):
             self.assertEqual([e['gated'] for e in self.events() if 'gated' in e], ['work'])
@@ -2362,30 +2362,20 @@ class End(SessionCase):
         self.assertKept(path, rc)
 
     def ftdi_pending(self, **kw):
-        """A timed-out FTDI session, its gated work released, left running for `end`."""
+        """A timed-out FTDI session left running for `end`."""
         self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
-        gate = self.root / 'gate'
-        op = self.run_op(lambda timeout: oe._run(FTDI_BOARD, lambda s: s.check('work'), workdir=str(self.work),
-                                                 timeout=timeout, openocd=str(self.exe)),
-                         timeout=1, script={'work': f'gate:{gate}'}, **kw)
-        self.assertEqual(op.attempts[0].cleanup, 'pending')
-        gate.touch()
-        return op.session['receipt']
+        return self.pending(board=FTDI_BOARD, **kw)
 
     def test_an_ftdi_orphan_whose_adapter_is_gone_is_shut_down_alone(self):
         path = self.ftdi_pending()
         oe.pending(FTDI_SERIAL).add([{'receipt': path}])
-        n, asked = len(self.tcl()), []
-
-        def adapter_gone(pid, pidfd):
-            asked.append(pid)
-            return True, 'every usbfs file it holds (fd 7) reports POLLHUP'
-        with mock.patch.object(oe, 'adapter_gone', adapter_gone):
+        n = len(self.tcl())
+        with self.fake_adapter_gone():
             rc, result = self.end(path)
         self.assertEqual((rc, result['outcome'], result['targetReset'], result['withdrawn']), (0, 'ended', False, True))
         self.assertEqual(self.after(n), ['token?', 'done?', 'shutdown'], 'no reset run')
         rec = self.receipt(path)
-        self.assertEqual(asked, [rec['pid']])
+        self.assertEqual(self.asked, [rec['pid']])
         self.assertEqual((rec['closed'], rec['cleanup'], rec['end']['targetReset']), (True, 'done', False))
         self.assertIn('POLLHUP', rec['end']['shutdownOnly'])
         self.assertEqual(rec['submitted'], 2, 'nothing but shutdown was sent')
@@ -2397,18 +2387,14 @@ class End(SessionCase):
     def test_an_ftdi_orphan_whose_adapter_is_not_proven_gone_gets_the_ordinary_end(self):
         path = self.ftdi_pending(FAKE_CONN_MODE='1')
         n = len(self.tcl())
-        with mock.patch.object(oe, 'adapter_gone', lambda pid, pidfd: (False, 'its usbfs fd 7 is still connected')):
+        with self.fake_adapter_gone(gone=False):
             rc, result = self.end(path)
         self.assertEqual((result['outcome'], result['adapterLoss']['gone']), ('failed', False))
         self.assertEqual(self.after(n), ['token?', 'done?', 'reset run'])
         self.assertKept(path, rc)
 
     def test_an_ftdi_orphan_with_a_command_not_known_to_have_run_is_never_asked(self):
-        self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
-        op = self.run_op(lambda timeout: oe._run(FTDI_BOARD, lambda s: s.check('work'), workdir=str(self.work),
-                                                 timeout=timeout, openocd=str(self.exe)),
-                         timeout=1, script={'work': 'defer'})
-        path = op.session['receipt']
+        path = self.ftdi_pending(script={'work': 'defer'})
         n = len(self.tcl())
         with mock.patch.object(oe, 'adapter_gone', side_effect=AssertionError('asked')):
             rc, result = self.end(path)

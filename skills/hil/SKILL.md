@@ -486,8 +486,9 @@ recovery stay the contract's. Linux only.
   initialised orphan gets `reset run`, which openocd refuses before 'init' on
   `end`'s own connection, so it fails with the receipt open: a server that may
   still reach its target is never shut down without the reviewed reset, and
-  that board needs a separately reviewed recovery. Exit 0 closes the receipt with the results and keeps it, and a
-  rerun on it exits 0 again; either withdraws its entry from the probe's pending
+  that board needs a separately reviewed recovery. Exit 0 closes the receipt
+  with the results and keeps it, and a rerun on it exits 0 again; either
+  withdraws its entry from the probe's pending
   record (`withdrawn`, with `withdrawError` when it could not: a receipt from
   before receipts named their serial, or a record that cannot change);
   anything else (refusal, failure, timeout,
