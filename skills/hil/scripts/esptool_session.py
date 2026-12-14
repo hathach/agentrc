@@ -8,14 +8,13 @@ besides the esptool it drives, whose version the result line reports.
 OPS.json is a list of {"op": "read", "addr", "size", "file"}, {"op": "md5", "addr", "size"} and {"op": "write",
 "addr", "file"}. A {"op": "security"} first reads the chip's flash encryption and secure boot state on the ROM loader,
 before the stub runs; a write is refused unless that read found both off. A write keeps the image header as given
-(flash mode, frequency and size `keep`) and compares the flash's MD5 with the file's.
+(flash mode, frequency and size `keep`); esptool's write_flash checks the flash's MD5 after it.
 The last stdout line is JSON: {"ok": true, "esptool", "results": [...]} or {"ok": false, "esptool", "error",
 "results"}, the results of the ops that completed and `esptool` null when it could not be imported; exit 0 or 1
 with it.
 """
 
 import argparse
-import hashlib
 import json
 import sys
 
@@ -57,10 +56,7 @@ def run(esp, op):
         with open(op['file'], 'rb') as f:
             data = f.read()
         cmds.write_flash(esp, [(op['addr'], data)], flash_freq='keep', flash_mode='keep', flash_size='keep')
-        md5 = esp.flash_md5sum(op['addr'], len(data))
-        if md5 != hashlib.md5(data).hexdigest():
-            raise RuntimeError(f'flash MD5 {md5} at 0x{op["addr"]:x} differs from {op["file"]}\'s')
-        return {'size': len(data), 'md5': md5}
+        return {'size': len(data)}
     raise ValueError(f'unknown op {kind!r}')
 
 

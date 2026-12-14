@@ -55,9 +55,13 @@ FTDI_BOARD = {'name': 'openocd_esp', 'uid': FTDI_SERIAL, 'args': '-f board/esp32
 FTDI_VID_PID = ('0403', '6010')
 
 
-def read_op(security=SECURITY, cleanup='done', serial=SERIAL):
-    """read_security's Operation as flash_openocd_esp takes it: its evidence, its child's cleanup and its USJ."""
-    return types.SimpleNamespace(security=security, cleanup=cleanup, serial=serial)
+ROM = {'esptool': 'esptool-5.3.1', 'baud': 921600, 'reap_grace': 7, 'verbose': True}
+
+
+def read_op(security=SECURITY, cleanup='done', serial=SERIAL, rom=ROM):
+    """read_security's Operation as flash_openocd_esp takes it: its evidence, its child's cleanup, its USJ and the
+    esptool settings it ran with."""
+    return types.SimpleNamespace(security=security, cleanup=cleanup, serial=serial, rom=rom)
 
 
 def fresh_locks(test):
@@ -1137,8 +1141,6 @@ class ProgrammingCase(SessionCase):
         self.flash = self.root / 'flash.img'
         self.flash.write_bytes(b'\x5a' * self.BANK)
 
-
-class Programming(ProgrammingCase):
     def flash_op(self, segs=None, *, bank=None, **kw):
         env = {'FAKE_FLASH': str(self.flash), 'FAKE_BANK_SIZE': hex(self.BANK if bank is None else bank), **kw.pop('env', {})}
         security = kw.pop('security', read_op())
@@ -1180,6 +1182,8 @@ class Programming(ProgrammingCase):
         return [f"flash read_bank 0 {{{r['readBack']['file']}}} 0x{r['offset']:x} {r['readBack']['length']}"
                 for r in op.segments]
 
+
+class Programming(ProgrammingCase):
     def test_each_segment_programmed_in_order_then_read_back_exactly(self):
         op = self.flash_op()
         self.assertEqual(self.tcl(), ['token?', 'init', *self.expected(self.copies(op)), *self.RESTORE,
@@ -1412,9 +1416,6 @@ class StubCannotMap(unittest.TestCase):
 
 class RomRewrite(ProgrammingCase):
     """A USJ flash whose probe hits the stub's map fault: the ROM loader rewrites the image, then a second session."""
-    flash_op, expected, read_cmds = Programming.flash_op, Programming.expected, Programming.read_cmds
-    copies = staticmethod(Programming.copies)
-    PREFIX, PER_SEGMENT, RESTORE = Programming.PREFIX, Programming.PER_SEGMENT, Programming.RESTORE
 
     def rewrite(self, fail=None):
         """oe._rom_session, recording each call and, as the rewrite would, letting the next probe pass."""
@@ -1437,6 +1438,8 @@ class RomRewrite(ProgrammingCase):
         first = Path(rewrite['session'])
         self.assertEqual(serial, SERIAL)
         self.assertEqual((kw['what'], kw['retains_lock'], kw['chip']), ('ROM rewrite', True, 'esp32p4'))
+        self.assertEqual({k: kw[k] for k in ROM}, ROM)
+        self.assertLess(kw['timeout'], 5)
         self.assertEqual(kw['ops'], [{'op': 'write', 'addr': seg['offset'],
                                       'file': str(first / f"segment_{i}_0x{seg['offset']:x}.bin")}
                                      for i, seg in enumerate(self.segs)])
@@ -1461,6 +1464,19 @@ class RomRewrite(ProgrammingCase):
         self.assertEqual((self.calls, op.returncode), ([], 1))
         self.assertNotIn('romRewrite', op.session)
         self.assertEnded(op)
+
+    def test_no_rewrite_once_the_timeout_is_spent(self):
+        def spent(op, real=oe.stub_cannot_map):
+            time.sleep(2.1)
+            return real(op)
+        with self.rewrite(), mock.patch.object(oe, 'stub_cannot_map', spent):
+            op = self.flash_op(script={'flash probe 0': STUB_MAP_FAULT}, timeout=2)
+        self.assertEqual((self.calls, op.returncode), ([], 1))
+
+    def test_a_security_read_without_its_rom_settings_is_refused_before_the_rewrite(self):
+        with self.rewrite(), self.assertRaisesRegex(ValueError, 'carries no `rom` settings'):
+            self.flash_op(script={'flash probe 0': STUB_MAP_FAULT}, security=read_op(rom=None))
+        self.assertEqual(self.calls, [])
 
     def test_a_failed_rewrite_raises_and_starts_no_second_session(self):
         failure = RuntimeError('esptool_session on /dev/ttyACM3 (rc 1): flash MD5 differs')

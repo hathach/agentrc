@@ -1393,12 +1393,13 @@ def read_security(serial: str, *, chip: str, workdir, timeout, retains_lock=Fals
         raise ValueError(f'ops {ops!r:.200}: only esptool_session read and md5 ops follow the security read')
     return _rom_session(serial, chip=chip, workdir=workdir, timeout=timeout, retains_lock=retains_lock,
                         esptool=esptool, run=run, baud=baud, ops=ops, reap_grace=reap_grace, verbose=verbose,
-                        quiet=quiet, what='read_security')
+                        quiet=quiet)
 
 
-def _rom_session(serial, *, chip, workdir, timeout, retains_lock, esptool, run, baud, ops, reap_grace, verbose,
-                 quiet, what):
-    """read_security's child, its security read followed by `ops`, any esptool_session op."""
+def _rom_session(serial, *, chip, workdir, timeout, retains_lock=False, esptool='esptool', run=None, baud=ESP_BAUD,
+                 ops=(), reap_grace=None, verbose=False, quiet=False, what='read_security'):
+    """read_security's child, its security read followed by `ops`, any esptool_session op. The Operation
+    carries `rom`, the esptool, baud, reap grace and verbosity it ran with, for a later child of the caller's."""
     _admit_session(retains_lock)
     _security_chip(chip)
     _refuse_pending(serial)
@@ -1458,6 +1459,7 @@ def _rom_session(serial, *, chip, workdir, timeout, retains_lock, esptool, run, 
         op.security = security_evidence(results[0], chip=chip,
                                         source=f'esptool {out.get("esptool")} on {tty}, USJ {serial}, ROM loader')
         op.serial = serial
+        op.rom = {'esptool': esptool, 'baud': baud, 'reap_grace': reap_grace, 'verbose': verbose}
     except Exception as e:      # every parse failure carries the child's operation, its cleanup and receipt
         e.operation = op
         raise
@@ -1600,7 +1602,7 @@ def _program(s, rec):
 def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeout, openocd=None, retains_lock=False):
     """Program `segments` in order, each verified, stopping at the first failure, then read every
     segment back with `flash read_bank` and compare it byte for byte with the bytes admitted. One
-    managed session (module docstring; three runs with a ROM rewrite, below) within `timeout`
+    managed session (module docstring; three runs with a ROM rewrite, below), all within `timeout`
     seconds, files in a new directory under `workdir`. The chip must not sit in its ROM loader
     (the `hil` skill's Flashers).
 
@@ -1627,7 +1629,9 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
     segment only once that read finds both off, checks its MD5 and hard-resets the chip into the new
     image, then by a second session, which programs and reads back as above and returns its Operation
     with `session['romRewrite']`: the first session's dir and failure and the child's write results.
-    Each of the three runs within `timeout`. A rewrite that fails raises as read_security does.
+    The child runs with the esptool, baud, reap grace and verbosity of `security`'s read (its `rom`).
+    The three share `timeout`; with none left before a step, the first session's Operation is
+    returned. A rewrite that fails raises as read_security does.
 
     An FTDI route (is_ftdi) takes no `security`: its ROM loader is out of reach, so the session
     reads EFUSE_RD_REPEAT_DATA1/2 over JTAG after its `reset init` (_read_security_jtag) and
@@ -1643,21 +1647,24 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
         if getattr(security, 'serial', None) != flasher.get('uid'):
             raise ValueError(f'security read of USJ {getattr(security, "serial", None)!r}: want read_security\'s '
                              f'Operation of the flashed USJ {flasher.get("uid")!r}')
-        security = admit_read(security)
+        read, security = security, admit_read(security)
     admitted = admit_segments(segments)
+    deadline = time.monotonic() + timeout
     first = _flash_session(flasher, admitted, chip, ftdi, security, workdir=workdir, timeout=timeout, openocd=openocd)
-    if ftdi or not stub_cannot_map(first):
+    if ftdi or not stub_cannot_map(first) or time.monotonic() >= deadline:
         return first
-    # the image the bootloader cannot map stays out of openocd's reach: rewrite it on the ROM loader, whose
-    # hard reset boots it, then program and read it back as any flash
-    rescue = _rom_session(flasher['uid'], chip=chip, workdir=workdir, timeout=timeout, retains_lock=True,
-                          esptool='esptool', run=None, baud=ESP_BAUD, reap_grace=None, verbose=False, quiet=True,
-                          ops=[{'op': 'write', 'addr': rec['offset'], 'file': rec['copy']} for rec in first.segments],
-                          what='ROM rewrite')
-    return _flash_session(flasher, admitted, chip, ftdi, admit_read(rescue), workdir=workdir, timeout=timeout,
-                          openocd=openocd, rom_rewrite={'session': first.session['dir'],
-                                                        'failure': first.session['failure'],
-                                                        'writes': list(rescue.results)})
+    rom = getattr(read, 'rom', None)
+    if not isinstance(rom, dict):
+        raise ValueError(f'security read {read!r:.200} carries no `rom` settings: want read_security\'s Operation')
+    rescue = _rom_session(flasher['uid'], chip=chip, workdir=workdir, timeout=deadline - time.monotonic(),
+                          retains_lock=True, quiet=True, what='ROM rewrite', **rom,
+                          ops=[{'op': 'write', 'addr': rec['offset'], 'file': rec['copy']} for rec in first.segments])
+    if time.monotonic() >= deadline:
+        return first
+    return _flash_session(flasher, admitted, chip, ftdi, admit_read(rescue), workdir=workdir,
+                          timeout=deadline - time.monotonic(), openocd=openocd,
+                          rom_rewrite={'session': first.session['dir'], 'failure': first.session['failure'],
+                                       'writes': list(rescue.results)})
 
 
 # flash_algorithm's log of a flasher stub that faulted in cmd_flash_map_get (esp_flash.c esp_algo_flash_mapping)
