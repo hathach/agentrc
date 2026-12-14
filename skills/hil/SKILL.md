@@ -394,7 +394,10 @@ recovery stay the contract's. Linux only.
   flasher stub faults reading the flash map of an image the bootloader did not
   boot) rewrites the segments on the ROM loader through `esptool_session.py`,
   whose security read must find both off first, then flashes again; the
-  Operation is the second session's, with `session['romRewrite']`.
+  Operation is the second session's, with `session['romRewrite']`. With no time
+  left before a step it is the first session's: after a rewrite, its
+  `romRewrite` carries `unverified` and no openocd read-back followed, so
+  `romRewrite` alone never proves a verified image.
   A USJ flash also requires `security`, the Operation `read_security(serial,
   chip=, workdir=, timeout=, retains_lock=True)` returns: its child proven
   ended (cleanup `done`) and its evidence, `{"flashEncryption": "off",
