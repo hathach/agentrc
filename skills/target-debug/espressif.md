@@ -394,9 +394,9 @@ under Attach and in `projects/tinyusb.md`.
   stub's `cmd_flash_map_get` at `flash probe` faults ("Stub exception on hart 0 @ 0x4fc19fac: PMP Load access fault",
   mtval 0x43ff8000, then "Failed to get flash maps: (0x2000)" and "Failed to probe flash, size 0 KB") whenever the
   bootloader did not map a valid app before `reset init`'s JTAG CPU reset: every probe after a write cut mid-app (3 of
-  3), after an esptool hard reset of that image (1 of 1), after erasing the app's first sector (1 of 1) and after esptool
-  left a valid image's chip in its ROM loader (1 of 1); every probe of a booted valid app passed (8 of 8). openocd then
-  writes nothing, so only the ROM loader restores a bootable image, which `hil_openocd_esp.py` does itself
+  3), after an esptool hard reset of that image (1 of 1), after erasing the app's first sector (1 of 1) and after
+  esptool left a valid image's chip in its ROM loader (1 of 1); every probe of a booted valid app passed (8 of 8).
+  openocd then writes nothing, so only the ROM loader restores a bootable image, which `hil_openocd_esp.py` does itself
   (`stub_cannot_map`). Inferred, not reproduced: a CI run's nine such faults with a valid image in flash came with
   full-speed enumeration attempts on the HS OTG port, which fits the ROM's OTG download device below.
 - Board: Function-EV v1.4 has no USJ connector; GPIO24 (D-) and GPIO25 (D+) are header J1 pins 27/28 behind 0 Ω
