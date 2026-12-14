@@ -822,16 +822,15 @@ def adapter_gone(pid, pidfd) -> tuple:
     except OSError as e:
         return False, f'its open files could not be listed ({e})'
     dups, usbfs = [], []
+    hold = hil_process.InterruptHold()     # deferring from here: a duplicate is listed before any signal acts
     try:
         for name in names:
-            hold = hil_process.InterruptHold()
-            try:
-                dup = getfd(pidfd, int(name))
-                if dup >= 0:
-                    dups.append(dup)
-                err = ctypes.get_errno()
-            finally:
-                hold.release()
+            hold.rearm()
+            dup = getfd(pidfd, int(name))
+            if dup >= 0:
+                dups.append(dup)
+            err = ctypes.get_errno()
+            hold.deliver()
             if dup < 0:
                 return False, f'its fd {name} could not be inspected ({os.strerror(err)})'
             events = _usbfs_events(dup)
@@ -849,8 +848,11 @@ def adapter_gone(pid, pidfd) -> tuple:
     except (OSError, ValueError) as e:
         return False, f'its open files could not be inspected ({e})'
     finally:
+        hold.deferring = True       # a store, no interrupt check: every duplicate is closed before a signal acts
         for dup in dups:
-            os.close(dup)
+            with contextlib.suppress(OSError):
+                os.close(dup)
+        hold.release()
 
 
 class Session:

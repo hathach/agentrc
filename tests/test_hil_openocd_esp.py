@@ -1571,14 +1571,24 @@ class AdapterGone(unittest.TestCase):
 
         def during_inspection(fd):
             raise KeyboardInterrupt
+        real_close, closes = os.close, []
+
+        def interrupted_close(fd):
+            real_close(fd)
+            closes.append(fd)
+            if len(closes) == 1:
+                signal.raise_signal(signal.SIGINT)      # lands mid-cleanup, with duplicates still to close
+
         for name, patch in (('acquisition', mock.patch.object(oe, '_pidfd_getfd', at_acquisition)),
-                            ('inspection', mock.patch.object(oe, '_usbfs_events', during_inspection))):
+                            ('inspection', mock.patch.object(oe, '_usbfs_events', during_inspection)),
+                            ('cleanup', mock.patch.object(oe.os, 'close', interrupted_close))):
             with self.subTest(name):
                 self.dups.clear()
                 opened = set(os.listdir('/proc/self/fd'))
                 with patch, self.assertRaises(KeyboardInterrupt):
                     self.gone()
                 self.assertEqual(set(os.listdir('/proc/self/fd')) - opened, set(), 'no duplicate left open')
+        self.assertGreater(len(closes), 1, 'the cleanup case closed more than one duplicate')
 
 
 class UsbfsEvents(unittest.TestCase):
