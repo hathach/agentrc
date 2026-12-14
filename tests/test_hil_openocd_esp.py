@@ -1467,11 +1467,19 @@ class RomRewrite(ProgrammingCase):
 
     def test_no_rewrite_once_the_timeout_is_spent(self):
         def spent(op, real=oe.stub_cannot_map):
-            time.sleep(2.1)
+            time.sleep(2.2)         # past BOOT_SETTLE (0 here) plus the timeout
             return real(op)
         with self.rewrite(), mock.patch.object(oe, 'stub_cannot_map', spent):
             op = self.flash_op(script={'flash probe 0': STUB_MAP_FAULT}, timeout=2)
         self.assertEqual((self.calls, op.returncode), ([], 1))
+
+    def test_a_rewrite_with_no_time_left_to_verify_it_is_returned_on_the_first_operation(self):
+        with self.rewrite(), mock.patch.object(oe, 'BOOT_SETTLE', 2.5):
+            op = self.flash_op(script={'flash probe 0': STUB_MAP_FAULT}, timeout=2)
+        self.assertEqual((len(self.calls), op.returncode), (1, 1))
+        self.assertEqual(op.session['romRewrite']['unverified'], 'no time left for the openocd session')
+        self.assertEqual(len(op.session['romRewrite']['writes']), 3)
+        self.assertEqual(self.tcl(), ['token?', 'init', 'reset init', 'flash probe 0', 'reset run', 'shutdown'])
 
     def test_a_security_read_without_its_rom_settings_is_refused_before_the_rewrite(self):
         with self.rewrite(), self.assertRaisesRegex(ValueError, 'carries no `rom` settings'):

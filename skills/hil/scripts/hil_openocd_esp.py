@@ -1630,8 +1630,10 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
     image, then by a second session, which programs and reads back as above and returns its Operation
     with `session['romRewrite']`: the first session's dir and failure and the child's write results.
     The child runs with the esptool, baud, reap grace and verbosity of `security`'s read (its `rom`).
-    The three share `timeout`; with none left before a step, the first session's Operation is
-    returned. A rewrite that fails raises as read_security does.
+    The three share one session's bound, BOOT_SETTLE plus `timeout`, beside each one's cleanup
+    allowance; with none left before a step, the first session's Operation is returned, carrying
+    `romRewrite` with `unverified` when the rewrite ran. A rewrite that fails raises as
+    read_security does.
 
     An FTDI route (is_ftdi) takes no `security`: its ROM loader is out of reach, so the session
     reads EFUSE_RD_REPEAT_DATA1/2 over JTAG after its `reset init` (_read_security_jtag) and
@@ -1649,9 +1651,9 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
                              f'Operation of the flashed USJ {flasher.get("uid")!r}')
         read, security = security, admit_read(security)
     admitted = admit_segments(segments)
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + BOOT_SETTLE + timeout       # one session's bound, as _run counts it
     first = _flash_session(flasher, admitted, chip, ftdi, security, workdir=workdir, timeout=timeout, openocd=openocd)
-    if ftdi or not stub_cannot_map(first) or time.monotonic() >= deadline:
+    if ftdi or not stub_cannot_map(first) or deadline <= time.monotonic():
         return first
     rom = getattr(read, 'rom', None)
     if not isinstance(rom, dict):
@@ -1659,12 +1661,13 @@ def flash_openocd_esp(flasher: dict, segments, *, security=None, workdir, timeou
     rescue = _rom_session(flasher['uid'], chip=chip, workdir=workdir, timeout=deadline - time.monotonic(),
                           retains_lock=True, quiet=True, what='ROM rewrite', **rom,
                           ops=[{'op': 'write', 'addr': rec['offset'], 'file': rec['copy']} for rec in first.segments])
-    if time.monotonic() >= deadline:
+    rewrite = {'session': first.session['dir'], 'failure': first.session['failure'], 'writes': list(rescue.results)}
+    left = deadline - time.monotonic() - BOOT_SETTLE
+    if left <= 0:
+        first.session['romRewrite'] = {**rewrite, 'unverified': 'no time left for the openocd session'}
         return first
-    return _flash_session(flasher, admitted, chip, ftdi, admit_read(rescue), workdir=workdir,
-                          timeout=deadline - time.monotonic(), openocd=openocd,
-                          rom_rewrite={'session': first.session['dir'], 'failure': first.session['failure'],
-                                       'writes': list(rescue.results)})
+    return _flash_session(flasher, admitted, chip, ftdi, admit_read(rescue), workdir=workdir, timeout=left,
+                          openocd=openocd, rom_rewrite=rewrite)
 
 
 # flash_algorithm's log of a flasher stub that faulted in cmd_flash_map_get (esp_flash.c esp_algo_flash_mapping)
