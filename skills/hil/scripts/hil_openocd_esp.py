@@ -989,15 +989,19 @@ class Session:
         """After a reset run that failed and returned: shutdown alone cannot reach the target."""
         if self.rec['init'] != 'ok' or not _receipt_is_ftdi(self.rec):
             return False
+        hold = hil_process.InterruptHold()     # no signal acts until the pidfd is closed
         try:
-            pidfd = os.pidfd_open(self.proc.pid)      # not reaped while it runs, so the pid is still its
-        except OSError as e:
-            self.adapter_loss = {'gone': False, 'evidence': f'pidfd_open: {e}'}
-        else:
             try:
-                self.adapter_loss = adapter_gone(self.proc.pid, pidfd)
-            finally:
-                os.close(pidfd)
+                pidfd = os.pidfd_open(self.proc.pid)      # not reaped while it runs, so the pid is still its
+            except OSError as e:
+                self.adapter_loss = {'gone': False, 'evidence': f'pidfd_open: {e}'}
+            else:
+                try:
+                    self.adapter_loss = adapter_gone(self.proc.pid, pidfd)
+                finally:
+                    os.close(pidfd)
+        finally:
+            hold.release()
         return self.adapter_loss['gone']
 
     def fail(self, stop):

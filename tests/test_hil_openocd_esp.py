@@ -1445,13 +1445,22 @@ class FtdiProgramming(ProgrammingCase):
         self.assertFalse(oe.pending_refusal(SERIAL))
 
 
+def getfd_usable(pidfd, fd):
+    """Whether the real pidfd_getfd duplicates the child's `fd`: known as syscall 438 yet still deniable
+    (ptrace access mode, a seccomp filter)."""
+    getfd = oe._pidfd_getfd()
+    dup = -1 if getfd is None else getfd(pidfd, fd)
+    if dup < 0:
+        return False
+    os.close(dup)
+    return True
+
+
 class AdapterGone(unittest.TestCase):
     """adapter_gone on a real child's open files through the real pidfd_getfd; which of them count as
     usbfs, and their poll revents, are faked by inode (a usbfs file needs a disconnected device)."""
 
     def setUp(self):
-        if oe._pidfd_getfd() is None:
-            self.skipTest('pidfd_getfd is not syscall 438 here')
         self.r1, self.w1 = os.pipe()
         self.r2, self.w2 = os.pipe()
         self.addCleanup(lambda: [os.close(fd) for fd in (self.r1, self.w1, self.r2, self.w2)])
@@ -1463,6 +1472,8 @@ class AdapterGone(unittest.TestCase):
         self.child.stdout.readline()        # started: no startup file still opening or closing
         self.pidfd = os.pidfd_open(self.child.pid)
         self.addCleanup(os.close, self.pidfd)
+        if not getfd_usable(self.pidfd, self.r1):
+            self.skipTest('pidfd_getfd is unavailable or denied here')
         self.usbfs = {}         # inode -> revents of a file treated as usbfs
         self.dups = []
         self.real_getfd = oe._pidfd_getfd()
@@ -1632,8 +1643,6 @@ class UsbfsEvents(unittest.TestCase):
 
     @unittest.skipUnless(os.access('/dev/bus/usb/001/001', os.R_OK), 'no readable usbfs root hub node')
     def test_a_live_usbfs_file_through_the_real_kernel_is_no_proof(self):
-        if oe._pidfd_getfd() is None:
-            self.skipTest('pidfd_getfd is not syscall 438 here')
         child = subprocess.Popen([sys.executable, '-c', 'import os, time\n'
                                   'fd = os.open("/dev/bus/usb/001/001", os.O_RDONLY); print(fd, flush=True)\n'
                                   'time.sleep(60)'], stdout=subprocess.PIPE, text=True)
@@ -1642,6 +1651,8 @@ class UsbfsEvents(unittest.TestCase):
         child.stdout.readline()
         pidfd = os.pidfd_open(child.pid)
         self.addCleanup(os.close, pidfd)
+        if not getfd_usable(pidfd, 1):
+            self.skipTest('pidfd_getfd is unavailable or denied here')
         loss = oe.adapter_gone(child.pid, pidfd)
         self.assertFalse(loss['gone'])
         self.assertRegex(loss['evidence'], r'usbfs fd \d+ is still connected \(poll revents 0x0\)')
@@ -1702,6 +1713,24 @@ class FtdiLoss(SessionCase):
         self.assertEqual(self.tcl(), ['token?', 'init', 'reset run', 'shutdown'])
         self.assertIn('still runs after shutdown', op.session['failure'])
         self.assertPending(op)
+
+    def test_an_interrupt_while_asking_propagates_and_leaves_no_pidfd(self):
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, old)
+        real_open = os.pidfd_open
+
+        def interrupted_open(pid):
+            pidfd = real_open(pid)
+            signal.raise_signal(signal.SIGINT)      # lands between the syscall and the try that closes it
+            return pidfd
+        session = oe.Session.__new__(oe.Session)
+        session.rec, session.proc = {'init': 'ok'}, types.SimpleNamespace(pid=os.getpid())
+        opened = set(os.listdir('/proc/self/fd'))
+        with self.fake_adapter_gone(False), mock.patch.object(oe, '_receipt_is_ftdi', lambda rec: True), \
+                mock.patch.object(oe.os, 'pidfd_open', interrupted_open), self.assertRaises(KeyboardInterrupt):
+            session._lost_adapter()
+        self.assertEqual(self.asked, [os.getpid()])
+        self.assertEqual(set(os.listdir('/proc/self/fd')) - opened, set(), 'no pidfd left open')
 
     def test_a_withdrawal_that_fails_keeps_the_end(self):
         """The closed receipt stands; the latched run's own recheck (pending_refusal) then retires the entry it
