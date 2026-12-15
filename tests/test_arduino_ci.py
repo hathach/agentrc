@@ -780,6 +780,16 @@ class FirmwareOnly(Checkout):
         self.assertIn('no packed tree', by['rig_jlink']['detail'])
         self.assertEqual([p for p in self.state.rglob('*') if p.name == 'RAN'], [])
 
+    def test_an_agentrc_drift_is_one_boards_refusal_and_keeps_the_finished_ones(self):
+        self.fork('rig_esp', {'echo.ino.elf': elf32(0), 'app.bin': b'app', 'boot.bin': b'boot',
+                              'flash_args': b'--flash_mode dio\n0x0 boot.bin\n0x10000 app.bin\n'})
+        drift = R.B.agentrc_source.SourceError('agentrc changed since it was loaded')
+        with mock.patch.object(R.B, 'contract_identity', side_effect=[R.B.contract_identity(), drift]):
+            rc, s = self.run_cmd('-b', BOARD, '-b', 'rig_esp')
+        self.assertEqual((rc, [b['verdict'] for b in s['boards']]), (1, ['pass', 'not-run']))
+        self.assertIn(str(drift), s['boards'][1]['detail'])
+        self.assertEqual(json.loads((self.state / f'{HEAD_RUN}-1' / C.SUMMARY).read_text()), s)
+
     def test_run_refuses_a_dirty_checkout_and_a_profile_whose_check_needs_the_build(self):
         (self.root / 'library.properties').write_text('changed\n')
         self.assertEqual(self.run_cmd('-b', BOARD)[0], 2)

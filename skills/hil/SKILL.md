@@ -213,7 +213,8 @@ itself runs its own harness directly.
 
 - Take the files with `scripts/fork_firmware.py`: `admit_files` copies exactly the ones named, refusing a link, an
   unplain path, an oversized or changed file. Pass an ESP-IDF `flash_args` through `scripts/hil_flash.py`'s
-  `flash_args_layout_problem` before it reaches esptool. A tool never runs in a directory holding anything else of the fork's.
+  `flash_args_layout_problem` before it reaches esptool. A tool never runs in a directory holding anything else of
+  the fork's.
 - Derive what the battery relies on (chip, flasher, span, segments) from the default branch or the image bytes; a
   value only the fork states is checked for form and reported, never put in an argv unchecked.
 - Report the fork's commit and the harness's, and say when the pull request changes HIL files, which did not run.

@@ -523,7 +523,7 @@ def cmd_run(a):
                 admit_tree(src, b, a.head, a.run_id, roster_rel)
                 tree.parent.mkdir()   # the parent first: a rename, not move()'s copy fallback
                 shutil.move(src, tree)
-        except (Refused, H.Refused, F.Refused, R.core.RemoteError, OSError) as e:
+        except (Refused, H.Refused, F.Refused, R.core.RemoteError, R.B.agentrc_source.SourceError, OSError) as e:
             results.append(finish(new_result(b), 'not-run', f'not run: {e}'))
             continue
         results.append(run_board(b, tree, out, roster_rel, clock, a.lock_wait, stop))
