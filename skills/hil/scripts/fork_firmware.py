@@ -10,6 +10,7 @@ that would give esptool more than the image layout. Both raise Refused, a ValueE
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import os
@@ -58,23 +59,33 @@ def safe_path(rel) -> bool:
 
 
 def read_file(src, rel, max_file=MAX_FILE) -> bytes:
-    """The bytes of the regular file `rel` under `src`, reached through no link; Refused otherwise."""
+    """The bytes of the regular file `rel` under the dir `src`, opened through no link (`src` itself included) and
+    checked on the open file; Refused otherwise."""
     if not safe_path(rel):
         raise Refused(f'{rel!r}: not a plain relative path')
-    path = Path(src)
+    *dirs, name = rel.split('/')
+    fd = None
     try:
-        for part in rel.split('/'):
-            path = path / part
-            if stat.S_ISLNK(path.lstat().st_mode):
-                raise Refused(f'{rel}: reached through a link')
-        st = path.lstat()
-        if not stat.S_ISREG(st.st_mode):
+        fd = os.open(src, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        for part in dirs:
+            parent, fd = fd, os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(parent)
+        # non-blocking: a FIFO's open would wait for its writer
+        parent, fd = fd, os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        os.close(parent)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise Refused(f'{rel}: not a regular file')
-        if st.st_size > max_file:
-            raise Refused(f'{rel}: {st.st_size} bytes, over the {max_file} limit')
-        return path.read_bytes()
+        with open(fd, 'rb', closefd=False) as f:
+            data = f.read(max_file + 1)
     except OSError as e:
-        raise Refused(f'{rel}: {e.strerror or e}') from None
+        why = 'reached through a link or no directory' if e.errno in (errno.ELOOP, errno.ENOTDIR) else e.strerror
+        raise Refused(f'{rel}: {why or e}') from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(data) > max_file:
+        raise Refused(f'{rel}: over the {max_file} bytes limit')
+    return data
 
 
 def admit_files(src, dest, files, *, max_file=MAX_FILE, max_total=MAX_TOTAL) -> dict:

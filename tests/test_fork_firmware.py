@@ -6,9 +6,11 @@ import unittest
 if os.name == 'nt':
     raise unittest.SkipTest('the hil scripts need fcntl')
 
+import contextlib
 import hashlib
 import sys
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from helpers import guard_survivors, load_arduino_engine, tmpdir  # noqa: E402
 
@@ -58,6 +60,28 @@ class AdmitFiles(unittest.TestCase):
             with self.subTest(rel=rel):
                 self.assertRefused('through a link', {rel: None})
         self.assertFalse(self.dest.exists())
+        (self.tmp / 'src-link').symlink_to(self.src, target_is_directory=True)
+        with self.assertRaises(F.Refused):
+            F.admit_files(self.tmp / 'src-link', self.dest, {ELF: None})
+
+    def test_checks_the_file_it_opened_and_bounds_the_read(self):
+        """A file that grows between its check and its read stays inside the limit."""
+        real = os.fstat
+
+        def grow(fd):
+            st = real(fd)
+            (self.src / 'b.bin').write_bytes(b'grown')
+            return st
+        (self.src / 'b.bin').write_bytes(b'x')
+        with mock.patch.object(F.os, 'fstat', grow):
+            self.assertRefused('over the 1 bytes limit', {'b.bin': None}, max_file=1)
+
+    def test_leaves_no_descriptor_open(self):
+        before = len(os.listdir('/proc/self/fd'))
+        for rel in (ELF, 'build/gone/x.bin', 'build/hil', f'{ELF}/x'):
+            with contextlib.suppress(F.Refused):
+                F.read_file(self.src, rel)
+        self.assertEqual(len(os.listdir('/proc/self/fd')), before)
 
     def test_refuses_what_is_no_regular_file(self):
         os.mkfifo(self.src / 'fifo.bin')   # a read would block
@@ -67,7 +91,7 @@ class AdmitFiles(unittest.TestCase):
 
     def test_refuses_sizes_past_the_limits_and_a_changed_file(self):
         (self.src / 'b.bin').write_bytes(b'four')
-        self.assertRefused('over the 3 limit', {'b.bin': None}, max_file=3)
+        self.assertRefused('over the 3 bytes limit', {'b.bin': None}, max_file=3)
         self.assertRefused('total limit', {ELF: None, 'b.bin': None}, max_total=6)
         self.assertRefused('does not hash', {'b.bin': '0' * 64})
 

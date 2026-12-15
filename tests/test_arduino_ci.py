@@ -745,6 +745,13 @@ class FirmwareOnly(Checkout):
                 self.write_record()
                 self.assertRefused(why)
 
+    def test_refuses_a_file_the_image_does_not_use(self):
+        elf = elf32(self.BP.BOARDS[BOARD]['span'][0])
+        for extra in ('extra.elf', 'flash_args', 'app.bin'):
+            with self.subTest(extra=extra):
+                self.fork(BOARD, {'echo.ino.elf': elf, extra: b'--port /etc/passwd'})
+                self.assertRefused(extra)
+
     def test_refuses_an_image_that_is_linked_malformed_or_outside_the_board(self):
         self.fork(BOARD, {'echo.ino.elf': b'\x7fELF'})
         self.assertRefused('unreadable image')

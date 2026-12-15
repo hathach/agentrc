@@ -294,6 +294,8 @@ def firmware_sketch(rec, board, example, src, tree, image):
         raise Refused(f'{name}: {why}')
     files, segments, spans = found
     rels = [f.relative_to(tree).as_posix() for f in files]
+    if extra := sorted(set(s['sha256']) - set(rels)):
+        raise Refused(f'{name}: {extra[:3]} are no part of its {image} image')
     return name, {'example': example, 'fqbn': fqbn, 'buildDir': build_dir, 'elf': rels[0],
                   'hex': rels[1] if hexfile else None, 'image': image, 'loadSpans': [list(x) for x in spans],
                   'vidPid': vid_pid,
