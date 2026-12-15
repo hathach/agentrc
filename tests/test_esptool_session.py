@@ -45,7 +45,14 @@ STUB_ESPTOOL = {
             log('connect', port, connect_mode); return Esp()
         def run_stub(esp): log('stub'); return esp
         def attach_flash(esp): log('attach')
+        def detect_flash_size(esp): return os.environ.get('STUB_FLASH_SIZE', '16MB') or None
+        def flash_size_bytes(size): return None if size is None else int(size[:-2]) << {'KB': 10, 'MB': 20}[size[-2:]]
         def reset_chip(esp, mode): log('reset', mode)
+        def write_flash(esp, addr_data, **kw):
+            for addr, data in addr_data:
+                log('write', addr, len(data), kw)
+                if os.environ.get('STUB_CORRUPT'):
+                    raise RuntimeError('MD5 of file does not match data in flash!')
     '''),
 }
 
@@ -90,12 +97,57 @@ class EsptoolSession(unittest.TestCase):
         self.assertEqual(calls[2], ['baud', 921600])
         self.assertEqual(calls[-2], ['reset', 'hard-reset'])
 
-    def test_a_write_is_refused(self):
-        code, out, calls = self.session([{'op': 'write', 'addr': 0x8000, 'file': str(self.tmp / 'seg.bin')}])
-        self.assertEqual((code, out['ok'], out['results']), (1, False, []))
-        self.assertIn("unknown op 'write'", out['error'])
-        self.assertEqual(calls[-1], ['close'])
+    def test_a_write_keeps_the_header_and_checks_the_md5_after_a_security_read_finds_both_off(self):
+        seg = self.tmp / 'seg.bin'
+        seg.write_bytes(b'\xe9' + os.urandom(999))
+        code, out, calls = self.session([{'op': 'security'}, {'op': 'write', 'addr': 0x10000, 'file': str(seg)}])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out['results'][1], {'op': 'write', 'size': 1000})
+        self.assertIn(['write', 0x10000, 1000, {'flash_freq': 'keep', 'flash_mode': 'keep', 'flash_size': 'keep'}],
+                      calls)
+        self.assertEqual(calls[-2], ['reset', 'hard-reset'])
+
+    def test_a_write_is_refused_without_a_security_read_that_finds_both_off(self):
+        seg = self.tmp / 'seg.bin'
+        seg.write_bytes(b'\x01' * 16)
+        write = {'op': 'write', 'addr': 0x8000, 'file': str(seg)}
+        for ops, env in (([write], {}), ([{'op': 'security'}, write], {'STUB_SECURITY': '[1, 0, 0, 0]'}),
+                         ([{'op': 'security'}, write], {'STUB_SECURITY': '[0, 0, 1, 0]'}),
+                         *(([{'op': 'security'}, write], {'STUB_SECURITY': f'[0, {n}, 0, 0]'}) for n in (3, 5, 6))):
+            with self.subTest(ops=ops, env=env):
+                code, out, calls = self.session(ops, **env)
+                self.assertEqual((code, out['ok']), (1, False))
+                self.assertIn('flash encryption and secure boot off', out['error'])
+                self.assertNotIn('write', [c[0] for c in calls])
+                self.assertNotIn('reset', [c[0] for c in calls])
+                self.assertEqual(calls[-1], ['close'])
+
+    def test_a_failed_write_is_reported_without_a_reset(self):
+        seg = self.tmp / 'seg.bin'
+        seg.write_bytes(b'\x01' * 16)
+        code, out, calls = self.session([{'op': 'security'}, {'op': 'write', 'addr': 0x8000, 'file': str(seg)}],
+                                        STUB_CORRUPT='1')
+        self.assertEqual((code, [r['op'] for r in out['results']]), (1, ['security']))
+        self.assertIn('MD5 of file does not match', out['error'])
         self.assertNotIn('reset', [c[0] for c in calls])
+
+    def test_no_write_runs_unless_every_write_fits_the_detected_flash(self):
+        small, big = self.tmp / 'small.bin', self.tmp / 'big.bin'
+        small.write_bytes(b'\x01' * 16)
+        big.write_bytes(b'\x02' * 0x1001)
+        ops = [{'op': 'security'}, {'op': 'write', 'addr': 0x0, 'file': str(small)},
+               {'op': 'write', 'addr': 0x10000, 'file': str(small)}, {'op': 'write', 'addr': 0x3f000, 'file': str(big)}]
+        for size, error in (('256KB', 'ends at 0x40001, past the 262144-byte flash'), ('', 'not detected')):
+            with self.subTest(size=size):
+                code, out, calls = self.session(ops, STUB_FLASH_SIZE=size)
+                self.assertEqual((code, out['ok'], [r['op'] for r in out['results']]), (1, False, ['security']))
+                self.assertIn(error, out['error'])
+                self.assertNotIn('write', [c[0] for c in calls])
+                self.assertNotIn('reset', [c[0] for c in calls])
+                self.assertEqual(calls[-1], ['close'])
+        code, out, calls = self.session(ops, STUB_FLASH_SIZE='512KB')
+        self.assertEqual(code, 0, out)
+        self.assertEqual([c[1] for c in calls if c[0] == 'write'], [0x0, 0x10000, 0x3f000])
 
     def test_no_reset_leaves_the_chip_alone(self):
         code, out, calls = self.session([{'op': 'md5', 'addr': 0, 'size': 0x1000}], after='no-reset')

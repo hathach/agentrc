@@ -390,6 +390,15 @@ under Attach and in `projects/tinyusb.md`.
   established, so budget one breakpoint per session on that version. `set ESP_ONLYCPU 1` degrades to cpu0-only debugging
   when cpu1's examination fails (`OCD_ID = 00000000` in the log; carried over), and a breakpoint in a task scheduled on
   the other core then never hits.
+- Flashing over the USJ (openocd 20260703, chip v1.0, `espressif_p4_function_ev` on ci.lan, 2026-12-14): the flasher
+  stub's `cmd_flash_map_get` at `flash probe` faults ("Stub exception on hart 0 @ 0x4fc19fac: PMP Load access fault",
+  mtval 0x43ff8000, then "Failed to get flash maps: (0x2000)" and "Failed to probe flash, size 0 KB") whenever the
+  bootloader did not map a valid app before `reset init`'s JTAG CPU reset: every probe after a write cut mid-app (3 of
+  3), after an esptool hard reset of that image (1 of 1), after erasing the app's first sector (1 of 1) and after
+  esptool left a valid image's chip in its ROM loader (1 of 1); every probe of a booted valid app passed (8 of 8).
+  openocd then writes nothing, so only the ROM loader restores a bootable image, which `hil_openocd_esp.py` does itself
+  (`stub_cannot_map`). Inferred, not reproduced: a CI run's nine such faults with a valid image in flash came with
+  full-speed enumeration attempts on the HS OTG port, which fits the ROM's OTG download device below.
 - Board: Function-EV v1.4 has no USJ connector; GPIO24 (D-) and GPIO25 (D+) are header J1 pins 27/28 behind 0 Ω
   resistors (schematic book 2064 p2-3), and swapped D+/D- wiring enumerates as "new low-speed USB device" with error -71
   where the right wiring shows "new full-speed" (rig, 2026-09); HS OTG on the J15 Type-C and the J18 Type-A in parallel

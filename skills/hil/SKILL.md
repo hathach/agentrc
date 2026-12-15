@@ -407,7 +407,14 @@ recovery stay the contract's. Linux only.
   `sha256`), verifies each and reads every one back;
   `segments_from_flash_args(build_dir, chip, timeout=)` gives them from an
   ESP-IDF build's `flash_args`, refusing a build openocd would not write as
-  esptool does.
+  esptool does. A USJ flash whose probe fails as `stub_cannot_map` says (the
+  flasher stub faults reading the flash map of an image the bootloader did not
+  boot) rewrites the segments on the ROM loader through `esptool_session.py`,
+  whose security read must find both off first, then flashes again; the
+  Operation is the second session's, with `session['romRewrite']`. With no time
+  left before a step it is the first session's: after a rewrite, its
+  `romRewrite` carries `unverified` and no openocd read-back followed, so
+  `romRewrite` alone never proves a verified image.
   A USJ flash also requires `security`, the Operation `read_security(serial,
   chip=, workdir=, timeout=, retains_lock=True)` returns: its child proven
   ended (cleanup `done`) and its evidence, `{"flashEncryption": "off",
@@ -473,7 +480,8 @@ recovery stay the contract's. Linux only.
   operation and logs a session it leaves pending; anything else is refused
   before any access, and a consumer calls `refusal(retains_lock=True)` before
   its own preparatory sessions. Each operation is one session, bounded by its
-  `timeout`, that is never killed (it starts without `hil_lock`'s `ENV_DROP`,
+  `timeout` (a flash with a ROM rewrite runs three within it), that is never
+  killed (it starts without `hil_lock`'s `ENV_DROP`,
   so neither a CI job's end nor a terminal's cleanup ends it): it ends with `reset run` and a confirmed shutdown, or leaves
   cleanup `pending` with the session's receipt, which the caller logs as
   retained in the board's cleanup log, and no retry, restore or test of that
