@@ -204,6 +204,23 @@ helper and any cleanup state.
   `jlink_serial_candidates` decide whether a J-Link's zero-padded serial is a
   roster uid.
 
+## Fork pull requests
+
+A fork's pull request gets its firmware tested, never its programs run, on the rig. Everything the rig runs (workflow,
+harness, roster, agentrc) comes from the default branch, in a `workflow_run` job; the fork supplies the firmware a
+hosted runner built, what its record says of it, and which roster boards to test. A pull request from the repository
+itself runs its own harness directly.
+
+- Take the files with `scripts/fork_firmware.py`: `admit_files` copies exactly the ones named, refusing a link, an
+  unplain path, an oversized or changed file. Pass an ESP-IDF `flash_args` through `scripts/hil_flash.py`'s
+  `flash_args_layout_problem` before it reaches esptool. A tool never runs in a directory holding anything else of
+  the fork's.
+- Derive what the battery relies on (chip, flasher, span, segments) from the default branch or the image bytes; a
+  value only the fork states is checked for form and reported, never put in an argv unchecked.
+- Report the fork's commit and the harness's, and say when the pull request changes HIL files, which did not run.
+- A fork can still edit its own `pull_request` workflow to ask for the runner; only GitHub's approval setting stops
+  that.
+
 ## Farm check
 
 A farm check tells whether each board of the host's roster is present: exactly

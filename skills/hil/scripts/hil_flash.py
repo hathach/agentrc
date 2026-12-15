@@ -822,12 +822,39 @@ def flash_args_tokens(text) -> tuple:
     option as (token, value), its value the next token unless the token carries `=` or none is
     left (None), then the "<offset> <file>" pairs, None unless whole pairs follow. shlex.split's
     errors propagate."""
-    tokens, options = shlex.split(text), []
-    while tokens and tokens[0].startswith('-'):
-        opt = tokens.pop(0)
-        options.append((opt, tokens.pop(0) if '=' not in opt and tokens else None))
-    pairs = list(zip(tokens[::2], tokens[1::2])) if tokens and not len(tokens) % 2 else None
+    tokens, options, i = shlex.split(text), [], 0
+    while i < len(tokens) and tokens[i].startswith('-'):
+        opt, value, i = tokens[i], None, i + 1
+        if '=' not in opt and i < len(tokens):
+            value, i = tokens[i], i + 1
+        options.append((opt, value))
+    rest = tokens[i:]
+    pairs = list(zip(rest[::2], rest[1::2])) if rest and not len(rest) % 2 else None
     return options, pairs
+
+
+# what esptool applies to an image header as it writes; another option (--encrypt...) changes more
+FLASH_LAYOUT_OPTIONS = {f'--flash{sep}{key}' for sep in '-_' for key in ('mode', 'freq', 'size')}
+
+
+def flash_args_layout_problem(text, files) -> str:
+    """Why a flash_args not built here (a fork's) says more than an image layout ('' when it does not): its options are
+    FLASH_LAYOUT_OPTIONS, each once with a plain value, and its pairs place only `files`, names the caller checked.
+    esptool_input_problem takes any option, as a build of one's own may need."""
+    try:
+        options, pairs = flash_args_tokens(text)
+    except ValueError as e:
+        return f'flash_args: {e}'
+    given = [(*opt.split('=', 1), value)[:2] for opt, value in options]
+    for opt, value in given:
+        if opt not in FLASH_LAYOUT_OPTIONS or not re.fullmatch(r'[A-Za-z0-9]+', value or ''):
+            return f'flash_args: option {opt} {value!r}'
+    names = [opt.replace('-', '_') for opt, _ in given]
+    if len(names) != len(set(names)):
+        return 'flash_args: an option is given twice'
+    if not pairs or not all(re.fullmatch(r'0x[0-9a-fA-F]+|[0-9]+', offset) and f in files for offset, f in pairs):
+        return f'flash_args: want "<offset> <file>" pairs of {sorted(files)}'
+    return ''
 
 
 def esptool_input_problem(chip, flash_args, cwd) -> str:

@@ -397,6 +397,24 @@ class Roster(Base):
                 with self.assertRaisesRegex(H.Refused, why):
                     H.load_roster(path)
 
+    def test_a_malformed_arduino_field_is_refused(self):
+        data = json.loads(self.roster.read_text())
+        for value in (None, 'x', [], {'tests': None}, {'tests': 5}, {'tests': 'echo'}, {'tests': [{}]}):
+            for b in data['boards']:
+                if b['name'] == 'rig_ocd':
+                    b['arduino'] = value
+            self.roster.write_text(json.dumps(data))
+            with self.subTest(value=value), self.assertRaisesRegex(H.Refused, 'rig_ocd: arduino'):
+                H.load_roster(self.roster)
+        H.load_roster(fake.roster(self.roster, rig_ocd={'arduino': None}))   # absent
+
+    def test_a_roster_nested_too_deep_is_refused(self):
+        text = self.roster.read_text()
+        for depth in (900, 100000):   # past copy.deepcopy's limit, past the JSON parser's
+            self.roster.write_text(text.replace('{', '{"x": ' + '[' * depth + ']' * depth + ', ', 1))
+            with self.subTest(depth=depth), self.assertRaisesRegex(H.Refused, r'roster .*ci\.json: '):
+                H.load_roster(self.roster)
+
     def test_a_host_board_needs_the_profiles_host_step(self):
         del self.HP.step_host
         with self.assertRaisesRegex(H.Refused, 'rig_host: a host board, and this harness has no host step'):

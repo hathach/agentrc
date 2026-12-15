@@ -1129,6 +1129,9 @@ def run_tests(names):
 
 # ---- images
 
+MAX_PHNUM = 64   # a linked firmware has a handful; elf_section_spans scans them all for each section
+
+
 def _elf32(path):
     data = Path(path).read_bytes()
     if data[:4] != b'\x7fELF' or data[4] != 1 or data[5] != 1:
@@ -1140,6 +1143,8 @@ def _segments(data):
     """(p_offset, p_paddr, p_filesz) of every PT_LOAD with file bytes."""
     phoff, = struct.unpack_from('<I', data, 28)
     phentsize, phnum = struct.unpack_from('<HH', data, 42)
+    if phnum > MAX_PHNUM:
+        raise ValueError(f'{phnum} ELF program headers, more than {MAX_PHNUM}')
     out = []
     for i in range(phnum):
         p_type, p_offset, _, p_paddr, p_filesz = struct.unpack_from('<IIIII', data, phoff + i * phentsize)
@@ -1456,6 +1461,60 @@ def agentrc_mismatch(recorded, *, check_drift=True):
     return agentrc_source.mismatch(recorded, P.AGENTRC, commit=False, check_drift=check_drift)
 
 
+def image_fields(image, build_dir, root, lo, hi):
+    """(the record fields of the sketch built in `build_dir`, its paths `root`-relative, what `image` flashes and writes
+    read from the files themselves, '') or (None, why): one it needs is missing, or it writes outside [lo, hi)."""
+    elf, hexfile = next(build_dir.glob('*.ino.elf'), None), next(build_dir.glob('*.ino.hex'), None)
+    if not elf:
+        return None, 'the build made no ELF'
+    files, segments = [elf] + ([hexfile] if hexfile else []), None
+    if image == 'elf':
+        spans = elf_load_spans(elf)
+    elif image == 'esptool':
+        segments, why = esp_segments(build_dir, lo)
+        if why:
+            return None, why
+        spans = [[off, off + (build_dir / name).stat().st_size] for off, name in segments]
+        files += [build_dir / 'flash_args'] + [build_dir / name for _, name in segments]
+    elif not hexfile:
+        return None, 'a J-Link board flashes the HEX, and this build made none'
+    else:
+        spans = merge([(s, s + len(b)) for s, b in hex_runs(hexfile)])
+        if spans != elf_section_spans(elf):
+            return None, f'HEX runs {spans} differ from the ELF sections {elf_section_spans(elf)}'
+    if not spans or any(s < lo or e > hi for s, e in spans):
+        return None, f'the {image.upper()} writes {[(hex(s), hex(e)) for s, e in spans]} outside the board span ' \
+                     f'[{lo:#x}, {hi:#x})'
+    paths = {f: f.relative_to(root).as_posix() for f in files}
+    return {'elf': paths[elf], 'hex': paths[hexfile] if hexfile else None, 'image': image,
+            'loadSpans': [[s, e] for s, e in spans], 'sha256': {p: sha256(f) for f, p in paths.items()},
+            **({'segments': [[o, n] for o, n in segments]} if segments else {})}, ''
+
+
+def board_image(board, flasher):
+    """(the image kind `flasher` writes on `board`, base_runs(board)'s runs, '') or (None, None, why)."""
+    if flasher not in IMAGE_KIND:
+        return None, None, f'{board}: flasher {flasher!r} has no image kind; must be one of {sorted(IMAGE_KIND)}'
+    base, why = base_runs(board)
+    if why:
+        return None, None, f'{board}: base image: {why}'
+    if base is not None and flasher != 'jlink':
+        return None, None, f'{board}: a base image is checked and written through J-Link only, this roster flashes ' \
+                           f'it with {flasher}'
+    return IMAGE_KIND[flasher], base, ''
+
+
+def checkout_fields(board, roster_path, base):
+    """The record fields this checkout decides, whoever built the images: `base` is base_runs(board)'s."""
+    return {'library': P.LIBRARY_NAME, 'board': board, 'fqbn': P.BOARDS[board]['fqbn'],
+            'roster': {'path': rel(roster_path), 'sha256': sha256(roster_path)}, **contract_identity(),
+            'agentrcSource': {'source': P.AGENTRC['source'], 'dirty': P.AGENTRC['dirty']},
+            'span': list(P.BOARDS[board]['span']), 'role': role(board),
+            **({'chip': P.BOARDS[board]['chip']} if 'chip' in P.BOARDS[board] else {}),
+            **({'base': {'files': {f: sha256(P.ROOT / f) for f in P.BOARDS[board]['base']},
+                         'segments': [[s, s + len(d)] for s, d in base]}} if base is not None else {})}
+
+
 def make_record(args, board, rows, before, diff, roster_path, prepared):
     """The HIL's build record, or (None, error)."""
     after, _ = source_identity()
@@ -1464,16 +1523,9 @@ def make_record(args, board, rows, before, diff, roster_path, prepared):
         return None, 'the source changed while building'
     lo, hi = P.BOARDS[board]['span']
     entry = rig_roster(roster_path)[board]
-    flasher = entry['flasher']['name']
-    if flasher not in IMAGE_KIND:
-        return None, f'{board}: flasher {flasher!r} has no image kind; must be one of {sorted(IMAGE_KIND)}'
-    base, why = base_runs(board)
+    image, base, why = board_image(board, entry['flasher']['name'])
     if why:
-        return None, f'{board}: base image: {why}'
-    if base is not None and flasher != 'jlink':
-        return None, f'{board}: a base image is checked and written through J-Link only, this roster flashes it ' \
-                     f'with {flasher}'
-    image = IMAGE_KIND[flasher]   # what the harness flashes for this probe
+        return None, why
     host = role(board) == 'host'
     sketches = {}
     for row in rows:
@@ -1481,26 +1533,9 @@ def make_record(args, board, rows, before, diff, roster_path, prepared):
         vid_pid = None if host else P.vid_pid(build_dir, board, entry)
         if not vid_pid and not host:
             return None, f'{row["example"]}: its VID:PID could not be resolved (the profile\'s vid_pid)'
-        elf = next(build_dir.glob('*.ino.elf'))
-        hexfile = next(build_dir.glob('*.ino.hex'), None)
-        files, segments = [elf] + ([hexfile] if hexfile else []), None
-        if image == 'elf':
-            spans = elf_load_spans(elf)
-        elif image == 'esptool':
-            segments, why = esp_segments(build_dir, lo)
-            if why:
-                return None, f'{row["example"]}: {why}'
-            spans = [[off, off + (build_dir / name).stat().st_size] for off, name in segments]
-            files += [build_dir / 'flash_args'] + [build_dir / name for _, name in segments]
-        elif not hexfile:
-            return None, f'{row["example"]}: a {flasher} board flashes the HEX, and this build made none'
-        else:
-            spans = merge([(s, s + len(b)) for s, b in hex_runs(hexfile)])
-            if spans != elf_section_spans(elf):
-                return None, f'{row["example"]}: HEX runs {spans} differ from the ELF sections {elf_section_spans(elf)}'
-        if not spans or any(s < lo or e > hi for s, e in spans):
-            return None, f'{row["example"]}: the {image.upper()} writes {[(hex(s), hex(e)) for s, e in spans]} ' \
-                         f'outside the board span [{lo:#x}, {hi:#x})'
+        fields, why = image_fields(image, build_dir, P.ROOT, lo, hi)
+        if why:
+            return None, f'{row["example"]}: {why}'
         if not args.experimental:
             # a core's bundled copy lags the library between core releases: recorded, the report shows the drift
             bad = [h['path'] for h in row['foreignHeaders'] if not h['matches'] and not h['core']]
@@ -1509,40 +1544,30 @@ def make_record(args, board, rows, before, diff, roster_path, prepared):
                              f'checkout: {bad}'
         extra = {}
         if getattr(P, 'record_check', None):
-            extra, why = P.record_check(board, {**row, 'loadSpans': spans}, build_dir, entry)
+            extra, why = P.record_check(board, {**row, 'loadSpans': [tuple(x) for x in fields['loadSpans']]}, build_dir, entry)
             if why:
                 return None, f'{row["example"]}: {why}'
         if Path(row['example']).name in sketches:
             return None, f'{row["example"]}: another sketch of this record has its basename'
         sketches[Path(row['example']).name] = {
             'example': row['example'], 'fqbn': row.get('fqbn', P.BOARDS[board]['fqbn']), 'buildDir': row['buildDir'],
-            'elf': rel(elf),
-            'hex': rel(hexfile) if hexfile else None, 'image': image, 'loadSpans': [[s, e] for s, e in spans],
-            'vidPid': vid_pid, 'foreignHeaders': row['foreignHeaders'], 'libraries': row.get('libraries', []),
+            **fields, 'vidPid': vid_pid, 'foreignHeaders': row['foreignHeaders'], 'libraries': row.get('libraries', []),
             **({'source': source_of(row['example'])} if row['example'] in named_builds() else {}),
-            'sha256': {rel(f): sha256(f) for f in files},
-            **({'segments': [[o, n] for o, n in segments]} if segments else {}), **(extra or {}),
+            **(extra or {}),
         }
     platform = rows[0]['platform']
     try:
-        identity = contract_identity()
+        own = checkout_fields(board, roster_path, base)
     except agentrc_source.SourceError as e:
         return None, f'{e}; build again'
     record = {
-        'version': SCHEMA, 'kind': 'arduino-hil-build', 'library': P.LIBRARY_NAME, 'board': board,
-        'fqbn': P.BOARDS[board]['fqbn'], 'experimental': bool(args.experimental),
+        'version': SCHEMA, 'kind': 'arduino-hil-build', **own, 'experimental': bool(args.experimental),
         'source': {k: before[k] for k in ('head', 'dirty', 'diffSha256', 'submodules') if k in before},
         'buildProperties': args.build_property, 'arduinoCli': tool_version(),
         'platform': {**platform, 'git': platform_git(platform['install_dir'], content=True)},
-        'dependencies': list(prepared.values()),
-        'roster': {'path': rel(roster_path), 'sha256': sha256(roster_path)},
-        **identity, 'agentrcSource': {'source': P.AGENTRC['source'], 'dirty': P.AGENTRC['dirty']},
-        'span': [lo, hi], 'role': role(board), 'sketches': sketches,
-        **({'chip': P.BOARDS[board]['chip']} if 'chip' in P.BOARDS[board] else {}),
+        'dependencies': list(prepared.values()), 'sketches': sketches,
         **({'fixture': {'path': P.BOARDS[board]['fixture'], 'sha256': sha256(P.ROOT / P.BOARDS[board]['fixture'])}}
            if 'fixture' in P.BOARDS[board] else {}),
-        **({'base': {'files': {f: sha256(P.ROOT / f) for f in P.BOARDS[board]['base']},
-                     'segments': [[s, s + len(d)] for s, d in base]}} if base is not None else {}),
     }
     if args.experimental:
         patch = Path(args.record).with_suffix('.patch')
