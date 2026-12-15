@@ -187,6 +187,8 @@ def load_roster(path):
         boards = B.rig_roster(path)
     except ValueError as e:
         raise Refused(str(e))
+    except RecursionError as e:
+        raise Refused(f'roster {path}: {e}')
     for name, b in boards.items():
         flasher = b['flasher']['name']
         if flasher not in B.IMAGE_KIND:
@@ -197,7 +199,13 @@ def load_roster(path):
                           'profile')
         if flasher == 'openocd_esp':
             esp_admit(path, name, b['flasher'])
-        wrong = set(b.get('arduino', {}).get('tests', [])) - set(P.ROLE_TESTS[role(name)])
+        arduino = b.get('arduino', {})
+        if not isinstance(arduino, dict):
+            raise Refused(f'roster {path}: {name}: arduino must be an object, or absent')
+        tests = arduino.get('tests', [])
+        if not (isinstance(tests, list) and all(isinstance(t, str) for t in tests)):
+            raise Refused(f'roster {path}: {name}: arduino.tests must be a list of test names, or absent')
+        wrong = set(tests) - set(P.ROLE_TESTS[role(name)])
         if wrong:
             raise Refused(f'roster {path}: {name}: tests {sorted(wrong)} are not {role(name)} tests')
         if role(name) == 'host' and not getattr(P, 'step_host', None):

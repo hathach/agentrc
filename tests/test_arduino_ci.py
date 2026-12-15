@@ -803,6 +803,16 @@ class FirmwareOnly(Checkout):
                                                    if b['name'] != 'rig_esp']}))
         self.assertSecondBoardRefused('rig_esp', ROSTER, during=drop)
 
+    def test_a_null_arduino_in_the_roster_is_its_boards_refusal(self):
+        def null():
+            path = self.root / ROSTER
+            data = json.loads(path.read_text())
+            for b in data['boards']:
+                if b['name'] == 'rig_esp':
+                    b['arduino'] = None
+            path.write_text(json.dumps(data))
+        self.assertSecondBoardRefused('rig_esp: arduino must be an object', ROSTER, during=null)
+
     def test_a_malformed_base_image_is_its_boards_refusal(self):
         self.BP.BOARDS['rig_esp']['base'] = ('base.hex',)
         for text in (b':zz\n', b'\xff', b'\n'):   # ValueError, UnicodeDecodeError, IndexError
