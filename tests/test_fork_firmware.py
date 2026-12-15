@@ -104,38 +104,5 @@ class AdmitFiles(unittest.TestCase):
         self.assertEqual((self.dest / 'b.bin').read_bytes(), b'mine')
 
 
-class FlashArgs(unittest.TestCase):
-    def setUp(self):
-        self.dir = tmpdir(self)
-        (self.dir / 'bootloader').mkdir()
-        for f in ('app.bin', 'bootloader/bootloader.bin'):
-            (self.dir / f).write_bytes(b'x')
-
-    def check(self, text):
-        (self.dir / 'flash_args').write_text(text)
-        F.check_flash_args(self.dir)
-
-    def test_takes_what_the_builds_write(self):
-        self.check('--flash_mode dio --flash_freq 80m --flash_size 4MB\n0x0 bootloader/bootloader.bin\n0x10000 app.bin\n')
-        self.check('--flash-mode dio --flash-freq=80m --flash-size keep\n65536 app.bin\n')
-        self.check('0x10000 app.bin\n')
-
-    def test_refuses_anything_more(self):
-        for text in ('--port /dev/ttyUSB0 0x0 app.bin', '--flash_mode dio --flash_mode qio 0x0 app.bin',
-                     '--flash_mode dio --flash-mode qio 0x0 app.bin', '-fm dio 0x0 app.bin', '--encrypt 0x0 app.bin',
-                     '--flash_mode ../x 0x0 app.bin', '--flash_mode= 0x0 app.bin', '--flash_mode', '', '0x0',
-                     '--flash_mode dio', '0x0 app.bin 0x10', '0x0 ../app.bin', '0x0 /etc/passwd', '0x0 gone.bin',
-                     '@args app.bin', '0x0 @args', '0x0 app.bin --erase-all app.bin', '-1 app.bin', "0x0 'app.bin"):
-            with self.subTest(text=text), self.assertRaises(F.Refused):
-                self.check(text)
-
-    def test_a_missing_or_binary_file_is_refused(self):
-        with self.assertRaises(F.Refused):
-            F.check_flash_args(self.dir)
-        (self.dir / 'flash_args').write_bytes(b'\xff\xfe')
-        with self.assertRaises(F.Refused):
-            F.check_flash_args(self.dir)
-
-
 if __name__ == '__main__':
     unittest.main()

@@ -1456,10 +1456,6 @@ def read_security(serial: str, *, chip: str, workdir, timeout, retains_lock=Fals
     return op
 
 
-# flash_args options esptool applies to an image header as it writes; any other (--encrypt...) is refused
-_HEADER_OPTIONS = {f'--flash{sep}{key}' for sep in '-_' for key in ('mode', 'freq', 'size')}
-
-
 def segments_from_flash_args(build_dir, chip: str, *, timeout, flash_args: str | None = None, run=None,
                              esptool: str = 'esptool', config_env: bool = True) -> list:
     """The ordered {offset, file, size, sha256} segments esptool's write_flash would write from
@@ -1485,7 +1481,7 @@ def segments_from_flash_args(build_dir, chip: str, *, timeout, flash_args: str |
     given, pairs = hil_flash.flash_args_tokens(text)
     options = []
     for opt, value in given:
-        if opt.split('=', 1)[0] not in _HEADER_OPTIONS:
+        if opt.split('=', 1)[0] not in hil_flash.FLASH_LAYOUT_OPTIONS:
             raise ValueError(f'flash_args option {opt} is not one openocd_esp applies')
         if '=' not in opt:
             if value is None:

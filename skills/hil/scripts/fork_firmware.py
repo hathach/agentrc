@@ -4,49 +4,22 @@ programs come from the default branch; a downloaded artifact supplies only the f
 
 admit_files(src, dest, files) copies each {relative path: sha256, or None when nothing records one} from the artifact
 dir `src` to the same path under `dest` and returns {path: sha256} of what it wrote. The caller's list is the
-allowlist: anything else in `src` is never opened. check_flash_args(directory) refuses an admitted ESP-IDF flash_args
-that would give esptool more than the image layout. Both raise Refused, a ValueError.
+allowlist: anything else in `src` is never opened. It raises Refused, a ValueError.
 """
 
 from __future__ import annotations
 
 import errno
 import hashlib
-import importlib.util
 import os
 import re
 import stat
-import sys
 from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-FILES = ('skills/hil/scripts/hil_load.py', 'skills/hil/scripts/hil_process.py',
-         'skills/hil/scripts/pyocd/run_pyocd.py', 'skills/hil/scripts/pyocd/user_script.py',
-         'skills/hil/scripts/hil_openocd_esp.py', 'skills/hil/scripts/usb_observe.py',
-         'skills/hil/scripts/openocd_esp_route.py', 'skills/hil/scripts/hil_flash.py',
-         'skills/target-debug/scripts/esp_session.py', 'skills/hil/scripts/esptool_session.py',
-         'skills/hil/scripts/hil_openocd_esp_receipt.py', 'skills/hil/scripts/hil_lock.py')
+FILES = ()   # loads nothing by path
 MAX_FILE = 64 << 20    # bytes: an ELF with debug info is the largest, a few MiB
 MAX_TOTAL = 512 << 20
 PART = re.compile(r'[A-Za-z0-9_.][A-Za-z0-9._-]*')   # no leading dash: a name may end up in a tool's argv
-FLASH_OPTIONS = ('flash_mode', 'flash_freq', 'flash_size')
-
-
-def _hil_load():
-    """hil_load.py from beside this file, the process's one `agentrc_hil_load`."""
-    spec = importlib.util.spec_from_file_location('agentrc_hil_load', os.path.join(HERE, 'hil_load.py'))
-    if spec.name not in sys.modules:
-        if not os.path.isfile(spec.origin):
-            raise ImportError(f'{spec.origin} is missing')
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        sys.modules.setdefault(spec.name, mod)
-    return sys.modules[spec.name].load(spec.name, spec.origin)
-
-
-hil_load = _hil_load()
-hil_load.require(__file__, FILES)
-hil_flash = hil_load.load_file('skills/hil/scripts/hil_flash.py')
 
 
 class Refused(ValueError):
@@ -104,29 +77,3 @@ def admit_files(src, dest, files, *, max_file=MAX_FILE, max_total=MAX_TOTAL) -> 
         with open(target, 'xb') as f:   # the bytes hashed, never a second read
             f.write(data)
     return out
-
-
-def check_flash_args(directory) -> None:
-    """Refused unless `directory`/flash_args is FLASH_OPTIONS, each at most once with a plain value, then
-    "<offset> <file>" pairs of files present under `directory`."""
-    try:
-        text = ' '.join((Path(directory) / 'flash_args').read_text().split())
-        options, pairs = hil_flash.flash_args_tokens(text)
-    except (OSError, ValueError) as e:
-        raise Refused(f'flash_args: {e}') from None
-    seen = set()
-    for token, value in options:
-        name, eq, joined = token.removeprefix('--').partition('=')
-        name, value = name.replace('-', '_'), joined if eq else value
-        if not token.startswith('--') or name not in FLASH_OPTIONS or name in seen:
-            raise Refused(f'flash_args: option {token!r}: want each of {", ".join(FLASH_OPTIONS)} at most once')
-        if not re.fullmatch(r'[A-Za-z0-9]+', value or ''):
-            raise Refused(f'flash_args: {name} {value!r}')
-        seen.add(name)
-    if not pairs:
-        raise Refused('flash_args: want "<offset> <file>" pairs after the options')
-    for offset, rel in pairs:
-        if not re.fullmatch(r'0x[0-9a-fA-F]{1,8}|[0-9]{1,10}', offset):
-            raise Refused(f'flash_args: offset {offset!r}')
-        if not safe_path(rel) or not (Path(directory) / rel).is_file():
-            raise Refused(f'flash_args: {rel!r} is no admitted file')

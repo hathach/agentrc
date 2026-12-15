@@ -145,17 +145,23 @@ def stage(tree, into, digests):
         core.fail(f'staged files differ on {tree.host}: {", ".join(bad[:5])}')
 
 
+def seal(into, digests, head, checkout):
+    """Write `into`'s manifest.json, its firmware built from `head` and its harness copied from this checkout, which
+    must still be `checkout` on a clean tree."""
+    drift = core.checkout_drift(P.ROOT, checkout) + B.submodule_problems({'submodules': B.submodules()})
+    if drift:
+        core.fail(f'the checkout moved while it was copied: {"; ".join(drift)}')
+    core.write_json(into / MANIFEST, {'head': head, 'files': digests, 'agentrc': {
+        'commit': B.P.AGENTRC['commit'], 'dirty': B.P.AGENTRC['dirty']}})
+
+
 def pack(into, roster, records, head, bundle=None):
     """The harness, roster, agentrc closure and records (record_files already checked; under `bundle` when given)
     copied into the local dir `into`, pinned by its manifest.json; the digests to verify a copy of it by."""
     into = Path(into)
     digests = snapshot(into, [*P.BUILD.CONTRACT_FILES, roster], True)
     digests.update(snapshot_records(into, records, bundle))
-    drift = core.checkout_drift(P.ROOT, head) + B.submodule_problems({'submodules': B.submodules()})
-    if drift:
-        core.fail(f'the checkout moved while it was copied: {"; ".join(drift)}')
-    core.write_json(into / MANIFEST, {'head': head, 'files': digests, 'agentrc': {
-        'commit': B.P.AGENTRC['commit'], 'dirty': B.P.AGENTRC['dirty']}})
+    seal(into, digests, head, head)
     return {**digests, MANIFEST: core.digest(into / MANIFEST)}
 
 

@@ -1456,14 +1456,16 @@ def agentrc_mismatch(recorded, *, check_drift=True):
     return agentrc_source.mismatch(recorded, P.AGENTRC, commit=False, check_drift=check_drift)
 
 
-def image_files(image, elf, hexfile, lo, hi):
-    """((the sketch's files a record pins, its flash_args segments or None, the spans `image` writes), '') read from
-    the files beside `elf`, or (None, why): what the `image` kind needs is missing, or it writes outside [lo, hi)."""
+def image_fields(image, build_dir, root, lo, hi):
+    """(the record fields of the sketch built in `build_dir`, its paths `root`-relative, what `image` flashes and writes
+    read from the files themselves, '') or (None, why): one it needs is missing, or it writes outside [lo, hi)."""
+    elf, hexfile = next(build_dir.glob('*.ino.elf'), None), next(build_dir.glob('*.ino.hex'), None)
+    if not elf:
+        return None, 'the build made no ELF'
     files, segments = [elf] + ([hexfile] if hexfile else []), None
     if image == 'elf':
         spans = elf_load_spans(elf)
     elif image == 'esptool':
-        build_dir = elf.parent
         segments, why = esp_segments(build_dir, lo)
         if why:
             return None, why
@@ -1478,7 +1480,23 @@ def image_files(image, elf, hexfile, lo, hi):
     if not spans or any(s < lo or e > hi for s, e in spans):
         return None, f'the {image.upper()} writes {[(hex(s), hex(e)) for s, e in spans]} outside the board span ' \
                      f'[{lo:#x}, {hi:#x})'
-    return (files, segments, spans), ''
+    paths = {f: f.relative_to(root).as_posix() for f in files}
+    return {'elf': paths[elf], 'hex': paths[hexfile] if hexfile else None, 'image': image,
+            'loadSpans': [[s, e] for s, e in spans], 'sha256': {p: sha256(f) for f, p in paths.items()},
+            **({'segments': [[o, n] for o, n in segments]} if segments else {})}, ''
+
+
+def board_image(board, flasher):
+    """(the image kind `flasher` writes on `board`, base_runs(board)'s runs, '') or (None, None, why)."""
+    if flasher not in IMAGE_KIND:
+        return None, None, f'{board}: flasher {flasher!r} has no image kind; must be one of {sorted(IMAGE_KIND)}'
+    base, why = base_runs(board)
+    if why:
+        return None, None, f'{board}: base image: {why}'
+    if base is not None and flasher != 'jlink':
+        return None, None, f'{board}: a base image is checked and written through J-Link only, this roster flashes ' \
+                           f'it with {flasher}'
+    return IMAGE_KIND[flasher], base, ''
 
 
 def checkout_fields(board, roster_path, base):
@@ -1500,16 +1518,9 @@ def make_record(args, board, rows, before, diff, roster_path, prepared):
         return None, 'the source changed while building'
     lo, hi = P.BOARDS[board]['span']
     entry = rig_roster(roster_path)[board]
-    flasher = entry['flasher']['name']
-    if flasher not in IMAGE_KIND:
-        return None, f'{board}: flasher {flasher!r} has no image kind; must be one of {sorted(IMAGE_KIND)}'
-    base, why = base_runs(board)
+    image, base, why = board_image(board, entry['flasher']['name'])
     if why:
-        return None, f'{board}: base image: {why}'
-    if base is not None and flasher != 'jlink':
-        return None, f'{board}: a base image is checked and written through J-Link only, this roster flashes it ' \
-                     f'with {flasher}'
-    image = IMAGE_KIND[flasher]   # what the harness flashes for this probe
+        return None, why
     host = role(board) == 'host'
     sketches = {}
     for row in rows:
@@ -1517,12 +1528,9 @@ def make_record(args, board, rows, before, diff, roster_path, prepared):
         vid_pid = None if host else P.vid_pid(build_dir, board, entry)
         if not vid_pid and not host:
             return None, f'{row["example"]}: its VID:PID could not be resolved (the profile\'s vid_pid)'
-        elf = next(build_dir.glob('*.ino.elf'))
-        hexfile = next(build_dir.glob('*.ino.hex'), None)
-        found, why = image_files(image, elf, hexfile, lo, hi)
+        fields, why = image_fields(image, build_dir, P.ROOT, lo, hi)
         if why:
             return None, f'{row["example"]}: {why}'
-        files, segments, spans = found
         if not args.experimental:
             # a core's bundled copy lags the library between core releases: recorded, the report shows the drift
             bad = [h['path'] for h in row['foreignHeaders'] if not h['matches'] and not h['core']]
@@ -1531,27 +1539,24 @@ def make_record(args, board, rows, before, diff, roster_path, prepared):
                              f'checkout: {bad}'
         extra = {}
         if getattr(P, 'record_check', None):
-            extra, why = P.record_check(board, {**row, 'loadSpans': spans}, build_dir, entry)
+            extra, why = P.record_check(board, {**row, 'loadSpans': [tuple(x) for x in fields['loadSpans']]}, build_dir, entry)
             if why:
                 return None, f'{row["example"]}: {why}'
         if Path(row['example']).name in sketches:
             return None, f'{row["example"]}: another sketch of this record has its basename'
         sketches[Path(row['example']).name] = {
             'example': row['example'], 'fqbn': row.get('fqbn', P.BOARDS[board]['fqbn']), 'buildDir': row['buildDir'],
-            'elf': rel(elf),
-            'hex': rel(hexfile) if hexfile else None, 'image': image, 'loadSpans': [[s, e] for s, e in spans],
-            'vidPid': vid_pid, 'foreignHeaders': row['foreignHeaders'], 'libraries': row.get('libraries', []),
+            **fields, 'vidPid': vid_pid, 'foreignHeaders': row['foreignHeaders'], 'libraries': row.get('libraries', []),
             **({'source': source_of(row['example'])} if row['example'] in named_builds() else {}),
-            'sha256': {rel(f): sha256(f) for f in files},
-            **({'segments': [[o, n] for o, n in segments]} if segments else {}), **(extra or {}),
+            **(extra or {}),
         }
     platform = rows[0]['platform']
     try:
-        fields = checkout_fields(board, roster_path, base)
+        own = checkout_fields(board, roster_path, base)
     except agentrc_source.SourceError as e:
         return None, f'{e}; build again'
     record = {
-        'version': SCHEMA, 'kind': 'arduino-hil-build', **fields, 'experimental': bool(args.experimental),
+        'version': SCHEMA, 'kind': 'arduino-hil-build', **own, 'experimental': bool(args.experimental),
         'source': {k: before[k] for k in ('head', 'dirty', 'diffSha256', 'submodules') if k in before},
         'buildProperties': args.build_property, 'arduinoCli': tool_version(),
         'platform': {**platform, 'git': platform_git(platform['install_dir'], content=True)},

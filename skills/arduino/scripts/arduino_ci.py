@@ -69,7 +69,6 @@ DEADLINE = 3600
 PRUNE_DAYS = 30
 MAX_RECORD = 4 << 20   # bytes of a fork's build record
 MAX_SKETCH = 128 << 20   # and of one sketch's images
-VID_PID = re.compile(r'[0-9a-f]{4}:[0-9a-f]{4}')
 RUN_NAME = re.compile(r'[0-9]+-[0-9]+')   # a state dir's <run id>-<attempt>
 FINISHED = ('pass', 'fail', 'not-run')   # verdicts that leave nothing for recovery
 EARLIER = ('previousCleanupFailure', 'openCleanupFailures', 'previousPending')   # a row's report of an earlier task
@@ -258,7 +257,7 @@ def admit_tree(src, board, head, run_id, roster):
 # ---- rig: a fork's firmware under this checkout's harness
 
 def firmware_sketch(rec, board, example, src, tree, image):
-    """The record entry of HIL sketch `example` from a fork's record `rec`: its images copied from `src` to `tree`, what
+    """(name, the record entry) of HIL sketch `example` from a fork's record `rec`: its images copied from `src` to `tree`, what
     they write read from the copies, its FQBN this checkout's. Refused otherwise."""
     name = Path(example).name
     s = rec['sketches'].get(name)
@@ -268,7 +267,7 @@ def firmware_sketch(rec, board, example, src, tree, image):
     if s.get('fqbn') != fqbn:
         raise Refused(f'{name} is built for {s.get("fqbn")}, this checkout\'s harness tests {fqbn}')
     vid_pid = s.get('vidPid')
-    if vid_pid is not None if R.B.role(board) == 'host' else not VID_PID.fullmatch(str(vid_pid)):
+    if vid_pid is not None if R.B.role(board) == 'host' else not R.B.hil_boards.DEV_VID_PID_RE.fullmatch(str(vid_pid)):
         raise Refused(f'{name}: VID:PID {vid_pid!r}')
     headers = s.get('foreignHeaders', [])
     if not isinstance(headers, list) or not all(isinstance(h, dict) and isinstance(h.get('counterpart'), str) and
@@ -280,28 +279,19 @@ def firmware_sketch(rec, board, example, src, tree, image):
     if odd:
         raise Refused(f'{name}: {odd[:3]} are no images of {build_dir}')
     F.admit_files(src, tree, s['sha256'], max_total=MAX_SKETCH)
-    at = tree / build_dir
-    elf, hexfile = (sorted(at.glob(f'*.ino.{x}')) for x in ('elf', 'hex'))
-    if len(elf) != 1 or len(hexfile) > 1:
-        raise Refused(f'{name}: want one ELF and at most one HEX')
-    if image == 'esptool':
-        F.check_flash_args(at)
     try:
-        found, why = R.B.image_files(image, elf[0], hexfile[0] if hexfile else None, *P.BUILD.BOARDS[board]['span'])
+        fields, why = R.B.image_fields(image, tree / build_dir, tree, *P.BUILD.BOARDS[board]['span'])
+        if fields and image == 'esptool':
+            why = H.A.flash.flash_args_layout_problem((tree / build_dir / 'flash_args').read_text(),
+                                                      {f for _, f in fields['segments']})
     except (ValueError, IndexError, struct.error) as e:
-        found, why = None, f'unreadable image: {e}'
+        why = f'unreadable image: {e}'
     if why:
         raise Refused(f'{name}: {why}')
-    files, segments, spans = found
-    rels = [f.relative_to(tree).as_posix() for f in files]
-    if extra := sorted(set(s['sha256']) - set(rels)):
+    if extra := sorted(set(s['sha256']) - set(fields['sha256'])):
         raise Refused(f'{name}: {extra[:3]} are no part of its {image} image')
-    return name, {'example': example, 'fqbn': fqbn, 'buildDir': build_dir, 'elf': rels[0],
-                  'hex': rels[1] if hexfile else None, 'image': image, 'loadSpans': [list(x) for x in spans],
-                  'vidPid': vid_pid,
-                  'foreignHeaders': [{k: h[k] for k in ('counterpart', 'matches')} for h in headers],
-                  'sha256': {f: s['sha256'][f] for f in rels}, **({'segments': [list(x) for x in segments]} if segments
-                                                                  else {})}
+    return name, {'example': example, 'fqbn': fqbn, 'buildDir': build_dir, **fields, 'vidPid': vid_pid,
+                  'foreignHeaders': [{k: h[k] for k in ('counterpart', 'matches')} for h in headers]}
 
 
 def firmware_tree(src, tree, board, head, roster, harness):
@@ -327,27 +317,18 @@ def firmware_tree(src, tree, board, head, roster, harness):
     if wrong:
         raise Refused(f'{src}: {name} is not {board}\'s clean record at {head[:12]}: {wrong}')
     roster_path = P.ROOT / roster
-    image = R.B.IMAGE_KIND[H.load_roster(roster_path)[board]['flasher']['name']]
-    base, why = R.B.base_runs(board)
+    image, base, why = R.B.board_image(board, H.load_roster(roster_path)[board]['flasher']['name'])
     if why:
-        raise Refused(f'base image: {why}')
+        raise Refused(why)
     digests = R.snapshot(tree, [*P.BUILD.CONTRACT_FILES, roster, *(P.BUILD.BOARDS[board].get('base') or ())], True)
-    try:
-        sketches = dict(firmware_sketch(rec, board, e, src, tree, image) for e in R.B.hil_sketches(board))
-    except F.Refused as e:
-        raise Refused(f'{src}: {e}') from None
-    record = {'version': R.B.SCHEMA, 'kind': want['kind'], **R.B.checkout_fields(board, roster_path, base),
-              'experimental': False, 'source': {'head': head}, 'firmwareOnly': {'harness': harness},
-              'platform': rec.get('platform'), 'sketches': sketches}
-    R.core.write_json(tree / name, record)
+    sketches = dict(firmware_sketch(rec, board, e, src, tree, image) for e in R.B.hil_sketches(board))
+    R.core.write_json(tree / name, {
+        **want, **R.B.checkout_fields(board, roster_path, base), 'source': {'head': head},
+        'firmwareOnly': {'harness': harness}, 'platform': rec.get('platform'), 'sketches': sketches})
     for s in sketches.values():
         digests.update(s['sha256'])
     digests[name] = R.core.digest(tree / name)
-    drift = R.core.checkout_drift(P.ROOT, harness)
-    if drift:
-        raise Refused(f'the checkout moved while it was copied: {"; ".join(drift)}')
-    R.core.write_json(tree / R.MANIFEST, {'head': head, 'files': digests, 'agentrc': {
-        'commit': P.BUILD.AGENTRC['commit'], 'dirty': P.BUILD.AGENTRC['dirty']}})
+    R.seal(tree, digests, head, harness)
 
 
 # ---- rig: the board loop
@@ -539,7 +520,7 @@ def cmd_run(a):
                 admit_tree(src, b, a.head, a.run_id, roster_rel)
                 tree.parent.mkdir()   # the parent first: a rename, not move()'s copy fallback
                 shutil.move(src, tree)
-        except (Refused, H.Refused, R.core.RemoteError, OSError) as e:
+        except (Refused, H.Refused, F.Refused, R.core.RemoteError, OSError) as e:
             results.append(finish(new_result(b), 'not-run', f'not run: {e}'))
             continue
         results.append(run_board(b, tree, out, roster_rel, clock, a.lock_wait, stop))
