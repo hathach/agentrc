@@ -1456,6 +1456,42 @@ def agentrc_mismatch(recorded, *, check_drift=True):
     return agentrc_source.mismatch(recorded, P.AGENTRC, commit=False, check_drift=check_drift)
 
 
+def image_files(image, elf, hexfile, lo, hi):
+    """((the sketch's files a record pins, its flash_args segments or None, the spans `image` writes), '') read from
+    the files beside `elf`, or (None, why): what the `image` kind needs is missing, or it writes outside [lo, hi)."""
+    files, segments = [elf] + ([hexfile] if hexfile else []), None
+    if image == 'elf':
+        spans = elf_load_spans(elf)
+    elif image == 'esptool':
+        build_dir = elf.parent
+        segments, why = esp_segments(build_dir, lo)
+        if why:
+            return None, why
+        spans = [[off, off + (build_dir / name).stat().st_size] for off, name in segments]
+        files += [build_dir / 'flash_args'] + [build_dir / name for _, name in segments]
+    elif not hexfile:
+        return None, 'a J-Link board flashes the HEX, and this build made none'
+    else:
+        spans = merge([(s, s + len(b)) for s, b in hex_runs(hexfile)])
+        if spans != elf_section_spans(elf):
+            return None, f'HEX runs {spans} differ from the ELF sections {elf_section_spans(elf)}'
+    if not spans or any(s < lo or e > hi for s, e in spans):
+        return None, f'the {image.upper()} writes {[(hex(s), hex(e)) for s, e in spans]} outside the board span ' \
+                     f'[{lo:#x}, {hi:#x})'
+    return (files, segments, spans), ''
+
+
+def checkout_fields(board, roster_path, base):
+    """The record fields this checkout decides, whoever built the images: `base` is base_runs(board)'s."""
+    return {'library': P.LIBRARY_NAME, 'board': board, 'fqbn': P.BOARDS[board]['fqbn'],
+            'roster': {'path': rel(roster_path), 'sha256': sha256(roster_path)}, **contract_identity(),
+            'agentrcSource': {'source': P.AGENTRC['source'], 'dirty': P.AGENTRC['dirty']},
+            'span': list(P.BOARDS[board]['span']), 'role': role(board),
+            **({'chip': P.BOARDS[board]['chip']} if 'chip' in P.BOARDS[board] else {}),
+            **({'base': {'files': {f: sha256(P.ROOT / f) for f in P.BOARDS[board]['base']},
+                         'segments': [[s, s + len(d)] for s, d in base]}} if base is not None else {})}
+
+
 def make_record(args, board, rows, before, diff, roster_path, prepared):
     """The HIL's build record, or (None, error)."""
     after, _ = source_identity()
@@ -1483,24 +1519,10 @@ def make_record(args, board, rows, before, diff, roster_path, prepared):
             return None, f'{row["example"]}: its VID:PID could not be resolved (the profile\'s vid_pid)'
         elf = next(build_dir.glob('*.ino.elf'))
         hexfile = next(build_dir.glob('*.ino.hex'), None)
-        files, segments = [elf] + ([hexfile] if hexfile else []), None
-        if image == 'elf':
-            spans = elf_load_spans(elf)
-        elif image == 'esptool':
-            segments, why = esp_segments(build_dir, lo)
-            if why:
-                return None, f'{row["example"]}: {why}'
-            spans = [[off, off + (build_dir / name).stat().st_size] for off, name in segments]
-            files += [build_dir / 'flash_args'] + [build_dir / name for _, name in segments]
-        elif not hexfile:
-            return None, f'{row["example"]}: a {flasher} board flashes the HEX, and this build made none'
-        else:
-            spans = merge([(s, s + len(b)) for s, b in hex_runs(hexfile)])
-            if spans != elf_section_spans(elf):
-                return None, f'{row["example"]}: HEX runs {spans} differ from the ELF sections {elf_section_spans(elf)}'
-        if not spans or any(s < lo or e > hi for s, e in spans):
-            return None, f'{row["example"]}: the {image.upper()} writes {[(hex(s), hex(e)) for s, e in spans]} ' \
-                         f'outside the board span [{lo:#x}, {hi:#x})'
+        found, why = image_files(image, elf, hexfile, lo, hi)
+        if why:
+            return None, f'{row["example"]}: {why}'
+        files, segments, spans = found
         if not args.experimental:
             # a core's bundled copy lags the library between core releases: recorded, the report shows the drift
             bad = [h['path'] for h in row['foreignHeaders'] if not h['matches'] and not h['core']]
@@ -1525,24 +1547,17 @@ def make_record(args, board, rows, before, diff, roster_path, prepared):
         }
     platform = rows[0]['platform']
     try:
-        identity = contract_identity()
+        fields = checkout_fields(board, roster_path, base)
     except agentrc_source.SourceError as e:
         return None, f'{e}; build again'
     record = {
-        'version': SCHEMA, 'kind': 'arduino-hil-build', 'library': P.LIBRARY_NAME, 'board': board,
-        'fqbn': P.BOARDS[board]['fqbn'], 'experimental': bool(args.experimental),
+        'version': SCHEMA, 'kind': 'arduino-hil-build', **fields, 'experimental': bool(args.experimental),
         'source': {k: before[k] for k in ('head', 'dirty', 'diffSha256', 'submodules') if k in before},
         'buildProperties': args.build_property, 'arduinoCli': tool_version(),
         'platform': {**platform, 'git': platform_git(platform['install_dir'], content=True)},
-        'dependencies': list(prepared.values()),
-        'roster': {'path': rel(roster_path), 'sha256': sha256(roster_path)},
-        **identity, 'agentrcSource': {'source': P.AGENTRC['source'], 'dirty': P.AGENTRC['dirty']},
-        'span': [lo, hi], 'role': role(board), 'sketches': sketches,
-        **({'chip': P.BOARDS[board]['chip']} if 'chip' in P.BOARDS[board] else {}),
+        'dependencies': list(prepared.values()), 'sketches': sketches,
         **({'fixture': {'path': P.BOARDS[board]['fixture'], 'sha256': sha256(P.ROOT / P.BOARDS[board]['fixture'])}}
            if 'fixture' in P.BOARDS[board] else {}),
-        **({'base': {'files': {f: sha256(P.ROOT / f) for f in P.BOARDS[board]['base']},
-                     'segments': [[s, s + len(d)] for s, d in base]}} if base is not None else {}),
     }
     if args.experimental:
         patch = Path(args.record).with_suffix('.patch')

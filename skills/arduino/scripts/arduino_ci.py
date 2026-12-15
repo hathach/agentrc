@@ -14,7 +14,7 @@ with its HIL profile (arduino_hil.py's names; HIL, the checkout-relative hil_tes
       (hosted) the tree hil_remote.py would stage for B's clean record at HEAD (contract files, roster, agentrc
       closure, record and images, manifest.json), under DIR/B, with provenance.json {board, head, runId, attempt}.
   run --hosted DIR --head SHA --run-id N --attempt N --out DIR [-b B]... [--lock-wait S] [--deadline S]
-      [--prune-days N] ROSTER
+      [--prune-days N] [--firmware-only] ROSTER
       (rig) one board at a time: DIR/B admitted (provenance and manifest name this run, B and SHA; every file pinned
       by the manifest, no link, no stray file; its roster this checkout's) and moved to OUT/B/tree, then
       `hil_test.py run --staged` there, each attempt in OUT/B/run-<n>. A locked board is admitted again up to
@@ -26,6 +26,9 @@ with its HIL profile (arduino_hil.py's names; HIL, the checkout-relative hil_tes
       OUT/summary.json, recording --attempt (admission ignores the tree's), also the last stdout line. Before the
       boards, removes OUT's siblings named <run>-<attempt> older than --prune-days whose summary shows every board
       finished clean; nothing else is ever removed.
+      --firmware-only: the trees are a fork's build and this checkout is the default branch. Each OUT/B/tree is made
+      here from this checkout's harness, roster and agentrc closure and DIR/B's images alone (firmware_tree);
+      nothing else in DIR/B runs or is copied. summary.json adds `harness`, this checkout's commit.
 
 Exits: setup/pack 0 done, 2 refused; run 0 every board passed, 1 a board failed or did not run, 2 a blocker (a
 failed cleanup, logged and the board released, an older helper's cleanup holder, a run without a report), a run a
@@ -38,6 +41,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -47,7 +51,7 @@ from pathlib import Path
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILES = ('skills/arduino/scripts/arduino_remote.py', 'skills/arduino/scripts/arduino_build.py',
          'skills/arduino/scripts/arduino_hil.py', 'skills/hil/boards.json', 'skills/hil/scripts/agentrc_source.py',
-         'skills/hil/scripts/esptool_session.py',
+         'skills/hil/scripts/esptool_session.py', 'skills/hil/scripts/fork_firmware.py',
          'skills/hil/scripts/hil_boards.py', 'skills/hil/scripts/hil_flash.py', 'skills/hil/scripts/hil_load.py',
          'skills/hil/scripts/hil_lock.py', 'skills/hil/scripts/hil_openocd_esp.py',
          'skills/hil/scripts/openocd_esp_route.py',
@@ -63,6 +67,9 @@ LOCK_POLL = 30   # seconds between admissions of a locked board whose flock cann
 LOCK_WAIT = 600
 DEADLINE = 3600
 PRUNE_DAYS = 30
+MAX_RECORD = 4 << 20   # bytes of a fork's build record
+MAX_SKETCH = 128 << 20   # and of one sketch's images
+VID_PID = re.compile(r'[0-9a-f]{4}:[0-9a-f]{4}')
 RUN_NAME = re.compile(r'[0-9]+-[0-9]+')   # a state dir's <run id>-<attempt>
 FINISHED = ('pass', 'fail', 'not-run')   # verdicts that leave nothing for recovery
 EARLIER = ('previousCleanupFailure', 'openCleanupFailures', 'previousPending')   # a row's report of an earlier task
@@ -83,6 +90,7 @@ hil_load = _hil_load()
 hil_load.require(__file__, FILES)
 R = hil_load.load_file('skills/arduino/scripts/arduino_remote.py')
 H = R.H
+F = hil_load.load_file('skills/hil/scripts/fork_firmware.py')
 P = None   # the bound HIL profile
 
 
@@ -247,6 +255,99 @@ def admit_tree(src, board, head, run_id, roster):
         raise Refused(f'{src}: its {roster} is not this checkout\'s')
 
 
+# ---- rig: a fork's firmware under this checkout's harness
+
+def firmware_sketch(rec, board, example, src, tree, image):
+    """The record entry of HIL sketch `example` from a fork's record `rec`: its images copied from `src` to `tree`, what
+    they write read from the copies, its FQBN this checkout's. Refused otherwise."""
+    name = Path(example).name
+    s = rec['sketches'].get(name)
+    if not isinstance(s, dict) or not isinstance(s.get('sha256'), dict):
+        raise Refused(f'its record has no {name} images')
+    fqbn = R.B.fqbn(board, example)
+    if s.get('fqbn') != fqbn:
+        raise Refused(f'{name} is built for {s.get("fqbn")}, this checkout\'s harness tests {fqbn}')
+    vid_pid = s.get('vidPid')
+    if vid_pid is not None if R.B.role(board) == 'host' else not VID_PID.fullmatch(str(vid_pid)):
+        raise Refused(f'{name}: VID:PID {vid_pid!r}')
+    headers = s.get('foreignHeaders', [])
+    if not isinstance(headers, list) or not all(isinstance(h, dict) and isinstance(h.get('counterpart'), str) and
+                                                isinstance(h.get('matches'), bool) for h in headers):
+        raise Refused(f'{name}: malformed foreignHeaders')
+    build_dir = f'build/hil/{board}/{name}'
+    odd = [f for f in s['sha256'] if f.rpartition('/')[0] != build_dir or not isinstance(s['sha256'][f], str) or
+           not (f.endswith(('.elf', '.hex', '.bin')) or f.endswith('/flash_args'))]
+    if odd:
+        raise Refused(f'{name}: {odd[:3]} are no images of {build_dir}')
+    F.admit_files(src, tree, s['sha256'], max_total=MAX_SKETCH)
+    at = tree / build_dir
+    elf, hexfile = (sorted(at.glob(f'*.ino.{x}')) for x in ('elf', 'hex'))
+    if len(elf) != 1 or len(hexfile) > 1:
+        raise Refused(f'{name}: want one ELF and at most one HEX')
+    if image == 'esptool':
+        F.check_flash_args(at)
+    try:
+        found, why = R.B.image_files(image, elf[0], hexfile[0] if hexfile else None, *P.BUILD.BOARDS[board]['span'])
+    except (ValueError, IndexError, struct.error) as e:
+        found, why = None, f'unreadable image: {e}'
+    if why:
+        raise Refused(f'{name}: {why}')
+    files, segments, spans = found
+    rels = [f.relative_to(tree).as_posix() for f in files]
+    return name, {'example': example, 'fqbn': fqbn, 'buildDir': build_dir, 'elf': rels[0],
+                  'hex': rels[1] if hexfile else None, 'image': image, 'loadSpans': [list(x) for x in spans],
+                  'vidPid': vid_pid,
+                  'foreignHeaders': [{k: h[k] for k in ('counterpart', 'matches')} for h in headers],
+                  'sha256': {f: s['sha256'][f] for f in rels}, **({'segments': [list(x) for x in segments]} if segments
+                                                                  else {})}
+
+
+def firmware_tree(src, tree, board, head, roster, harness):
+    """Make `tree`, a tree `hil_test.py run --staged` admits as any other, from a fork's packed dir `src`: this
+    checkout (commit `harness`) supplies the contract files, the roster, the base image, the agentrc closure and every
+    record field it decides; `src` only the images and what its record says of them. The record and the manifest name
+    the fork's commit `head` as the firmware's source, `firmwareOnly` the harness's."""
+    src, tree = Path(src), Path(tree)
+    if src.is_symlink() or not src.is_dir():
+        raise Refused(f'no packed tree at {src}')
+    name = f'build/hil/{board}.build.json'
+    try:
+        rec = json.loads(F.read_file(src, name, MAX_RECORD))
+    except (ValueError, RecursionError) as e:
+        raise Refused(f'{src}: {name}: {e}') from None
+    want = {'version': R.B.SCHEMA, 'kind': 'arduino-hil-build', 'library': P.BUILD.LIBRARY_NAME, 'board': board,
+            'experimental': False}
+    if not isinstance(rec, dict) or not isinstance(rec.get('sketches'), dict) or not isinstance(rec.get('source'), dict):
+        raise Refused(f'{src}: {name} is no build record')
+    wrong = {k: rec.get(k) for k, v in want.items() if rec.get(k) != v}
+    if rec['source'].get('head') != head:
+        wrong['source head'] = rec['source'].get('head')
+    if wrong:
+        raise Refused(f'{src}: {name} is not {board}\'s clean record at {head[:12]}: {wrong}')
+    roster_path = P.ROOT / roster
+    image = R.B.IMAGE_KIND[H.load_roster(roster_path)[board]['flasher']['name']]
+    base, why = R.B.base_runs(board)
+    if why:
+        raise Refused(f'base image: {why}')
+    digests = R.snapshot(tree, [*P.BUILD.CONTRACT_FILES, roster, *(P.BUILD.BOARDS[board].get('base') or ())], True)
+    try:
+        sketches = dict(firmware_sketch(rec, board, e, src, tree, image) for e in R.B.hil_sketches(board))
+    except F.Refused as e:
+        raise Refused(f'{src}: {e}') from None
+    record = {'version': R.B.SCHEMA, 'kind': want['kind'], **R.B.checkout_fields(board, roster_path, base),
+              'experimental': False, 'source': {'head': head}, 'firmwareOnly': {'harness': harness},
+              'platform': rec.get('platform'), 'sketches': sketches}
+    R.core.write_json(tree / name, record)
+    for s in sketches.values():
+        digests.update(s['sha256'])
+    digests[name] = R.core.digest(tree / name)
+    drift = R.core.checkout_drift(P.ROOT, harness)
+    if drift:
+        raise Refused(f'the checkout moved while it was copied: {"; ".join(drift)}')
+    R.core.write_json(tree / R.MANIFEST, {'head': head, 'files': digests, 'agentrc': {
+        'commit': P.BUILD.AGENTRC['commit'], 'dirty': P.BUILD.AGENTRC['dirty']}})
+
+
 # ---- rig: the board loop
 
 class Clock:
@@ -407,6 +508,11 @@ def cmd_run(a):
     unknown = [b for b in boards if b not in roster]
     if unknown:
         raise Refused(f'not in {roster_rel}: {unknown}')
+    harness = None
+    if a.firmware_only:
+        if getattr(P.BUILD, 'record_check', None):
+            raise Refused(f'{P.BUILD.LIBRARY_NAME}\'s record_check needs the build dir, which a fork\'s tree lacks')
+        harness = R.head_of_clean_tree()
     out = Path(a.out).resolve()
     if not RUN_NAME.fullmatch(out.name):
         raise Refused(f'{out}: the run dir is named <run id>-<attempt>')
@@ -424,11 +530,14 @@ def cmd_run(a):
             results.append(finish(new_result(b), 'not-run', 'not run: aborted by a signal'))
             continue
         try:
-            admit_tree(Path(a.hosted) / b, b, a.head, a.run_id, roster_rel)
-            tree = out / b / 'tree'
-            tree.parent.mkdir()   # the parent first: a rename, not move()'s copy fallback
-            shutil.move(Path(a.hosted) / b, tree)
-        except (Refused, OSError) as e:
+            src, tree = Path(a.hosted) / b, out / b / 'tree'
+            if harness:
+                firmware_tree(src, tree, b, a.head, roster_rel, harness)
+            else:
+                admit_tree(src, b, a.head, a.run_id, roster_rel)
+                tree.parent.mkdir()   # the parent first: a rename, not move()'s copy fallback
+                shutil.move(src, tree)
+        except (Refused, H.Refused, R.core.RemoteError, OSError) as e:
             results.append(finish(new_result(b), 'not-run', f'not run: {e}'))
             continue
         results.append(run_board(b, tree, out, roster_rel, clock, a.lock_wait, stop))
@@ -441,7 +550,7 @@ def cmd_run(a):
     summary = {'kind': SUMMARY_KIND, 'version': 1, 'head': a.head, 'runId': a.run_id, 'attempt': a.attempt,
                'roster': roster_rel, 'termination': 'aborted' if stop['signal'] else 'completed',
                'deadlineS': a.deadline, 'elapsedS': round(clock.elapsed()), 'exit': code, 'pruned': pruned,
-               'boards': results}
+               'boards': results, **({'harness': harness} if harness else {})}
     R.core.write_json(out / SUMMARY, summary)
     emit(summary)
     return code
@@ -471,6 +580,7 @@ def parse(argv):
     r.add_argument('--lock-wait', type=float, default=LOCK_WAIT)
     r.add_argument('--deadline', type=float, default=DEADLINE)
     r.add_argument('--prune-days', type=float, default=PRUNE_DAYS)
+    r.add_argument('--firmware-only', action='store_true', help='the trees are a fork\'s: take only their images')
     r.add_argument('roster')
     return ap.parse_args(argv)
 

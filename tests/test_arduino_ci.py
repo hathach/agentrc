@@ -14,8 +14,10 @@ import hashlib
 import io
 import json
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from unittest import mock
@@ -592,6 +594,192 @@ class Run(Checkout):
         self.assertEqual((rc, 'run id' in res['error']), (2, True))
         rc, res = self.run_cmd({}, boards=('nope',))
         self.assertEqual((rc, 'not in' in res['error']), (2, True))
+
+
+def elf32(addr, size=16):
+    """A little-endian ELF32 with one PT_LOAD of `size` bytes at `addr`."""
+    return struct.pack('<4sBBB9xHHIIIIIHHHHHH', b'\x7fELF', 1, 1, 1, 2, 40, 1, addr, 52, 0, 0, 52, 32, 1, 40, 0, 0) + \
+        struct.pack('<IIIIIIII', 1, 84, addr, addr, size, size, 5, 4) + bytes(size)
+
+
+class FirmwareOnly(Checkout):
+    """run --firmware-only: a fork's packed dir, its harness, roster and contract all its own, under this checkout."""
+    FORK_HEAD = 'f' * 40
+    MARK = 'import pathlib; pathlib.Path(__file__).with_name("RAN").write_text("x")\n'
+
+    def setUp(self):
+        super().setUp()
+        shutil.rmtree(self.root / 'build')
+        self.hosted = self.tmp / 'hosted'
+        self.state = self.tmp / 'state'
+        self.state.mkdir()
+        self.fork(BOARD)
+
+    def fork(self, board, images=None):
+        """A fork's packed dir of `board`: every file in it is the fork's own."""
+        self.src = self.hosted / board
+        sketches = {}
+        for example in R.B.hil_sketches(board):
+            name = Path(example).name
+            at = f'build/hil/{board}/{name}'
+            files = images or {f'{name}.ino.elf': elf32(self.BP.BOARDS[board]['span'][0])}
+            for f, data in files.items():
+                self.plant(f'{at}/{f}', data)
+            sketches[name] = {'fqbn': R.B.fqbn(board, example), 'vidPid': '239a:cafe', 'image': 'nonsense',
+                              'loadSpans': 'nonsense', 'segments': 'nonsense',
+                              'foreignHeaders': [{'counterpart': 'src/a.h', 'matches': False, 'path': '/x'}],
+                              'sha256': {f'{at}/{f}': hashlib.sha256(d).hexdigest() for f, d in files.items()}}
+        for f in (*self.BP.CONTRACT_FILES, 'hil/hil_test.py', 'agentrc/skills/hil/scripts/hil_lock.py', 'esptool.cfg'):
+            self.plant(f, self.MARK.encode())
+        self.plant(ROSTER, b'{"boards": []}')
+        self.plant(R.MANIFEST, b'{"head": "x", "files": {"../escape": "0"}}')
+        self.rec = {'kind': 'arduino-hil-build', 'version': R.B.SCHEMA, 'library': fake.NAME, 'board': board,
+                    'experimental': False, 'source': {'head': self.FORK_HEAD}, 'contract': {'x': 'y'},
+                    'agentrc': 'nonsense', 'roster': 'nonsense', 'chip': '--evil', 'span': [0, 1 << 32],
+                    'platform': {'id': 'vend:arch', 'version': '1.0'}, 'sketches': sketches}
+        self.write_record(board)
+
+    def plant(self, rel, data):
+        path = self.src / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def write_record(self, board=BOARD):
+        self.plant(f'build/hil/{board}.build.json', json.dumps(self.rec).encode())
+
+    def make(self, board=BOARD):
+        tree = Path(tempfile.mkdtemp(dir=self.tmp)) / 'tree'
+        C.firmware_tree(self.src, tree, board, self.FORK_HEAD, ROSTER, self.head)
+        return tree
+
+    def assertRefused(self, fragment, board=BOARD):
+        with self.assertRaises((C.Refused, R.core.RemoteError)) as cm:
+            self.make(board)
+        self.assertIn(fragment, str(cm.exception))
+
+    def test_the_tree_is_this_checkouts_but_for_the_images(self):
+        tree = self.make()
+        manifest = json.loads((tree / R.MANIFEST).read_text())
+        files = {p.relative_to(tree).as_posix() for p in tree.rglob('*') if p.is_file()}
+        self.assertEqual(files, {*manifest['files'], R.MANIFEST})
+        for rel in files - {R.MANIFEST}:
+            data = (tree / rel).read_bytes()
+            self.assertEqual(manifest['files'][rel], hashlib.sha256(data).hexdigest(), rel)
+            self.assertNotIn(b'RAN', data, rel)
+            if not rel.startswith(('build/', 'agentrc/')):
+                self.assertEqual(data, (self.root / rel).read_bytes(), rel)
+        self.assertEqual({f for f in files if f.startswith('build/')},
+                         {f'build/hil/{BOARD}.build.json', *(f'build/hil/{BOARD}/{s}/{s}.ino.elf'
+                                                             for s in ('echo', 'inout', 'probe'))})
+        self.assertEqual(manifest['head'], self.FORK_HEAD)
+
+    def test_the_record_keeps_only_checked_fields_of_the_forks(self):
+        rec = json.loads((self.make() / f'build/hil/{BOARD}.build.json').read_text())
+        identity = R.B.contract_identity()
+        self.assertEqual((rec['contract'], rec['agentrc']), (identity['contract'], identity['agentrc']))
+        self.assertEqual((rec['source'], rec['firmwareOnly']), ({'head': self.FORK_HEAD}, {'harness': self.head}))
+        self.assertEqual(rec['span'], list(self.BP.BOARDS[BOARD]['span']))
+        self.assertNotIn('chip', rec)
+        echo = rec['sketches']['echo']
+        self.assertEqual((echo['image'], echo['loadSpans'], 'segments' in echo), ('elf', [[0x10000000, 0x10000010]],
+                                                                                  False))
+        self.assertEqual(echo['foreignHeaders'], [{'counterpart': 'src/a.h', 'matches': False}])
+
+    def test_the_unchanged_admission_takes_it(self):
+        tree = self.make()
+        hp = fake.hil_profile(fake.build_profile(tree, self.agentrc))
+        with mock.patch.object(R.H, 'P', hp), mock.patch.object(R.B, 'P', hp.BUILD):
+            manifest = R.H.verify_staged(tree / R.MANIFEST)
+            rec, images = R.H.admit(tree / f'build/hil/{BOARD}.build.json', BOARD, tree / ROSTER, self.tmp / 'run',
+                                    manifest=manifest)
+        self.assertEqual((sorted(images), rec['source']['head']), (['echo', 'inout', 'probe'], self.FORK_HEAD))
+
+    def test_an_esp_board_takes_its_flash_args_segments_and_this_profiles_chip(self):
+        images = {'echo.ino.elf': elf32(0), 'app.bin': b'app', 'boot.bin': b'boot',
+                  'flash_args': b'--flash_mode dio --flash_size 4MB\n0x0 boot.bin\n0x10000 app.bin\n'}
+        self.fork('rig_esp', images)
+        rec = json.loads((self.make('rig_esp') / 'build/hil/rig_esp.build.json').read_text())
+        self.assertEqual(rec['chip'], 'esp32s3')
+        self.assertEqual(rec['sketches']['echo']['segments'], [[0, 'boot.bin'], [0x10000, 'app.bin']])
+        for line in ('--port /dev/ttyUSB0', '--flash_mode dio --encrypt x', '--flash_mode ../x'):
+            with self.subTest(line=line):
+                self.fork('rig_esp', {**images, 'flash_args': f'{line}\n0x0 boot.bin\n'.encode()})
+                self.assertRefused('flash_args', 'rig_esp')
+
+    def test_a_host_board_has_no_vid_pid(self):
+        self.fork('rig_host')
+        self.assertRefused('VID:PID', 'rig_host')
+        for s in self.rec['sketches'].values():
+            s['vidPid'] = None
+        self.write_record('rig_host')
+        self.assertTrue(self.make('rig_host').is_dir())
+
+    def test_refuses_a_record_of_anything_else(self):
+        for over, why in (({'board': 'rig_jlink'}, 'board'), ({'library': 'x'}, 'library'), ({'version': 2}, 'version'),
+                          ({'experimental': True}, 'experimental'), ({'source': {'head': 'a' * 40}}, 'source head'),
+                          ({'source': None}, 'no build record'), ({'sketches': []}, 'no build record'),
+                          ({'sketches': {}}, 'no echo images')):
+            with self.subTest(over=over):
+                self.fork(BOARD)
+                self.rec.update(over)
+                self.write_record()
+                self.assertRefused(why)
+        for text in (b'[]', b'{', b'[' * 100000):
+            with self.subTest(text=text[:2]):
+                self.plant(f'build/hil/{BOARD}.build.json', text)
+                self.assertRefused('build')
+
+    def test_refuses_a_sketch_field_it_cannot_check(self):
+        at = f'build/hil/{BOARD}/echo'
+        for field, value, why in (('fqbn', 'vend:arch:other', 'built for'), ('vidPid', '239a:cafe; x', 'VID:PID'),
+                                  ('vidPid', None, 'VID:PID'), ('sha256', [], 'no echo images'),
+                                  ('foreignHeaders', [{'counterpart': 3, 'matches': True}], 'foreignHeaders'),
+                                  ('sha256', {f'{at}/../x.elf': '0'}, 'no images of'),
+                                  ('sha256', {f'build/hil/{BOARD}/inout/inout.ino.elf': '0'}, 'no images of'),
+                                  ('sha256', {f'{at}/run.py': '0'}, 'no images of'),
+                                  ('sha256', {f'{at}/echo.ino.elf': '0' * 64}, 'does not hash'),
+                                  ('sha256', {}, 'want one ELF')):
+            with self.subTest(field=field, value=value):
+                self.fork(BOARD)
+                self.rec['sketches']['echo'][field] = value
+                self.write_record()
+                self.assertRefused(why)
+
+    def test_refuses_an_image_that_is_linked_malformed_or_outside_the_board(self):
+        self.fork(BOARD, {'echo.ino.elf': b'\x7fELF'})
+        self.assertRefused('unreadable image')
+        self.fork(BOARD, {'echo.ino.elf': elf32(0x20000000)})
+        self.assertRefused('outside the board span')
+        self.fork(BOARD)
+        elf = self.src / f'build/hil/{BOARD}/echo/echo.ino.elf'
+        elf.rename(self.tmp / 'real.elf')
+        elf.symlink_to(self.tmp / 'real.elf')
+        self.assertRefused('through a link')
+
+    def run_cmd(self, *extra):
+        def battery(tree, board, run_dir, roster):
+            self.assertEqual((tree / 'contract/check.py').read_bytes(), (self.root / 'contract/check.py').read_bytes())
+            return 0, row('pass')
+        with mock.patch.object(C, 'battery', battery), mock.patch.object(C.signal, 'signal'):
+            return self.main('run', '--firmware-only', '--hosted', str(self.hosted), '--head', self.FORK_HEAD, '--run-id',
+                             HEAD_RUN, '--attempt', '1', '--out', str(self.state / f'{HEAD_RUN}-1'), *extra,
+                             str(self.root / ROSTER))
+
+    def test_run_tests_the_tree_and_names_the_harness(self):
+        rc, s = self.run_cmd('-b', BOARD, '-b', 'rig_jlink')
+        by = {b['board']: b for b in s['boards']}
+        self.assertEqual((rc, s['head'], s['harness']), (1, self.FORK_HEAD, self.head))
+        self.assertEqual((by[BOARD]['verdict'], by['rig_jlink']['verdict']), ('pass', 'not-run'))
+        self.assertIn('no packed tree', by['rig_jlink']['detail'])
+        self.assertEqual([p for p in self.state.rglob('*') if p.name == 'RAN'], [])
+
+    def test_run_refuses_a_dirty_checkout_and_a_profile_whose_check_needs_the_build(self):
+        (self.root / 'library.properties').write_text('changed\n')
+        self.assertEqual(self.run_cmd('-b', BOARD)[0], 2)
+        git(self.root, 'checkout', '-q', '.')
+        self.BP.record_check = lambda *a: ({}, '')
+        rc, res = self.run_cmd('-b', BOARD)
+        self.assertEqual((rc, 'record_check' in res['error']), (2, True))
 
 
 class Setup(Checkout):

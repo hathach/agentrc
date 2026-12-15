@@ -193,7 +193,9 @@ changes from a library:
 `arduino_ci.py` (a library's `hil_ci.py` wraps it) splits a run between hosted builds and the farm's binary-only
 battery. Its docstring defines setup, packing, admission, lock waits, retries, deadlines and pruning. Packed trees
 pin the inner `agentrc/manifest.json` in the outer manifest; old bootstraps retain the outer commit/dirty identity.
-Admission checks consistency, not trust: a pull request's code, harness included, runs as the rig runner's user.
+Admission checks consistency, not trust: a tree's code, harness included, runs as the rig runner's user. A fork's
+pull request therefore goes through `run --firmware-only` from a default-branch checkout (`hil`, Fork pull requests):
+the tree is made from that checkout, and only the fork's images enter it.
 The library's workflow and report comment are its own.
 
 ## Adding a library
