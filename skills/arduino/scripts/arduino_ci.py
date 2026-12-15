@@ -36,6 +36,8 @@ signal aborted, or refused before any board.
 """
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
@@ -320,7 +322,13 @@ def firmware_tree(src, tree, board, head, roster, harness):
     if wrong:
         raise Refused(f'{src}: {name} is not {board}\'s clean record at {head[:12]}: {wrong}')
     roster_path = P.ROOT / roster
-    image, base, why = R.B.board_image(board, H.load_roster(roster_path)[board]['flasher']['name'])
+    entry = H.load_roster(roster_path).get(board)   # read again: the checkout may have moved since cmd_run did
+    if entry is None:
+        raise Refused(f'{board} is not in {roster}')
+    try:
+        image, base, why = R.B.board_image(board, entry['flasher']['name'])
+    except (ValueError, IndexError) as e:
+        raise Refused(f'{board}: unreadable base image: {e}') from None
     if why:
         raise Refused(why)
     digests = R.snapshot(tree, [*P.BUILD.CONTRACT_FILES, roster, *(P.BUILD.BOARDS[board].get('base') or ())], True)
@@ -331,7 +339,13 @@ def firmware_tree(src, tree, board, head, roster, harness):
     for s in sketches.values():
         digests.update(s['sha256'])
     digests[name] = R.core.digest(tree / name)
-    R.seal(tree, digests, head, harness)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            R.seal(tree, digests, head, harness)
+    except R.core.RemoteError:
+        raise
+    except SystemExit:   # R.B.fail's, its reason on stdout: one board's here, not the run's
+        raise Refused(json.loads(said.getvalue())['error']) from None
 
 
 # ---- rig: the board loop

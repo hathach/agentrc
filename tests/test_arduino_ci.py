@@ -763,9 +763,10 @@ class FirmwareOnly(Checkout):
         self.fork(BOARD, {'echo.ino.elf': elf32(0x20000000)})
         self.assertRefused('outside the board span')
 
-    def run_cmd(self, *extra):
+    def run_cmd(self, *extra, during=lambda: None):
         def battery(tree, board, run_dir, roster):
             self.assertEqual((tree / 'contract/check.py').read_bytes(), (self.root / 'contract/check.py').read_bytes())
+            during()
             return 0, row('pass')
         with mock.patch.object(C, 'battery', battery), mock.patch.object(C.signal, 'signal'):
             return self.main('run', '--firmware-only', '--hosted', str(self.hosted), '--head', self.FORK_HEAD, '--run-id',
@@ -780,15 +781,41 @@ class FirmwareOnly(Checkout):
         self.assertIn('no packed tree', by['rig_jlink']['detail'])
         self.assertEqual([p for p in self.state.rglob('*') if p.name == 'RAN'], [])
 
-    def test_an_agentrc_drift_is_one_boards_refusal_and_keeps_the_finished_ones(self):
+    def assertSecondBoardRefused(self, *fragments, during=lambda: None):
+        """BOARD passes, `during` its battery the checkout changes, and that is the next board's refusal alone."""
         self.fork('rig_esp', {'echo.ino.elf': elf32(0), 'app.bin': b'app', 'boot.bin': b'boot',
                               'flash_args': b'--flash_mode dio\n0x0 boot.bin\n0x10000 app.bin\n'})
+        rc, s = self.run_cmd('-b', BOARD, '-b', 'rig_esp', during=during)
+        self.assertEqual((rc, [b['verdict'] for b in s['boards']]), (1, ['pass', 'not-run']))
+        for f in fragments:
+            self.assertIn(f, s['boards'][1]['detail'])
+        self.assertEqual(json.loads((self.state / f'{HEAD_RUN}-1' / C.SUMMARY).read_text()), s)
+
+    def test_an_agentrc_drift_is_one_boards_refusal_and_keeps_the_finished_ones(self):
         drift = R.B.agentrc_source.SourceError('agentrc changed since it was loaded')
         with mock.patch.object(R.B, 'contract_identity', side_effect=[R.B.contract_identity(), drift]):
-            rc, s = self.run_cmd('-b', BOARD, '-b', 'rig_esp')
-        self.assertEqual((rc, [b['verdict'] for b in s['boards']]), (1, ['pass', 'not-run']))
-        self.assertIn(str(drift), s['boards'][1]['detail'])
-        self.assertEqual(json.loads((self.state / f'{HEAD_RUN}-1' / C.SUMMARY).read_text()), s)
+            self.assertSecondBoardRefused(str(drift))
+
+    def test_a_board_gone_from_the_roster_is_its_refusal(self):
+        def drop():
+            path = self.root / ROSTER
+            path.write_text(json.dumps({'boards': [b for b in json.loads(path.read_text())['boards']
+                                                   if b['name'] != 'rig_esp']}))
+        self.assertSecondBoardRefused('rig_esp', ROSTER, during=drop)
+
+    def test_a_malformed_base_image_is_its_boards_refusal(self):
+        self.BP.BOARDS['rig_esp']['base'] = ('base.hex',)
+        for text in (b':zz\n', b'\xff', b'\n'):   # ValueError, UnicodeDecodeError, IndexError
+            with self.subTest(text=text):
+                self.assertSecondBoardRefused('rig_esp: unreadable base image',
+                                              during=lambda: (self.root / 'base.hex').write_bytes(text))
+            (self.root / 'base.hex').unlink()
+            shutil.rmtree(self.state / f'{HEAD_RUN}-1')
+
+    def test_a_failed_submodule_status_is_one_boards_refusal(self):
+        self.assertSecondBoardRefused(
+            'git submodule status --recursive', 'no submodule mapping found',
+            during=lambda: git(self.root, 'update-index', '--add', '--cacheinfo', f'160000,{self.head},unmapped'))
 
     def test_run_refuses_a_dirty_checkout_and_a_profile_whose_check_needs_the_build(self):
         (self.root / 'library.properties').write_text('changed\n')
