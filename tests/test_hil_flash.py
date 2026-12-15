@@ -940,6 +940,21 @@ class StlinkLm4flashEsptool(unittest.TestCase):
                          (0, 'NO_COLOR=1 TERM=xterm-256color args: --chip esp32s3 -p /dev/null -b 1500000 '
                              '--before=default_reset --after=hard_reset write_flash 0x0 a.bin\n'))
 
+    def test_flash_args_tokens_splits_options_from_pairs(self):
+        for text, want in (
+                ('--flash_mode dio --flash_size=4MB 0x0 boot.bin 0x10000 "my app.bin"',
+                 ([('--flash_mode', 'dio'), ('--flash_size=4MB', None)],
+                  [('0x0', 'boot.bin'), ('0x10000', 'my app.bin')])),
+                ('0x0 a.bin', ([], [('0x0', 'a.bin')])),
+                ('--a --b 0x0 a.bin', ([('--a', '--b')], [('0x0', 'a.bin')])),
+                ('--a x 0x0', ([('--a', 'x')], None)),
+                ('--a x --b', ([('--a', 'x'), ('--b', None)], None)),
+                ('', ([], None))):
+            with self.subTest(text=text):
+                self.assertEqual(hf.flash_args_tokens(text), want)
+        with self.assertRaises(ValueError):
+            hf.flash_args_tokens("0x0 'a.bin")
+
     def test_a_foreign_flash_args_says_no_more_than_an_image_layout(self):
         files = {'app.bin', 'bootloader/bootloader.bin'}
         for text in ('--flash_mode dio --flash_freq 80m --flash_size 4MB 0x0 bootloader/bootloader.bin 0x10000 app.bin',

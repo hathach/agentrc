@@ -703,6 +703,9 @@ class FirmwareOnly(Checkout):
         self.assertEqual(rec['sketches']['echo']['segments'], [[0, 'boot.bin'], [0x10000, 'app.bin']])
         self.fork('rig_esp', {**images, 'flash_args': b'--port /dev/ttyUSB0\n0x0 boot.bin\n0x10000 app.bin\n'})
         self.assertRefused('option --port', 'rig_esp')
+        self.fork('rig_esp', {**images, 'flash_args': images['flash_args'] + b'\n' * C.MAX_FLASH_ARGS})
+        with mock.patch.object(R.B, 'image_fields', side_effect=AssertionError('parsed')):
+            self.assertRefused('flash_args is over', 'rig_esp')
 
     def test_a_host_board_has_no_vid_pid(self):
         self.fork('rig_host')
@@ -753,6 +756,10 @@ class FirmwareOnly(Checkout):
     def test_refuses_an_image_that_is_malformed_or_outside_the_board(self):
         self.fork(BOARD, {'echo.ino.elf': b'\x7fELF'})
         self.assertRefused('unreadable image')
+        elf = bytearray(elf32(self.BP.BOARDS[BOARD]['span'][0]))
+        struct.pack_into('<H', elf, 44, 0xffff)   # e_phnum
+        self.fork(BOARD, {'echo.ino.elf': bytes(elf)})
+        self.assertRefused('65535 ELF program headers')
         self.fork(BOARD, {'echo.ino.elf': elf32(0x20000000)})
         self.assertRefused('outside the board span')
 

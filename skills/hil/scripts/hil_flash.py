@@ -822,11 +822,14 @@ def flash_args_tokens(text) -> tuple:
     option as (token, value), its value the next token unless the token carries `=` or none is
     left (None), then the "<offset> <file>" pairs, None unless whole pairs follow. shlex.split's
     errors propagate."""
-    tokens, options = shlex.split(text), []
-    while tokens and tokens[0].startswith('-'):
-        opt = tokens.pop(0)
-        options.append((opt, tokens.pop(0) if '=' not in opt and tokens else None))
-    pairs = list(zip(tokens[::2], tokens[1::2])) if tokens and not len(tokens) % 2 else None
+    tokens, options, i = shlex.split(text), [], 0
+    while i < len(tokens) and tokens[i].startswith('-'):
+        opt, value, i = tokens[i], None, i + 1
+        if '=' not in opt and i < len(tokens):
+            value, i = tokens[i], i + 1
+        options.append((opt, value))
+    rest = tokens[i:]
+    pairs = list(zip(rest[::2], rest[1::2])) if rest and not len(rest) % 2 else None
     return options, pairs
 
 

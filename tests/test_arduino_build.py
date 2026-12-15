@@ -480,6 +480,15 @@ class Images(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not a little-endian ELF32'):
             ab.elf_load_spans(p)
 
+    def test_an_elf_with_too_many_program_headers_is_refused(self):
+        p = self.dir / 'a.elf'
+        p.write_bytes(elf32([(1, 0x4000, 0x10)] + [(6, 0, 0)] * (ab.MAX_PHNUM - 1)))
+        self.assertEqual(ab.elf_load_spans(p), [(0x4000, 0x4010)])
+        p.write_bytes(elf32([(1, 0x4000, 0x10)] + [(6, 0, 0)] * ab.MAX_PHNUM))
+        for spans in (ab.elf_load_spans, ab.elf_section_spans):
+            with self.subTest(spans=spans.__name__), self.assertRaisesRegex(ValueError, 'ELF program headers'):
+                spans(p)
+
     def test_elf_symbols_by_name(self):
         p = self.dir / 'a.elf'
         p.write_bytes(elf32_symbols({'main': 0x10000101, 'tud_task': 0x10000200, 'tusb_inited': 0x20000010}))

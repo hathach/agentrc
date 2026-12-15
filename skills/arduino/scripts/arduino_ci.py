@@ -69,6 +69,7 @@ DEADLINE = 3600
 PRUNE_DAYS = 30
 MAX_RECORD = 4 << 20   # bytes of a fork's build record
 MAX_SKETCH = 128 << 20   # and of one sketch's images
+MAX_FLASH_ARGS = 4 << 10   # and of its flash_args, parsed before the deadline applies
 RUN_NAME = re.compile(r'[0-9]+-[0-9]+')   # a state dir's <run id>-<attempt>
 FINISHED = ('pass', 'fail', 'not-run')   # verdicts that leave nothing for recovery
 EARLIER = ('previousCleanupFailure', 'openCleanupFailures', 'previousPending')   # a row's report of an earlier task
@@ -279,11 +280,13 @@ def firmware_sketch(rec, board, example, src, tree, image):
     if odd:
         raise Refused(f'{name}: {odd[:3]} are no images of {build_dir}')
     F.admit_files(src, tree, s['sha256'], max_total=MAX_SKETCH)
+    flash_args = tree / build_dir / 'flash_args'
+    if flash_args.is_file() and flash_args.stat().st_size > MAX_FLASH_ARGS:
+        raise Refused(f'{name}: flash_args is over {MAX_FLASH_ARGS} bytes')
     try:
         fields, why = R.B.image_fields(image, tree / build_dir, tree, *P.BUILD.BOARDS[board]['span'])
         if fields and image == 'esptool':
-            why = H.A.flash.flash_args_layout_problem((tree / build_dir / 'flash_args').read_text(),
-                                                      {f for _, f in fields['segments']})
+            why = H.A.flash.flash_args_layout_problem(flash_args.read_text(), {f for _, f in fields['segments']})
     except (ValueError, IndexError, struct.error) as e:
         why = f'unreadable image: {e}'
     if why:

@@ -1129,6 +1129,9 @@ def run_tests(names):
 
 # ---- images
 
+MAX_PHNUM = 64   # a linked firmware has a handful; elf_section_spans scans them all for each section
+
+
 def _elf32(path):
     data = Path(path).read_bytes()
     if data[:4] != b'\x7fELF' or data[4] != 1 or data[5] != 1:
@@ -1140,6 +1143,8 @@ def _segments(data):
     """(p_offset, p_paddr, p_filesz) of every PT_LOAD with file bytes."""
     phoff, = struct.unpack_from('<I', data, 28)
     phentsize, phnum = struct.unpack_from('<HH', data, 42)
+    if phnum > MAX_PHNUM:
+        raise ValueError(f'{phnum} ELF program headers, more than {MAX_PHNUM}')
     out = []
     for i in range(phnum):
         p_type, p_offset, _, p_paddr, p_filesz = struct.unpack_from('<IIIII', data, phoff + i * phentsize)
