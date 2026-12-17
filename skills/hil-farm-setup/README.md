@@ -93,9 +93,12 @@ while a runner runs, and applies:
    (`hil_root.py`), the only sudo `ghrunner` has, and `hil_reserve.py` prefers the installed
    `/usr/local/sbin/usb_recover`. HIL jobs run on `contents: read` with `persist-credentials: false`, and a fork's
    pull request gets only its firmware onto the boards, under the default branch's scripts
-   ([Fork pull requests](../hil/SKILL.md#fork-pull-requests)). Check the repository's approval setting first: only it
-   can stop a fork that edits its own workflow to ask for the runner. Never grant sudo on a checkout path. From a PC
-   whose `gh` may administer the repository, which mints the one-hour tokens:
+   ([Fork pull requests](../hil/SKILL.md#fork-pull-requests)). Before registering, set the repository's approval for
+   fork pull request workflows to "Require approval for all external contributors"
+   (`gh api repos/<owner>/<repo>/actions/permissions/fork-pr-contributor-approval` prints
+   `all_external_contributors`): only it can stop a fork that edits its own workflow to ask for the runner, and the
+   first-time contributor options let a repeat contributor's through unapproved. Never grant sudo on a checkout path.
+   From a PC whose `gh` may administer the repository, which mints the one-hour tokens:
 
    ```sh
    S=/usr/local/src/agentrc/skills/hil-farm-setup/scripts/setup.sh
