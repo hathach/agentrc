@@ -2,8 +2,9 @@
 
 Provisions a Debian 13 host as a TinyUSB HIL farm: GitHub Actions runners with pinned flashing and test tools, the
 rig's udev rules, board locks, a firewall for the runner users and the Renesas uPD720201/202 firmware. The host keeps
-no developer credentials. Up to four runners run CI jobs, each as its own user with the same groups and firewall policy
-(internet, no LAN):
+no developer credentials. A pull request from a fork gets only its firmware onto the boards, under the default branch's
+scripts ([Fork pull requests](../hil/SKILL.md#fork-pull-requests)). Up to four runners run CI jobs, each as its own user
+with the same groups and firewall policy (internet, no LAN):
 
 | Runner             | User                        | Repository                           | sudo            |
 | ------------------ | --------------------------- | ------------------------------------ | --------------- |
@@ -91,11 +92,10 @@ while a runner runs, and applies:
 4. Register the tinyusb runner only once tinyusb's `lib/agentrc` pin carries `hil_root.py` and `farm.toml`'s `agentrc`
    commit is that pin: every root operation of the HIL scripts then goes through `/usr/local/sbin/hil_root`
    (`hil_root.py`), the only sudo `ghrunner` has, and `hil_reserve.py` prefers the installed
-   `/usr/local/sbin/usb_recover`. HIL jobs run on `contents: read` with `persist-credentials: false`, and a fork's
-   pull request gets only its firmware onto the boards, under the default branch's scripts
-   ([Fork pull requests](../hil/SKILL.md#fork-pull-requests)). Check the repository's approval setting first: only it
-   can stop a fork that edits its own workflow to ask for the runner. Never grant sudo on a checkout path. From a PC
-   whose `gh` may administer the repository, which mints the one-hour tokens:
+   `/usr/local/sbin/usb_recover`. HIL jobs run on `contents: read` with `persist-credentials: false`. Check the
+   repository's approval setting first: only it can stop a fork that edits its own workflow to ask for the runner.
+   Never grant sudo on a checkout path. From a PC whose `gh` may administer the repository, which mints the one-hour
+   tokens:
 
    ```sh
    S=/usr/local/src/agentrc/skills/hil-farm-setup/scripts/setup.sh
