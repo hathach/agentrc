@@ -91,9 +91,11 @@ while a runner runs, and applies:
 4. Register the tinyusb runner only once tinyusb's `lib/agentrc` pin carries `hil_root.py` and `farm.toml`'s `agentrc`
    commit is that pin: every root operation of the HIL scripts then goes through `/usr/local/sbin/hil_root`
    (`hil_root.py`), the only sudo `ghrunner` has, and `hil_reserve.py` prefers the installed
-   `/usr/local/sbin/usb_recover`. HIL jobs run on `contents: read` with `persist-credentials: false`, and fork runs
-   stay trusted ones (the repository's approval setting). Never grant sudo on a checkout path. From a PC whose `gh`
-   may administer the repository, which mints the one-hour tokens:
+   `/usr/local/sbin/usb_recover`. HIL jobs run on `contents: read` with `persist-credentials: false`, and a fork's
+   pull request gets only its firmware onto the boards, under the default branch's scripts
+   ([Fork pull requests](../hil/SKILL.md#fork-pull-requests)). Check the repository's approval setting first: only it
+   can stop a fork that edits its own workflow to ask for the runner. Never grant sudo on a checkout path. From a PC
+   whose `gh` may administer the repository, which mints the one-hour tokens:
 
    ```sh
    S=/usr/local/src/agentrc/skills/hil-farm-setup/scripts/setup.sh
@@ -217,9 +219,9 @@ Board locks live in `/tmp/tinyusb-hil-locks`, root-owned and sticky (1777) so th
 They are cooperative: `ghrunner` owns the lock files it creates and can unlink one under a holder, and it opens the
 boards' devices directly anyway, so they keep honest jobs apart and do nothing against a hostile one.
 
-Trusted runs only: state written by one job survives into the next. The runner root stays runner-writable (v2.337
-rewrites its migration files there). The workflow wipes only its own workspace, so the rest of `_work`, including
-`hil-report` for re-run attempts, persists, as does `~ghrunner` apart from `.cache`.
+Run only the repository's own code here: state written by one job survives into the next. The runner root stays
+runner-writable (v2.337 rewrites its migration files there). The workflow wipes only its own workspace, so the rest of
+`_work`, including `hil-report` for re-run attempts, persists, as does `~ghrunner` apart from `.cache`.
 
 Network HIL tests (`device/net_lwip_*`, disabled in tinyusb's `hil_util.device_tests`) run `iperf`, which
 `setup.sh install` installs (`update` installs no packages: on a host in service, `sudo apt-get install iperf`), and
