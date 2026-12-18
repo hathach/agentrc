@@ -95,6 +95,8 @@ For this `test_queue` case:
   `authorized` has nothing to act on, so go straight to the board's own
   recovery (park-flash). Never rung 3.
 
+No D state at all, but one hub's ports failing enumeration over and over: section 3a.
+
 Map the holder to a busport with **lock-free attrs only** (`devnum`, `idVendor`,
 `idProduct` are `usb_descriptor_attr*`, plain `sysfs_emit`, sysfs.c:688-705):
 
@@ -290,6 +292,41 @@ hypervisor: `qm stop <vmid> && qm start <vmid>` from the PVE host, never needed 
 eight recorded wedges. A VM *reboot* is not reliable — hubs can latch across the
 PCIe reset.
 
+## 3a. If one HUB's children stop enumerating
+
+Signature, all of it: ports of one hub that held working fixtures log the same failures on every
+retry, `hub failed to enable device, error -22` or `device not accepting address N, error -22`,
+each followed by `WARN: invalid context state for evaluate context command.`; those ports'
+`state` (`/sys/bus/usb/devices/<hub>:1.0/<hub>-port<N>/state`, lock-free) never reaches
+`configured`; other hubs on the controller enumerate; nothing is in D state (section 1). The
+warning is xHCI completion code 19, Context State Error, on the Evaluate Context command that
+`xhci_check_ep0_maxpacket` issues for a full-speed device after its first 8 descriptor bytes
+(`xhci_evaluate_context_result`, xhci.c, v6.12.121): the controller refuses it unless the device
+slot is Default, Addressed or Configured (xHCI Rev 1.2 §4.6.7, p127-128; Address Device has the
+same rule, p113-114). Why the slot was in another state is not known. One warning followed by the
+device enumerating is not this case and needs nothing.
+
+Reconfigure that hub once, under the reservation, before a controller rebind (3b) or a reboot:
+
+```bash
+python3 <hil skill dir>/scripts/hil_reserve.py run hub-authorize <hub busport> \
+    --hub-id <vid:pid> --hub-board <lock> ... --roster <roster> ... --reason "hub-authorize <hub busport>"
+```
+
+`--hub-id` is the hub's own `idVendor:idProduct`; each `--hub-board` is a board whose probe the
+contract's rosters put under this hub, so the reservation can demand it back while it is missing
+now. What the reconfigure does is section 4's: no VBUS cut, no controller reset. Only the declared
+probes and every node that was there coming back counts as success; anything else is a blocker,
+and the next step is triage again (section 1), then 3b. `hil_reserve.py --help` has what it
+checks, holds and judges; it needs the rig's installed `usb_recover` refreshed by `hil-farm-setup`.
+
+Recorded on ci.lan: on 2026-12-18, hub 11-2 (1a40:0201, a 7-port MTT hub with no serial and no
+per-port power switching) had logged this signature about 96 times on each of ports 1, 4, 6 and
+7 since 2026-12-17 13:32; one `authorized` of 11-2 under a hold of every board lock, before this
+verb existed, brought their four probes back within 2 s. On 2026-12-10, hub 21-2 logged 485 such
+warnings in four hours, 474 of them on port 21-2.6, and stopped by itself before anyone touched
+it. The cause is unknown on both days, and one recovery does not establish the cure.
+
 ## 3b. If the CONTROLLER is dead, not a device
 
 Signature: `xhci-pci-renesas <addr>: Timeout while waiting for setup device
@@ -321,10 +358,14 @@ reach for it while a device-lock convoy is live — see Common mistakes.
 ## 4. If nothing is in D state
 
 The device is dead or silent, not wedged. `sudo <skill dir>/scripts/usb_recover.sh authorized
-<busport>` unconfigures and reconfigures it (`usb_set_configuration(dev, -1)`
-then re-choose, hub.c) — it fixes stale driver/interface state, does **not**
-replug: the `usb_device` survives, so most probes keep their sysfs node. If that
-does not take, the device is wedged rather than silent — go to rung 1 or 2.
+<busport>` deauthorizes and reauthorizes it: `usb_set_configuration(dev, -1)`, then a
+configuration chosen again (hub.c `usb_deauthorize_device`, `usb_authorize_device`). It fixes
+stale driver/interface state and is no replug: the `usb_device` survives, so a leaf keeps its
+sysfs node. A hub keeps its node too, but unconfiguring it unbinds the hub driver, whose
+`hub_disconnect` disconnects every child and removes its ports; reconfiguring probes the hub
+again, so whatever is attached enumerates afresh. Whether a child comes back is verified, never
+inferred, and a hub goes through section 3a's reservation, not this bare verb. If a leaf does not
+recover, triage again (section 1) rather than concluding it is wedged.
 `resolve <dev-node>` maps `/dev/ttyACM3` → busport.
 
 **It takes `usb_lock_device` uninterruptibly** (hub.c `usb_deauthorize_device`),
@@ -340,7 +381,9 @@ sudo uhubctl -l <bus> -p <port> -a on
 ```
 
 Observed: 5 boards missing with a completely clean D-state list, because
-`usb17-port2` sat at `disable=1`.
+`usb17-port2` sat at `disable=1`. So name the fixtures you expect: each board's probe present at
+its busport with a readable serial, and the kernel log quiet of new enumeration failures (section
+3a's signature included) since the recovery; a device count alone does not show which are back.
 
 ## Common mistakes
 
@@ -387,6 +430,8 @@ Observed: 5 boards missing with a completely clean D-state list, because
   counts the subtree restored only from sysfs reads afterwards, never from that record.
 - `hil_reserve.py run root-cycle` has not been run against a real wedge; its
   hardware trial is agentrc#149.
+- `hil_reserve.py run hub-authorize` has not been run on hardware; section 3a's
+  recovery was the bare verb under a full hold.
 - `hil_reserve.py run pci-rebind` is measured only as §3b records; the case that
   settles the Common-mistakes entry above stays open in agentrc#236. `pci-bind` has
   not been run on hardware.
