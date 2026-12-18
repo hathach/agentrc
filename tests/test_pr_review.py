@@ -4453,6 +4453,24 @@ class CiApproval(Case):
         with self.assertRaisesRegex(facts.Unusable, r'\.github/workflows/build\.yml under \.github/'):
             self.inspect()
 
+    def test_a_head_whose_dot_github_differs_from_the_base_tips_refuses_even_with_none_changed(self):
+        """A run merged the head with an earlier base tip, whose merge base may predate the head's .github/ change: here
+        the base later took the fork's ci commit and dropped its .github/ in one push, so the merge base now is that
+        commit, no changed path is under .github/, and every base tip reads the same .github/."""
+        ci = self.commit('.github/workflows/build.yml', 'on: pull_request\n', 'ci')
+        self.commit('src/core/c.c', 'int c;\n', 'c')
+        self.head = self.push_pr()
+        for r in self.gh.runs.values():
+            r['head_sha'] = self.head
+        sh(self.work, 'git', 'checkout', '--quiet', self.base)
+        sh(self.work, 'git', 'merge', '--quiet', '--no-ff', '-m', 'merge ci', ci)
+        sh(self.work, 'git', 'rm', '--quiet', '-r', '.github')
+        sh(self.work, 'git', 'commit', '--quiet', '-m', 'drop ci')
+        self.update_base(sh(self.work, 'git', 'rev-parse', 'HEAD'), '2026-02-01T00:00:00Z')
+        self.assertEqual(json.loads(prepare.facts_path(REPO, PR, self.head).read_text())['changed'], ['src/core/c.c'])
+        with self.assertRaisesRegex(facts.Unusable, rf"the head's \.github/ differs .* merge base with base tip {self.base}"):
+            self.inspect()
+
     def test_a_moved_head_a_pr_not_from_a_fork_an_unpinned_base_or_source_refuses_inspect(self):
         closed_sibling = {'number': PR + 1, 'headRefOid': 'f' * 40, 'state': 'closed', 'created_at': '2025-12-01T00:00:00Z',
                           'closed_at': '2099-01-02T00:00:00Z'}

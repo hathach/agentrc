@@ -86,9 +86,10 @@ now, or a held run from another head repository or branch, naming another PR or 
 too. A held run runs the workflows of the base tip GitHub merged the head into before creating it, not necessarily the
 tip judged, so a PR whose base branch ever changed, by hand or by GitHub when its base was merged and deleted, refuses
 too, as does a base whose `.github/` read otherwise at any tip since the PR opened, the tips read from GitHub's record
-of the branch's updates (repository activity, not commit dates), and a record that does not chain back from the base to
-before the PR opened. Otherwise it names the inspection file, the facts the tooling unit judges, each run's `createdAt`
-included.
+of the branch's updates (repository activity, not commit dates), a record that does not chain back from the base to
+before the PR opened, and a head whose `.github/` differs both from the base tip's and from its merge base's with any
+of those tips, even with no changed path under it: the merge base a held run was made from need not be the facts'.
+Otherwise it names the inspection file, the facts the tooling unit judges, each run's `createdAt` included.
 
 The tooling unit, then dispatched even when `tooling` is empty and given that file, reads the whole PR diff (`git diff
 <mergeBase> <head>`), not only `tooling`: a file such as `test/unit-test/project.yml` runs at test time without matching

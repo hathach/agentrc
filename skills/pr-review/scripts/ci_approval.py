@@ -15,14 +15,15 @@ a held run triggered from another head repository or branch, naming another PR o
 run runs the workflows of the base tip GitHub merged the head into before creating it, so inspect also refuses a PR
 whose base branch ever changed (its base_ref_changed or automatic_base_change_* events), a base whose .github/ read
 otherwise at any tip since the PR opened, the tips read from GitHub's record of each update of the branch (repository
-activity, not commit dates; a repeat of an update within a second of it is one), and a record it cannot chain back from
-the base to before the PR opened. Else it writes the inspection,
-ci-approval-<SHA>.json beside prepare's facts: each held run {id, attempt (its run_attempt), path, name, event,
-headSha, headBranch, headRepo, pullRequests, createdAt, referencedWorkflows}, the head, base, mergeBase and every
-changed path, and the fingerprints an approval rests on: the base and default branch tips (the default branch supplies
-the workflow_run consumers) and each --source, a workflow or action pinned at its own ref, this repository's included,
-as the commit that ref names. A branch, source or run it cannot resolve refuses. `digest` names the inspection by its
-content, not its time, and the assessment quotes it.
+activity, not commit dates; a repeat of an update within a second of it is one), a record it cannot chain back from
+the base to before the PR opened, and a head whose .github/ differs both from the base tip's and from its merge base's
+with any of those tips: that merge base need not be the facts', whose changed paths may not show the head's .github/
+change. Else it writes the inspection, ci-approval-<SHA>.json beside prepare's facts: each held run {id, attempt (its
+run_attempt), path, name, event, headSha, headBranch, headRepo, pullRequests, createdAt, referencedWorkflows}, the head,
+base, mergeBase and every changed path, and the fingerprints an approval rests on: the base and default branch tips (the
+default branch supplies the workflow_run consumers) and each --source, a workflow or action pinned at its own ref, this
+repository's included, as the commit that ref names. A branch, source or run it cannot resolve refuses. `digest` names
+the inspection by its content, not its time, and the assessment quotes it.
 
 approve needs both inputs:
 - --assessment: {inspection: that digest, repo, pr, head, runs: [{id, attempt}] exactly the inspection's, verdict:
@@ -219,22 +220,23 @@ def instant(t, what):
     return got
 
 
-def workflows_at(sha):
-    """The .github/ tree entry of base tip sha as git prints it, empty when it has none."""
+def workflows_at(sha, what='base tip'):
+    """The .github/ tree entry of sha as git prints it, empty when it has none."""
     try:
         return run('git', 'ls-tree', '--full-tree', sha, '.github')[1]
     except Unusable as e:
-        raise Unusable(f'base tip {sha} cannot be read in this checkout, so neither can its .github/: {e}: '
+        raise Unusable(f'{what} {sha} cannot be read in this checkout, so neither can its .github/: {e}: '
                        'approve by hand or not at all')
 
 
-def base_workflows_moved(repo, pr, info, base, held):
+def base_workflows_moved(repo, pr, info, base, head, held):
     """Why a held run may run other workflows than base's .github/, or None. A pull_request run runs the workflows of the
     merge GitHub made of the head and the base tip of then, at or after the PR opened and before the run was created,
     so a run created before the PR opened refuses, as does a PR whose base branch ever changed, and a .github/ other
     than base's at any tip of the base branch since the PR opened. Those tips are the repository activity's before and
     after of each update of the branch, chained back from base; activity that does not chain or stops short of the PR's
-    opening refuses."""
+    opening refuses. Each such merge reads base's .github/ only when the head's is base's or the merge base's: the
+    facts' merge base, which the changed paths come of, need not be that of an earlier tip."""
     opened = instant(info.get('createdAt'), 'the PR')
     early = [f"{r['id']} ({r['createdAt']})" for r in held if instant(r['createdAt'], f"held run {r['id']}") < opened]
     if early:
@@ -249,6 +251,7 @@ def base_workflows_moved(repo, pr, info, base, held):
     branch = info['baseRefName']
     acts = pages_of(f"repos/{repo}/activity?ref={quote('refs/heads/' + branch)}&per_page=100", f'the activity of {repo} {branch}')
     judged, tip, moved, last, last_at = workflows_at(base), base, [], None, None
+    tips = [base]
     for act in acts:
         what = f"{branch}'s {act.get('activity_type')} at {act.get('timestamp')}"
         step = (act.get('before'), act.get('after'))
@@ -265,6 +268,7 @@ def base_workflows_moved(repo, pr, info, base, held):
         tip, last, last_at = act.get('before'), step, at
         if not FULL_SHA.match(str(tip)) or tip == '0' * 40:
             raise Unusable(f'{what} names no earlier tip ({tip}), yet the PR opened {info["createdAt"]}: approve by hand or not at all')
+        tips.append(tip)
         if workflows_at(tip) != judged:
             moved.append(f'{tip} (until {act["timestamp"]})')
     else:
@@ -273,6 +277,14 @@ def base_workflows_moved(repo, pr, info, base, held):
     if moved:
         return (f"the base's .github/ read otherwise than at {base} since the PR opened, at {', '.join(moved[:3])}"
                 f"{' ...' if len(moved) > 3 else ''}, and a held run may run the workflows of such a tip: approve by hand or not at all")
+    ours = workflows_at(head, 'head')
+    if ours == judged:
+        return None
+    for t in tips:
+        bases = run('git', 'merge-base', '--all', head, t, ok=(0, 1))[1].split()
+        if not bases or any(workflows_at(m, 'merge base') != ours for m in bases):
+            return (f"the head's .github/ differs from the base tip's at {base} and from its merge base with base tip {t}, "
+                    "and a held run merged there may run the head's: approve by hand or not at all")
     return None
 
 
@@ -319,7 +331,7 @@ def inspect(a, repo):
     if not base == pinned['base'] == fp['base']['sha'] or pinned.get('baseBranch') != fp['base']['branch']:
         raise Unusable(f"the base branch {fp['base']['branch']} is at {fp['base']['sha']}, prepare fetched {base or 'nothing'} "
                        f"and its facts pin {pinned.get('baseBranch')} at {pinned['base']}: run prepare.py again")
-    why = base_workflows_moved(repo, a.pr, info, base, held)
+    why = base_workflows_moved(repo, a.pr, info, base, head, held)
     if why:
         raise Unusable(why)
     record = {'repo': repo, 'pr': a.pr, 'head': head, 'base': base, 'mergeBase': pinned['mergeBase'], 'headRepo': head_repo(info),
