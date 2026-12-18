@@ -7,6 +7,7 @@ one supported mutation, after a coverage check of what the operation reaches.
   hil_reserve.py check <hub busport> --scope target --hub-id VID:PID --hub-board LOCK ... --roster FILE ...
   hil_reserve.py check <pciaddr> --scope controller --roster FILE ...
   hil_reserve.py run root-cycle|hub-cycle <busport> --roster FILE ... --reason TEXT
+  hil_reserve.py run hub-authorize <hub busport> --hub-id VID:PID --hub-board LOCK ... --roster FILE ... --reason TEXT
   hil_reserve.py run pci-rebind <pciaddr> --roster FILE ... --reason TEXT
   hil_reserve.py run pci-bind <pciaddr> [--driver NAME] --roster FILE ... --reason TEXT
 
@@ -39,7 +40,8 @@ when it started with one, so neither hc nor a runner's job-end cleanup ends it) 
 subreaper, which outlives this foreground: the foreground only relays the keeper's output
 (through unlinked spool files, never a pipe a descendant could hold), forwards SIGINT, SIGTERM
 and SIGHUP to it, gives it the go, and exits with the status it reports. The keeper checks
-(hub-cycle: under the parent hub, and the target must not be a hub), takes every lock on the
+(hub-cycle: under the parent hub, and the target must not be a hub; hub-authorize: the target
+hub, below), takes every lock on the
 host (all-or-nothing): every roster's and every name already in the lock dir, with lock
 admission closed (hil_lock.close_admission) so no taker running that hil_lock creates one until
 it ends; checks again, refusing a name created meanwhile by an older one; arms the host fence
@@ -83,14 +85,27 @@ that exemption ages it out of /tmp after 10 days. A keeper killed before arming 
 reservation of a helper before it, leaves its records, which the next task on each board logs.
 Exit 0 released, 1 blocker or refused, 2 usage, 130 a signal before the command.
 
-Target hub (`--scope target`): the walk spans the hub at the busport and every device under it,
-and the hub is declared per call: `--hub-id`, its VID:PID as sysfs prints it, and each
-`--hub-board`, a lock of the rosters whose entries name one probe between them (a flasher's uid, a
-registered board's probe serial; the same one in several rosters is one), expected under it; an
-unknown lock, one without a probe or with two refuses. The target must read class 09 and that
-VID:PID; it may be serial-less or empty, the one node exempt from those refusals, while every
-descendant is judged as above. Its object (st_dev, st_ino, VID:PID, busnum, devnum, class) is
-part of what the two walks compare.
+Target hub (`--scope target`, hub-authorize): the walk spans the hub at the busport and every
+device under it, and the hub is declared per call: `--hub-id`, its VID:PID as sysfs prints it,
+and each `--hub-board`, a lock of the rosters whose entries name one probe between them (a
+flasher's uid, a registered board's probe serial; the same one in several rosters is one),
+expected under it; an unknown lock, one without a probe or with two refuses. The target must read
+class 09 and that VID:PID; it may be serial-less or empty, the one node exempt from those
+refusals, while every descendant is judged as above. Its object (st_dev, st_ino, VID:PID, busnum,
+devnum, class) is part of what the two walks compare. hub-authorize runs on it: before any lock,
+`sudo -n <usb_recover> verbs` must end within VERBS_WAIT s, exit 0 and list `hub-authorize` on a
+line of its own (an older helper, exit 2 or no such line, refuses, naming it for a refresh
+through hil-farm-setup; a sudo that fails, cannot start or hangs refuses, named as such); the
+recheck under the hold compares the object too, and the command is `sudo -n <usb_recover>
+hub-authorize <busport> <st_dev:st_ino:idVendor:idProduct:busnum:devnum>` from that latest look,
+which the helper checks again inside the hub's directory before it writes 0, then 1, to its
+`authorized`. Its children re-enumerate, so restored means, from a fresh sysfs-only walk: the
+same hub object (st_dev:st_ino, VID:PID, class 09) with `authorized` 1; every pre-operation
+descendant back with its sysfs serial (a serial-less hub: its class and VID:PID); every declared
+probe beneath it on exactly one node, by its sysfs serial (J-Link padding as above); everything
+under it covered, a new node included. A hub still empty or a declared probe missing is a gap.
+The rest (exit 3, blockers, survivors, cleanup logs, exit codes) is as for the other port
+operations.
 
 Controller (pci-rebind, pci-bind; agentrc#236): the target is a PCI function, refused unless it
 is a USB controller (class 0x0c03) whose vendor, device, subsystem ids and class read, with a
@@ -182,7 +197,8 @@ IDENTITY_KEYS = ('uid', 'uart_uid', 'serial')
 IMAGE_UIDS = 'uids'       # {image: the serial it enumerates with}: each value is the DUT's identity (arduino_hil)
 JLINK_VID = '1366'        # hil_flash.PROBE_VIDS['jlink']: the only vendor whose serial may be zero-padded
 HUB_CLASS = '09'
-VERB_SCOPE = {'root-cycle': 'root', 'hub-cycle': 'hub', 'pci-rebind': 'controller', 'pci-bind': 'controller'}
+VERB_SCOPE = {'root-cycle': 'root', 'hub-cycle': 'hub', 'hub-authorize': 'target', 'pci-rebind': 'controller',
+              'pci-bind': 'controller'}
 SCOPE_NAME = {'root': 'root port', 'hub': 'hub', 'target': 'target hub', 'controller': 'controller'}
 REFUSED_UNWRITTEN = 3     # usb_recover.sh, every verb run here: refused before its first mutation
 SYS_PCI_DEVICES = '/sys/bus/pci/devices'
@@ -836,6 +852,43 @@ def restoration_gaps(before, busport, rosters, deadline, scope='root'):
     return problems
 
 
+def hub_gaps(before, busport, hub_id, probes, rosters, deadline, seen):
+    """What keeps the declared hub from counting as back (module docstring, Target hub), from a
+    fresh sysfs-only walk; `probes` is declared_probes'. `seen['after']` keeps the last complete walk."""
+    try:
+        after = walk(busport, rosters, deadline, cached=False, scope='target', hub_id=hub_id)
+    except OverBudget:
+        raise
+    except Refused as e:                  # absent, not that hub, or a node uninspectable: a gap, looked at again
+        return [str(e)]
+    seen['after'] = after
+    problems = []
+    was, now = before[busport]['object'], after[busport]['object']
+    if now[:2] != was[:2]:
+        problems.append(f'{busport}: not the hub checked (st_dev:st_ino {now[0]}:{now[1]}, was {was[0]}:{was[1]})')
+    authorized = _bounded(os.path.join(uo.SYS_USB_DEVICES, busport, 'authorized'), deadline)
+    if authorized != '1':
+        problems.append(f'{busport}: authorized reads {authorized or "nothing"}, not 1')
+    if len(after) == 1:
+        problems.append(f'{busport}: hub still empty')
+    problems += gaps(after)
+    for name, n in sorted(before.items()):
+        if name == busport:
+            continue
+        got = after.get(name)
+        if p := _not_back(name, n, got):
+            problems.append(p)
+        elif n['identity'] is None and (got['cls'], got['vid'], got['pid']) != (n['cls'], n['vid'], n['pid']):
+            problems.append(f'{name} (no serial) not back: class {got["cls"]} {got["vid"]}:{got["pid"]}, '
+                            f'was class {n["cls"]} {n["vid"]}:{n["pid"]}')
+    for lock, probe in sorted(probes.items()):
+        found = probe_nodes(probe, after, busport, rosters)
+        if len(found) != 1:
+            problems.append(f'{lock}: probe {probe} ' + (f'on several nodes: {", ".join(found)}' if found
+                                                         else f'not under {busport}'))
+    return problems
+
+
 # --- controller ----------------------------------------------------------------------------
 def controller_state(addr, deadline):
     """The PCI function's {ids, driver}: `ids` its PCI_IDENTITY attributes, `driver` the bound
@@ -1087,8 +1140,12 @@ def _outcome(res, verb, argv, rc, budget, unchanged, look, failed_note=None):
 def cmd_run_port(args, chan):
     scope, busport = VERB_SCOPE[args.verb], args.target
     rosters = load_rosters(args.roster)
-    nodes = check(busport, rosters, args.budget, scope)
-    if nodes[busport]['identity'] is None:
+    hub = scope == 'target'
+    if hub:
+        probes = declared_probes(rosters, args.hub_board)
+        require_helper_verb(args.verb)
+    nodes = check(busport, rosters, args.budget, scope, args.hub_id)
+    if not hub and nodes[busport]['identity'] is None:
         raise Refused(f'{busport} has no serial, in sysfs or recorded by udev, to bind the command to')
     if args.verb == 'hub-cycle' and nodes[busport]['cls'] == HUB_CLASS:
         raise Refused(f'{busport} is a hub: hub-cycle cycles a leaf only')
@@ -1097,20 +1154,27 @@ def cmd_run_port(args, chan):
     seen = {}
 
     def recheck():
-        seen['again'] = check(busport, rosters, args.budget, scope)
+        seen['again'] = check(busport, rosters, args.budget, scope, args.hub_id)
         if snapshot(seen['again']) != snapshot(nodes):
             raise Refused('the subtree changed between the check and the hold')
     _hold(res, rosters, recheck)
     target = seen['again'][busport]   # the latest look: a raw sysfs serial over the udev form the script would refuse
-    argv = ['sudo', '-n', RECOVER_SCRIPT, args.verb, busport, target['serial'] or target['udev']]
+    bind = ':'.join(target['object'][:6]) if hub else target['serial'] or target['udev']
+    argv = ['sudo', '-n', RECOVER_SCRIPT, args.verb, busport, bind]
     _holding(res, rosters, argv)
     rc = res.run(argv)
+    if hub:
+        def look(deadline):
+            return hub_gaps(nodes, busport, args.hub_id, probes, rosters, deadline, seen)
+    else:
+        def look(deadline):
+            return restoration_gaps(nodes, busport, rosters, deadline, scope)
     status = _outcome(res, args.verb, argv, rc, args.budget,
-                      lambda: snapshot(check(busport, rosters, args.budget, scope)) == snapshot(nodes),
-                      lambda deadline: restoration_gaps(nodes, busport, rosters, deadline, scope))
+                      lambda: snapshot(check(busport, rosters, args.budget, scope, args.hub_id)) == snapshot(nodes),
+                      look)
     if status == 0:
-        print(f'hil_reserve: released {len(res.locks)} lock(s); {len(nodes)} node(s) back under '
-              f'{SCOPE_NAME[scope]} {top(busport, scope)}')
+        print(f'hil_reserve: released {len(res.locks)} lock(s); {len(seen["after"] if hub else nodes)} node(s) '
+              f'back under {SCOPE_NAME[scope]} {top(busport, scope)}')
     return status
 
 
@@ -1407,10 +1471,11 @@ def _parser():
     sub = ap.add_subparsers(dest='cmd', required=True)
 
     def add_hub_args(p):
-        p.add_argument('--hub-id', metavar='VID:PID', help='--scope target: the target hub\'s idVendor:idProduct, '
-                                                           'lower-case as sysfs prints them')
+        p.add_argument('--hub-id', metavar='VID:PID', help='--scope target and hub-authorize: the target hub\'s '
+                                                           'idVendor:idProduct, lower-case as sysfs prints them')
         p.add_argument('--hub-board', action='append', default=[], metavar='LOCK',
-                       help='--scope target: a board of the rosters whose probe belongs under the hub (repeatable)')
+                       help='--scope target and hub-authorize: a board of the rosters whose probe belongs under '
+                            'the hub (repeatable)')
 
     def add_roster_args(p):
         p.add_argument('--roster', action='append', required=True, metavar='FILE', help='a roster file')
@@ -1430,6 +1495,7 @@ def _parser():
     p_run.add_argument('--driver', metavar='NAME',
                        help='pci-bind only: the driver to bind (default: the helper tries xhci-pci-renesas, '
                             'then xhci_hcd)')
+    add_hub_args(p_run)
     add_roster_args(p_run)
     return ap
 
@@ -1445,9 +1511,10 @@ def main(argv=None):
             ap.error(f'bad busport: {args.target}')
         if scope == 'target' and not (args.hub_id and hil_boards.DEV_VID_PID_RE.match(args.hub_id)
                                       and args.hub_board):
-            ap.error('the target scope needs --hub-id VID:PID (lower-case hex) and at least one --hub-board')
+            ap.error('hub-authorize and the target scope need --hub-id VID:PID (lower-case hex) and at least one '
+                     '--hub-board')
         if scope != 'target' and (getattr(args, 'hub_id', None) or getattr(args, 'hub_board', None)):
-            ap.error('--hub-id and --hub-board are for the target scope only')
+            ap.error('--hub-id and --hub-board are for hub-authorize and the target scope only')
         if getattr(args, 'driver', None) is not None:
             if args.verb != 'pci-bind':
                 ap.error('--driver is for pci-bind only')
