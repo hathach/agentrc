@@ -302,8 +302,8 @@ each followed by `WARN: invalid context state for evaluate context command.`; th
 warning is xHCI completion code 19, Context State Error, on the Evaluate Context command that
 `xhci_check_ep0_maxpacket` issues for a full-speed device after its first 8 descriptor bytes
 (`xhci_evaluate_context_result`, xhci.c, v6.12.121): the controller refuses it unless the device
-slot is Default, Addressed or Configured (xHCI Rev 1.2 §4.6.7, p127-128; Address Device has the
-same rule, p113-114). Why the slot was in another state is not known. One warning followed by the
+slot is Default, Addressed or Configured (xHCI Rev 1.2 §4.6.7, p127-128). Why the slot was in
+another state is not known. One warning followed by the
 device enumerating is not this case and needs nothing.
 
 Reconfigure that hub once, under the reservation, before a controller rebind (3b) or a reboot:
