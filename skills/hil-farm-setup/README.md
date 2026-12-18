@@ -94,6 +94,8 @@ while a runner runs, and applies:
    (`hil_root.py`), the only sudo `ghrunner` has, and `hil_reserve.py` prefers the installed
    `/usr/local/sbin/usb_recover`. HIL jobs run on `contents: read` with `persist-credentials: false`. Check the
    repository's approval setting first: only it can stop a fork that edits its own workflow to ask for the runner.
+   pr-review's `approve-ci` ([Approving held CI runs](../pr-review/SKILL.md#approving-held-ci-runs)) approves a fork's
+   held runs only once it has judged what they would run on this host.
    Never grant sudo on a checkout path. From a PC whose `gh` may administer the repository, which mints the one-hour
    tokens:
 

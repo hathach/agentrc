@@ -1,7 +1,9 @@
 """Tests for pr-review's scripts: real git in temporary repositories, a fake GitHub behind gh."""
 import contextlib
+import copy
 import errno
 import importlib.util
+import io
 import json
 import os
 import re
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +22,7 @@ SCRIPTS = ROOT / 'skills' / 'pr-review' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(ROOT / 'skills' / 'pr-babysit' / 'scripts'))
 
+import ci_approval  # noqa: E402
 import facts  # noqa: E402
 import harvest  # noqa: E402
 import ledger  # noqa: E402
@@ -4264,6 +4268,595 @@ class Next(unittest.TestCase):
     def test_every_step_is_reached(self):
         steps = {want[0] for _, _, want in TRANSITIONS}
         self.assertEqual(steps, {'review', 'post', 'repair', 'babysit', 'fixed', 'publish-answers', 'recheck', 'report', 'blocked'})
+
+
+class ApprovalGitHub(FakeGitHub):
+    """The fake GitHub with what ci_approval.py reads and sends: branch tips, pinned sources, single runs, approvals."""
+
+    def __init__(self):
+        super().__init__()
+        self.tips, self.default, self.sources = {}, 'main', {}
+        self.runs = {}
+        self.fork, self.pr_state = True, 'OPEN'
+        self.approves = []
+        # run id: 'refused' (HTTP 403), 'lost' (HTTP 502, the run still held), 'lost-cancelled' (HTTP 502, the run cancelled),
+        # 'not-installed' and 'not-started' (gh never ran)
+        self.approve_fails = {}
+        self.on_approve = None
+        # other PRs from the PR's head repository and branch: {number, headRefOid[, state, created_at, closed_at]}
+        self.other_prs = []
+        self.events = []  # the PR's issue events
+        self.opened = '2026-01-01T00:00:00Z'
+        # the base branch's updates, newest first: {before, after, timestamp, activity_type}; None reads one creation
+        # of the branch, long before the PR opened, at its tip
+        self.activity = None
+
+    def gh(self, argv, stdin=None):
+        target = next((a for a in argv[1:] if a.startswith('repos/')), '')
+        path, _, query = target.partition('?')
+        if argv[:2] == ['pr', 'view'] and argv[argv.index('--json') + 1].startswith('number,'):
+            code, out = super().gh(argv)
+            return code, json.dumps({**json.loads(out), 'state': self.pr_state, 'isCrossRepository': self.fork, 'createdAt': self.opened})
+        if argv[0] != 'api' or not path:
+            return super().gh(argv, stdin)
+        m = re.fullmatch(rf'repos/{REPO}/actions/runs/(\d+)/approve', path)
+        if m and '--method' in argv:
+            rid = int(m[1])
+            fail = self.approve_fails.get(rid)
+            if fail == 'not-installed':
+                raise facts.Unusable('gh is not installed')
+            if fail == 'not-started':
+                return facts.NOT_STARTED
+            self.approves.append(rid)
+            if fail == 'refused':
+                return 1, '', 'gh: Must have admin rights to Repository. (HTTP 403)'
+            if fail == 'lost-cancelled':
+                self.runs[rid].update(status='completed', conclusion='cancelled')
+            elif fail != 'lost':
+                self.runs[rid].update(status='queued', conclusion=None)
+            if self.on_approve:
+                self.on_approve(rid)
+            return (1, '', 'gh: Bad Gateway (HTTP 502)') if fail else (0, '')
+        if '--method' in argv:
+            return super().gh(argv, stdin)
+        if path == f'repos/{REPO}/pulls':
+            q = {k: urllib.parse.unquote(v) for k, v in (q.split('=', 1) for q in query.split('&'))}
+            assert '--paginate' in argv and (q['head'], q['state']) == ('contrib:feature', 'all'), argv
+            rest = lambda p: {'number': p['number'], 'state': p.get('state', 'open'), 'head': {'sha': p['headRefOid']},  # noqa: E731
+                              **{k: p[k] for k in ('created_at', 'closed_at') if k in p}}
+            return 0, json.dumps([[rest({'number': PR, 'headRefOid': self.head, 'created_at': self.opened})],
+                                  [rest(p) for p in self.other_prs]])
+        if path == f'repos/{REPO}/issues/{PR}/events':
+            assert '--paginate' in argv, argv
+            return 0, json.dumps([self.events])
+        if path == f'repos/{REPO}/activity':
+            assert '--paginate' in argv and dict(q.split('=', 1) for q in query.split('&'))['ref'] == 'refs/heads/main', argv
+            return 0, json.dumps([self.activity if self.activity is not None else [
+                {'before': '0' * 40, 'after': self.tips['main'], 'timestamp': '2020-01-01T00:00:00Z', 'activity_type': 'branch_creation'}]])
+        if path == f'repos/{REPO}/actions/runs':
+            sha = dict(q.split('=', 1) for q in query.split('&'))['head_sha']
+            runs = [r for r in self.runs.values()
+                    if r['head_sha'] == sha and r['event'] == 'pull_request' and r['conclusion'] == 'action_required']
+            return 0, json.dumps([{'total_count': len(runs), 'workflow_runs': runs}])
+        m = re.fullmatch(rf'repos/{REPO}/actions/runs/(\d+)', path)
+        if m:
+            return (0, json.dumps(self.runs[int(m[1])])) if int(m[1]) in self.runs else (1, '', 'gh: Not Found (HTTP 404)')
+        if path == f'repos/{REPO}' and '--jq' not in argv:
+            return 0, json.dumps({'full_name': REPO, 'default_branch': self.default})
+        m = re.fullmatch(rf'repos/{REPO}/git/ref/heads/(.+)', path)
+        if m:
+            if m[1] not in self.tips:
+                return 1, '', 'gh: Not Found (HTTP 404)'
+            return 0, json.dumps({'ref': f'refs/heads/{m[1]}', 'object': {'type': 'commit', 'sha': self.tips[m[1]]}})
+        m = re.fullmatch(r'repos/([^/]+/[^/]+)/commits/(.+)', path)
+        if m:
+            sha = self.sources.get(f'{m[1]}@{m[2]}')
+            return (0, json.dumps({'sha': sha})) if sha else (1, '', 'gh: No commit found for SHA: x (HTTP 422)')
+        return super().gh(argv, stdin)
+
+
+A, B = 43344617970, 43344617967
+
+
+class CiApproval(Case):
+    """ci_approval.py on a fork PR (tinyusb#4718's shape) whose Build and pre-commit runs wait for approval."""
+
+    def setUp(self):
+        super().setUp()
+        self.gh = ApprovalGitHub()
+        self.gh.tips['main'] = self.base
+        self.commit('src/core/a.c', 'int a;\n' * 20 + 'int b;\n', 'b')
+        self.commit('test/unit-test/project.yml', ':project:\n', 'unit test')
+        self.head = self.push_pr()
+        self.prepare()
+        self.held(A, 'build')
+        self.held(B, 'pre-commit')
+
+    def held(self, rid, name, event='pull_request'):
+        self.gh.runs[rid] = {'id': rid, 'run_attempt': 1, 'name': name, 'path': f'.github/workflows/{name}.yml', 'event': event,
+                             'head_sha': self.head, 'head_branch': 'feature', 'head_repository': {'full_name': 'contrib/r'},
+                             'pull_requests': [], 'created_at': '2099-01-01T00:00:00Z', 'status': 'completed',
+                             'conclusion': 'action_required', 'referenced_workflows': []}
+
+    def ci(self, *argv):
+        with mock.patch.object(ci_approval, 'attempt', self.fake_attempt):
+            return self.call(ci_approval, [*argv, '--pr', str(PR), '--repo', REPO])
+
+    def inspect(self, *extra):
+        return self.ci('inspect', '--expected-head', self.head, *extra)
+
+    def inputs(self, insp, grant=None, **over):
+        assessment = {'inspection': insp['digest'], 'repo': REPO, 'pr': PR, 'head': self.head,
+                      'runs': [{'id': r['id'], 'attempt': r['attempt']} for r in insp['held']], 'verdict': 'safe',
+                      'reasons': ['every held job runs on ubuntu-latest; hil-fork flashes the firmware only'], 'sources': [], **over}
+        paths = self.tmp / 'assessment.json', self.tmp / 'grant.json'
+        paths[0].write_text(json.dumps(assessment))
+        paths[1].write_text(json.dumps(grant if grant is not None else
+                                       {'words': 'review PR 7 and approve its workflow if it is safe to run hil', 'repo': REPO,
+                                        'pr': PR, 'head': self.head, 'restrictions': []}))
+        return paths
+
+    def approve(self, paths, *extra):
+        return self.ci('approve', '--expected-head', self.head, '--assessment', str(paths[0]), '--grant', str(paths[1]), *extra)
+
+    def outcomes(self, got):
+        return [(r['id'], r['outcome'], r['sent']) for r in got['runs']]
+
+    def assertRefused(self, got, want, runs):
+        """`runs`: the ids of the inspection's held runs, each of which the refusal withholds in stdout and the receipts."""
+        self.assertEqual(got['status'], 'incomplete')
+        self.assertRegex(got['refused'], want)
+        self.assertEqual([(r['id'], r['outcome'], r['sent'], r['why']) for r in got['runs']],
+                         [(rid, 'withheld', False, got['refused']) for rid in runs])
+        records = [json.loads(line) for line in Path(got['receipts']).read_text().splitlines()]
+        last = max(i for i, r in enumerate(records) if r['kind'] == 'approve')
+        self.assertEqual(records[last]['refused'], got['refused'], 'the receipts carry the refusal for the report')
+        self.assertEqual([(r['run'], r['outcome'], r['why']) for r in records[last + 1:]],
+                         [(rid, 'withheld', got['refused']) for rid in runs])
+
+    def test_a_safe_assessment_and_the_grant_approve_each_held_run_once(self):
+        insp = self.inspect()
+        self.assertEqual((insp['status'], [r['id'] for r in insp['held']]), ('held', [A, B]))
+        pinned = json.loads(Path(insp['inspection']).read_text())
+        self.assertEqual((pinned['head'], pinned['base'], pinned['mergeBase'], pinned['headRepo']), (self.head, self.base, self.base, 'contrib/r'))
+        self.assertEqual(pinned['changed'], ['src/core/a.c', 'test/unit-test/project.yml'], 'every changed path, not only tooling')
+        self.assertEqual(pinned['fingerprints'], {'base': {'branch': 'main', 'sha': self.base}, 'default': {'branch': 'main', 'sha': self.base},
+                                                  'sources': []})
+        self.assertEqual(pinned['runs'][0], {'id': A, 'attempt': 1, 'path': '.github/workflows/build.yml', 'name': 'build',
+                                             'event': 'pull_request', 'headSha': self.head, 'headBranch': 'feature',
+                                             'headRepo': 'contrib/r', 'pullRequests': [], 'createdAt': '2099-01-01T00:00:00Z',
+                                             'referencedWorkflows': []})
+        self.assertEqual(self.inspect()['digest'], insp['digest'], 'the same facts read again are the same inspection')
+        got = self.approve(self.inputs(insp))
+        self.assertEqual((got['status'], self.outcomes(got)), ('approved', [(A, 'approved', True), (B, 'approved', True)]))
+        again = self.approve(self.inputs(insp))
+        self.assertEqual((again['status'], self.outcomes(again)), ('approved', [(A, 'approved', False), (B, 'approved', False)]))
+        self.assertEqual(self.gh.approves, [A, B], 'a run approved is never sent again')
+        with mock.patch.object(ci_approval, 'collect', return_value={'status': 'incomplete'}), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci_approval.main([]), 1)
+
+    def test_no_held_run_is_no_step(self):
+        self.gh.runs.clear()
+        self.held(1, 'claude', event='pull_request_review_comment')
+        self.gh.runs[2] = {**self.gh.runs[1], 'id': 2, 'event': 'pull_request', 'conclusion': 'success'}
+        got = self.inspect()
+        self.assertEqual((got['status'], got['held']), ('none', []))
+        self.assertFalse(ci_approval.inspection_path(REPO, PR, self.head).exists())
+        self.assertRefused(self.approve(self.inputs({'digest': 'x', 'held': []})), r'no inspection \(run inspect first\)', [])
+
+    def test_a_change_under_dot_github_refuses(self):
+        self.commit('.github/workflows/build.yml', 'on: pull_request\n', 'ci')
+        self.head = self.push_pr()
+        self.prepare()
+        for r in self.gh.runs.values():
+            r['head_sha'] = self.head
+        with self.assertRaisesRegex(facts.Unusable, r'\.github/workflows/build\.yml under \.github/'):
+            self.inspect()
+
+    def test_a_head_whose_dot_github_differs_from_the_base_tips_refuses_even_with_none_changed(self):
+        """A run merged the head with an earlier base tip, whose merge base may predate the head's .github/ change: here
+        the base later took the fork's ci commit and dropped its .github/ in one push, so the merge base now is that
+        commit, no changed path is under .github/, and every base tip reads the same .github/."""
+        ci = self.commit('.github/workflows/build.yml', 'on: pull_request\n', 'ci')
+        self.commit('src/core/c.c', 'int c;\n', 'c')
+        self.head = self.push_pr()
+        for r in self.gh.runs.values():
+            r['head_sha'] = self.head
+        sh(self.work, 'git', 'checkout', '--quiet', self.base)
+        sh(self.work, 'git', 'merge', '--quiet', '--no-ff', '-m', 'merge ci', ci)
+        sh(self.work, 'git', 'rm', '--quiet', '-r', '.github')
+        sh(self.work, 'git', 'commit', '--quiet', '-m', 'drop ci')
+        self.update_base(sh(self.work, 'git', 'rev-parse', 'HEAD'), '2026-02-01T00:00:00Z')
+        self.assertEqual(json.loads(prepare.facts_path(REPO, PR, self.head).read_text())['changed'], ['src/core/c.c'])
+        with self.assertRaisesRegex(facts.Unusable, rf"the head's \.github/ differs .* merge base with base tip {self.base}"):
+            self.inspect()
+
+    def test_a_moved_head_a_pr_not_from_a_fork_an_unpinned_base_or_source_refuses_inspect(self):
+        closed_sibling = {'number': PR + 1, 'headRefOid': 'f' * 40, 'state': 'closed', 'created_at': '2025-12-01T00:00:00Z',
+                          'closed_at': '2099-01-02T00:00:00Z'}
+        for what, change, want in (
+            ('head moved', lambda: setattr(self.gh, 'head', 'f' * 40), f'the PR head moved to {"f" * 40}'),
+            ('closed', lambda: setattr(self.gh, 'pr_state', 'CLOSED'), 'the PR is closed'),
+            ('not a fork', lambda: setattr(self.gh, 'fork', False), 'not from a fork'),
+            ('base moved', lambda: self.gh.tips.update(main='e' * 40), 'prepare fetched'),
+            ('no default tip', lambda: setattr(self.gh, 'default', 'gone'), 'HTTP 404'),
+            ('another PR on the head', lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': self.head}),
+             rf'PR #{PR + 1} \(open\) shares head {self.head}'),
+            ('a closed PR on the head, whose runs stay held',
+             lambda: self.gh.other_prs.extend([{'number': PR - 1, 'headRefOid': 'f' * 40, 'state': 'closed'},
+                                               {'number': PR + 1, 'headRefOid': self.head, 'state': 'closed'}]),
+             rf'PR #{PR + 1} \(closed\) shares head'),
+            ('the PRs on the head unreadable', lambda: self.gh.other_prs.append({'number': None, 'headRefOid': self.head}),
+             'reads without a number or head'),
+            ('a retargeted PR', lambda: self.gh.events.extend([{'event': 'labeled', 'created_at': '2026-01-02T00:00:00Z'},
+                                                               {'event': 'base_ref_changed', 'created_at': '2026-01-03T00:00:00Z'}]),
+             "base branch changed at 2026-01-03T00:00:00Z"),
+            ('a PR GitHub retargeted when its base branch was merged and deleted',
+             lambda: self.gh.events.append({'event': 'automatic_base_change_succeeded', 'created_at': '2026-01-03T00:00:00Z'}),
+             "base branch changed at 2026-01-03T00:00:00Z"),
+            ('an automatic retarget that failed',
+             lambda: self.gh.events.append({'event': 'automatic_base_change_failed', 'created_at': '2026-01-03T00:00:00Z'}),
+             "base branch changed at 2026-01-03T00:00:00Z"),
+            ('other events of the PR', lambda: self.gh.events.append({'event': 'labeled', 'created_at': '2026-01-02T00:00:00Z'}), None),
+            ('the PR events unreadable', lambda: setattr(self.gh, 'events', {'message': 'x'}), 'events of #'),
+            ('a PR from the branch it replaced, closed before the runs',
+             lambda: self.gh.other_prs.append({**closed_sibling, 'closed_at': '2026-01-01T00:00:00Z'}), None),
+            ('a closed PR from the branch, open when a run was created, its branch pushed back since',
+             lambda: self.gh.other_prs.append(closed_sibling),
+             rf'PR #{PR + 1} \(closed\) from contrib:feature was open from 2025-12-01T00:00:00Z to 2099-01-02T00:00:00Z, '
+             rf'when held runs {A}, {B} were created'),
+            ('a run created within seconds of another PR from the branch closing',
+             lambda: self.gh.other_prs.append({**closed_sibling, 'closed_at': '2098-12-31T23:59:58Z'}), rf'PR #{PR + 1} \(closed\) from'),
+            ('an open PR from the branch at another head',
+             lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': 'f' * 40, 'created_at': '2026-01-01T00:00:00Z'}),
+             rf'PR #{PR + 1} \(open\) from contrib:feature was open from 2026-01-01T00:00:00Z to now'),
+            ('a PR from the branch with no creation time',
+             lambda: self.gh.other_prs.append({k: v for k, v in closed_sibling.items() if k != 'created_at'}), f'PR #{PR + 1} reads no time'),
+            ('a closed PR from the branch with no closing time',
+             lambda: self.gh.other_prs.append({k: v for k, v in closed_sibling.items() if k != 'closed_at'}),
+             f'PR #{PR + 1} from contrib:feature is closed and reads no closing time'),
+            ('a run naming another PR', lambda: self.gh.runs[A].update(pull_requests=[{'number': PR + 1}]), rf'names PRs \[{PR + 1}\]'),
+            ('a run of another branch', lambda: self.gh.runs[B].update(head_branch='other'), 'triggered from contrib/r:other'),
+            ('a run of another repository', lambda: self.gh.runs[B].update(head_repository={'full_name': 'x/r'}), 'triggered from x/r:feature'),
+            ('a run with no creation time', lambda: self.gh.runs[A].update(created_at=None), f'held run {A} reads no time'),
+            ('a run created before the PR opened', lambda: self.gh.runs[B].update(created_at='2025-12-31T23:59:59Z'),
+             rf'held runs {B} \(2025-12-31T23:59:59Z\) were created before the PR opened'),
+            ('a PR with no creation time', lambda: setattr(self.gh, 'opened', None), 'the PR reads no time'),
+        ):
+            with self.subTest(what):
+                saved = copy.deepcopy(self.gh.__dict__)
+                change()
+                if want is None:
+                    self.assertEqual(self.inspect()['status'], 'held')
+                else:
+                    with self.assertRaisesRegex(facts.Unusable, want):
+                        self.inspect()
+                self.gh.__dict__.update(saved)
+        with self.assertRaisesRegex(facts.Unusable, 'HTTP 422'):
+            self.inspect('--source', 'hathach/agentrc@v9')
+        with self.assertRaisesRegex(facts.Unusable, 'OWNER/REPO@REF'):
+            self.inspect('--source', 'hathach/agentrc@../x')
+        with self.assertRaisesRegex(facts.Unusable, 'run prepare.py first'):
+            self.ci('inspect', '--expected-head', 'a' * 40)
+
+    def test_approve_needs_the_grant_and_a_safe_assessment_of_exactly_the_inspected_runs(self):
+        insp = self.inspect()
+        assessment, grant = self.inputs(insp)
+        for argv, want in ((['--assessment', str(assessment)], 'needs both'), (['--grant', str(grant)], 'needs both'),
+                           (['--assessment', str(assessment), '--grant', str(self.tmp / 'none.json')], 'no grant at')):
+            with self.subTest(argv=argv), self.assertRaisesRegex(facts.Unusable, want):
+                self.ci('approve', '--expected-head', self.head, *argv)
+        words = {'words': 'approve-ci', 'repo': REPO, 'pr': PR, 'head': self.head, 'restrictions': []}
+        for what, over, want in (
+            ('no words', {'grant': {**words, 'words': ' '}}, 'holds no words'),
+            ('another head', {'grant': {**words, 'head': 'f' * 40}}, 'the grant is for'),
+            ('no restrictions field', {'grant': {k: v for k, v in words.items() if k != 'restrictions'}}, 'restrictions'),
+            ('an assessment of another PR', {'pr': PR + 1}, 'the assessment is for'),
+        ):
+            with self.subTest(what), self.assertRaisesRegex(facts.Unusable, want):
+                self.approve(self.inputs(insp, **over))
+        with self.assertRaisesRegex(facts.Unusable, 'no assessment at'):
+            self.approve((self.tmp / 'none.json', grant))
+        with self.assertRaisesRegex(facts.Unusable, '--withhold needs the reason'):
+            self.approve((assessment, grant), '--withhold', ' ')
+        with self.assertRaisesRegex(facts.Unusable, 'are for approve'):
+            self.inspect('--withhold', 'x')
+        self.assertFalse(ci_approval.receipts_path(REPO, PR).exists(), 'no valid grant or assessment: nothing to record')
+        for what, over, want in (
+            ('withheld', {'verdict': 'withhold'}, "verdict is 'withhold', not 'safe': every held job runs on ubuntu-latest"),
+            ('no verdict', {'verdict': None}, "not 'safe'"),
+            ('no reasons', {'reasons': []}, 'no reasons'),
+            ('one run of two', {'runs': [{'id': A, 'attempt': 1}]}, 'covers runs'),
+            ('another attempt', {'runs': [{'id': A, 'attempt': 2}, {'id': B, 'attempt': 1}]}, 'covers runs'),
+        ):
+            with self.subTest(what):
+                self.assertRefused(self.approve(self.inputs(insp, **over)), want, [A, B])
+        self.assertRefused(self.approve(self.inputs(insp), '--withhold', 'a restriction rules out build'),
+                           'the launcher withheld it: a restriction rules out build', [A, B])
+        self.assertEqual(self.gh.approves, [])
+
+    def test_a_stale_assessment_refuses(self):
+        insp = self.inspect()
+        paths = self.inputs(insp)
+        for what, change, want in (
+            ('head moved', lambda: setattr(self.gh, 'head', 'f' * 40), 'head moved'),
+            ('a new run', lambda: self.held(5, 'cifuzz'), 'does not hold: 5 attempt 1'),
+            ('a new attempt', lambda: self.gh.runs[A].update(run_attempt=2), f'does not hold: {A} attempt 2'),
+            ('base moved', lambda: self.gh.tips.update(main='e' * 40), 'base .* now reads'),
+            ('default moved', lambda: (self.gh.tips.update(release='d' * 40), setattr(self.gh, 'default', 'release')), 'default .* now reads'),
+            ('a run of another head', lambda: self.gh.runs[B].update(head_sha='d' * 40), f'run {B} belongs to head {"d" * 40}'),
+            ('another PR on the head', lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': self.head}), rf'PR #{PR + 1} \(open\)'),
+            ('a closed PR on the head', lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': self.head, 'state': 'closed'}),
+             rf'PR #{PR + 1} \(closed\)'),
+            ('a closed PR from the branch, open when a run was created',
+             lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': 'f' * 40, 'state': 'closed',
+                                               'created_at': '2025-12-01T00:00:00Z', 'closed_at': '2099-01-02T00:00:00Z'}),
+             rf'PR #{PR + 1} \(closed\) from contrib:feature was open'),
+            ('a run of another branch', lambda: self.gh.runs[A].update(head_branch='other'), 'triggered from contrib/r:other'),
+        ):
+            with self.subTest(what):
+                saved = copy.deepcopy(self.gh.__dict__)
+                change()
+                self.assertRefused(self.approve(paths), want, [A, B])
+                self.gh.__dict__.update(saved)
+        self.assertEqual(self.gh.approves, [])
+
+    def test_a_source_the_assessment_relied_on_must_be_fingerprinted_and_unchanged(self):
+        self.gh.sources['hathach/agentrc@v1'] = 'a' * 40
+        self.gh.sources[f'{REPO}@release'] = 'c' * 40
+        insp = self.inspect()
+        self.assertRefused(self.approve(self.inputs(insp, sources=['hathach/agentrc@v1'])),
+                           'did not fingerprint: inspect again with --source hathach/agentrc@v1', [A, B])
+        again = self.inspect('--source', 'hathach/agentrc@v1', '--source', f'{REPO}@release')
+        self.assertNotEqual(again['digest'], insp['digest'])
+        self.assertEqual(again['fingerprints']['sources'][1], {'source': f'{REPO}@release', 'sha': 'c' * 40},
+                         "a source pinned at its own ref in this repository is fingerprinted too")
+        self.assertRefused(self.approve(self.inputs(insp)), 'judged inspection', [A, B])
+        paths = self.inputs(again, sources=['hathach/agentrc@v1', f'{REPO}@release'])
+        for source in ('hathach/agentrc@v1', f'{REPO}@release'):
+            with self.subTest(source):
+                self.gh.sources[source] = 'b' * 40
+                self.assertRefused(self.approve(paths), 'sources .* now reads', [A, B])
+                self.gh.sources[source] = 'c' * 40 if source.startswith(REPO) else 'a' * 40
+        self.assertEqual(self.approve(paths)['status'], 'approved')
+
+    def test_the_head_moving_between_two_posts_withholds_the_rest(self):
+        insp = self.inspect()
+        self.gh.on_approve = lambda rid: setattr(self.gh, 'head', 'f' * 40)
+        got = self.approve(self.inputs(insp))
+        self.assertEqual((got['status'], self.outcomes(got)), ('incomplete', [(A, 'approved', True), (B, 'withheld', False)]))
+        self.assertRegex(got['runs'][1]['why'], f'head moved to {"f" * 40}')
+        self.assertEqual(self.gh.approves, [A])
+
+    def test_another_pr_opened_on_the_head_between_two_posts_withholds_the_rest(self):
+        insp = self.inspect()
+        self.gh.on_approve = lambda rid: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': self.head})
+        got = self.approve(self.inputs(insp))
+        self.assertEqual(self.outcomes(got), [(A, 'approved', True), (B, 'withheld', False)])
+        self.assertRegex(got['runs'][1]['why'], rf'PR #{PR + 1} \(open\) shares head')
+        self.assertEqual(self.gh.approves, [A])
+
+    def test_another_pr_from_the_branch_open_when_the_runs_were_created_read_between_two_posts_withholds_the_rest(self):
+        insp = self.inspect()
+        self.gh.on_approve = lambda rid: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': 'f' * 40, 'state': 'closed',
+                                                                   'created_at': '2026-01-01T00:00:00Z', 'closed_at': '2099-01-02T00:00:00Z'})
+        got = self.approve(self.inputs(insp))
+        self.assertEqual(self.outcomes(got), [(A, 'approved', True), (B, 'withheld', False)])
+        self.assertRegex(got['runs'][1]['why'], rf'PR #{PR + 1} \(closed\) from contrib:feature was open .* when held runs {A}, {B}')
+        self.assertEqual(self.gh.approves, [A])
+
+    def test_a_base_ref_moved_without_new_facts_refuses_inspect(self):
+        moved = sh(self.clone, 'git', '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', f'{self.base}^{{tree}}', '-p', self.base,
+                   '-m', 'base moved')
+        sh(self.clone, 'git', 'update-ref', f'refs/pr-review/{PR}/base', moved)
+        self.gh.tips['main'] = moved
+        with self.assertRaisesRegex(facts.Unusable, f'its facts pin main at {self.base}: run prepare.py again'):
+            self.inspect()
+        path = prepare.facts_path(REPO, PR, self.head)
+        pinned = json.loads(path.read_text())
+        for what, over, want in (('another base branch', {'base': moved, 'baseBranch': 'dev'}, 'its facts pin dev at'),
+                                 ('no base, an older prepare', {'base': None}, 'pin no base')):
+            with self.subTest(what):
+                path.write_text(json.dumps({**pinned, **over}))
+                with self.assertRaisesRegex(facts.Unusable, want):
+                    self.inspect()
+        path.write_text(json.dumps({**pinned, 'base': moved}))
+        self.assertEqual(self.inspect()['base'], moved, "facts of the ref's base inspect")
+
+    def update_base(self, tip, when, kind='push'):
+        """Push tip to the base branch, GitHub's activity recording it at `when`, and prepare on it."""
+        sh(self.work, 'git', 'push', '--quiet', '--force', 'origin', f'{tip}:refs/heads/main')
+        before = self.gh.tips['main']
+        self.gh.activity = [{'before': before, 'after': tip, 'timestamp': when, 'activity_type': kind},
+                            *(self.gh.activity or [{'before': '0' * 40, 'after': before, 'timestamp': '2020-01-01T00:00:00Z',
+                                                    'activity_type': 'branch_creation'}])]
+        self.gh.tips['main'] = tip
+        self.prepare()
+
+    def dated_commit(self, path, text, msg, date):
+        env = {'GIT_AUTHOR_DATE': date, 'GIT_COMMITTER_DATE': date}
+        with mock.patch.dict(os.environ, env):
+            return self.commit(path, text, msg)
+
+    def test_a_base_whose_workflows_changed_since_the_pr_opened_refuses_inspect(self):
+        """A held run runs the .github/ of the base tip GitHub merged the head into, so every tip since the PR opened
+        must read the judged one's; the tips come from GitHub's record of each update, not from commit dates."""
+        old = self.base
+        sh(self.work, 'git', 'checkout', '--quiet', '-b', 'ci', old)
+        ci = self.dated_commit('.github/workflows/build.yml', 'on: pull_request\n', 'ci', '2020-01-01T00:00:00Z')
+        sh(self.work, 'git', 'checkout', '--quiet', old)
+        sh(self.work, 'git', 'merge', '--quiet', '--no-ff', '-m', 'merge ci', 'ci')
+        merge = sh(self.work, 'git', 'rev-parse', 'HEAD')
+        self.update_base(merge, '2026-02-01T00:00:00Z', 'pr_merge')
+        self.assertEqual(sh(self.clone, 'git', 'log', '--format=%H', merge, '--', '.github'), ci,
+                         "git log lists only the merged commit, dated before the PR, not the merge that brought it")
+        with self.assertRaisesRegex(facts.Unusable, rf"read otherwise than at {merge} since the PR opened, at {old} \(until 2026-02-01"):
+            self.inspect()
+        self.gh.activity[0]['timestamp'] = '2025-12-01T00:00:00Z'
+        self.assertEqual(self.inspect()['status'], 'held', 'a merge before the PR opened is the tip every run merged with')
+
+    def test_a_pre_dated_fast_forward_of_the_base_workflows_refuses_inspect(self):
+        old = self.base
+        sh(self.work, 'git', 'checkout', '--quiet', old)
+        ci = self.dated_commit('.github/workflows/build.yml', 'on: pull_request\n', 'ci', '2020-01-01T00:00:00Z')
+        self.update_base(ci, '2026-02-01T00:00:00Z')
+        with self.assertRaisesRegex(facts.Unusable, rf'at {old} \(until 2026-02-01T00:00:00Z\)'):
+            self.inspect()
+
+    def test_base_workflows_changed_and_restored_since_the_pr_opened_refuse_inspect(self):
+        sh(self.work, 'git', 'checkout', '--quiet', self.base)
+        ci = self.commit('.github/workflows/build.yml', 'on: pull_request\n', 'ci')
+        self.update_base(ci, '2026-02-01T00:00:00Z')
+        sh(self.work, 'git', 'rm', '--quiet', '-r', '.github')
+        sh(self.work, 'git', 'commit', '--quiet', '-m', 'revert ci')
+        back = sh(self.work, 'git', 'rev-parse', 'HEAD')
+        self.update_base(back, '2026-02-02T00:00:00Z')
+        with self.assertRaisesRegex(facts.Unusable, rf'read otherwise than at {back} since the PR opened, at {ci} \(until 2026-02-02'):
+            self.inspect()
+
+    def test_base_activity_that_does_not_reach_the_pr_opening_refuses_inspect(self):
+        sh(self.work, 'git', 'checkout', '--quiet', self.base)
+        tip = self.commit('src/core/c.c', 'int c;\n', 'c')
+        self.update_base(tip, '2026-02-01T00:00:00Z')
+        self.assertEqual(self.inspect()['status'], 'held', 'a tip whose .github/ reads as the judged one is no change')
+        self.gh.activity.insert(1, {**self.gh.activity[0], 'id': 2})
+        self.assertEqual(self.inspect()['status'], 'held', 'GitHub records some updates twice: an exact repeat is no gap')
+        self.gh.activity[1]['timestamp'] = '2026-02-01T00:00:01Z'
+        self.assertEqual(self.inspect()['status'], 'held', 'a repeat within a second of the update is the same update')
+        self.gh.activity.pop(1)
+        creation = self.gh.activity.pop()
+        for what, activity, want in (
+            ('stops after the PR opened', [*self.gh.activity], "reaches back to .* only, not to the PR's opening at 2026-01-01"),
+            ('misses the newest update', [creation], f'left {self.base}, not {tip}: its activity does not chain back'),
+            ('a gap', [self.gh.activity[0], {**creation, 'after': 'e' * 40}], f'left {"e" * 40}, not {self.base}'),
+            ('a repeat of an update that is not exact', [self.gh.activity[0], {**self.gh.activity[0], 'before': 'e' * 40}, creation],
+             f'left {tip}, not {self.base}'),
+            ('a repeat of an update at another time', [self.gh.activity[0], {**self.gh.activity[0], 'timestamp': '2026-02-01T00:00:02Z'},
+                                                       creation], f'left {tip}, not {self.base}'),
+            ('the branch created after the PR', [self.gh.activity[0], {**creation, 'timestamp': '2026-01-02T00:00:00Z'}],
+             'names no earlier tip'),
+            ('a tip this checkout lacks', [{**self.gh.activity[0], 'before': 'e' * 40}], f'base tip {"e" * 40} cannot be read'),
+        ):
+            with self.subTest(what):
+                self.gh.activity = activity
+                with self.assertRaisesRegex(facts.Unusable, want):
+                    self.inspect()
+
+    def test_a_post_that_never_started_is_failed_unsent_and_sent_again(self):
+        paths = self.inputs(self.inspect())
+        self.gh.approve_fails = {A: 'not-installed', B: 'not-started'}
+        got = self.approve(paths)
+        self.assertEqual(self.outcomes(got), [(A, 'failed', False), (B, 'failed', False)])
+        self.assertRegex(got['runs'][0]['why'], 'not sent: gh is not installed')
+        self.gh.approve_fails = {}
+        self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'approved', True), (B, 'approved', True)])
+        self.assertEqual(self.gh.approves, [A, B])
+
+    def test_a_run_that_cannot_be_read_after_a_post_withholds_the_rest_and_is_recorded(self):
+        insp = self.inspect()
+        self.gh.on_approve = lambda rid: self.gh.runs.pop(B)
+        got = self.approve(self.inputs(insp))
+        self.assertEqual(self.outcomes(got), [(A, 'approved', True), (B, 'withheld', False)])
+        self.assertRegex(got['runs'][1]['why'], 'could not read: .*HTTP 404')
+        self.assertEqual(json.loads(Path(got['receipts']).read_text().splitlines()[-1])['outcome'], 'withheld')
+
+    def test_a_failed_post_is_reported_and_a_later_approve_sends_it_again(self):
+        insp = self.inspect()
+        paths = self.inputs(insp)
+        self.gh.approve_fails = {A: 'refused'}
+        got = self.approve(paths)
+        self.assertEqual((got['status'], self.outcomes(got)), ('incomplete', [(A, 'failed', True), (B, 'approved', True)]))
+        self.assertIn('HTTP 403', got['runs'][0]['why'])
+        self.gh.approve_fails = {}
+        again = self.approve(paths)
+        self.assertEqual((again['status'], self.outcomes(again)), ('approved', [(A, 'approved', True), (B, 'approved', False)]))
+        self.assertEqual(self.gh.approves, [A, B, A])
+
+    def test_an_uncertain_post_is_never_sent_again_and_a_cancelled_run_is_no_longer_held(self):
+        insp = self.inspect()
+        paths = self.inputs(insp)
+        self.gh.approve_fails = {A: 'lost-cancelled', B: 'lost'}
+        got = self.approve(paths)
+        self.assertEqual(self.outcomes(got), [(A, 'no-longer-held', True), (B, 'uncertain', True)])
+        again = self.approve(paths)
+        self.assertEqual(self.outcomes(again), [(A, 'no-longer-held', False), (B, 'uncertain', False)])
+        self.assertIn('not sent again', again['runs'][1]['why'])
+        self.gh.runs[B].update(conclusion='cancelled')
+        third = self.approve(paths)
+        self.assertEqual((third['status'], self.outcomes(third)), ('incomplete', [(A, 'no-longer-held', False), (B, 'no-longer-held', False)]))
+        self.assertEqual(self.gh.approves, [A, B])
+
+    def test_a_withheld_run_after_an_unsettled_post_is_never_sent_again(self):
+        paths = self.inputs(self.inspect())
+        self.gh.approve_fails = {A: 'lost'}
+        self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'uncertain', True), (B, 'approved', True)])
+        real = ci_approval.run_now
+
+        def unreadable(repo, row, head):
+            if row['id'] == A:
+                raise facts.Unusable('temporary read failure')
+            return real(repo, row, head)
+        with mock.patch.object(ci_approval, 'run_now', unreadable):
+            got = self.approve(paths)
+        self.assertEqual(self.outcomes(got), [(A, 'uncertain', False), (B, 'approved', False)])
+        self.assertRegex(got['runs'][0]['why'], 'never settled: not sent again; withheld: .*temporary read failure')
+        self.gh.approve_fails = {}
+        self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'uncertain', False), (B, 'approved', False)])
+        self.assertEqual(self.gh.approves, [A, B])
+
+    def test_a_post_cut_by_a_crash_stays_unsettled_through_a_refused_approve(self):
+        paths = self.inputs(self.inspect())
+        self.gh.approve_fails = {A: 'lost'}
+
+        def crash(rid):
+            raise KeyboardInterrupt
+        self.gh.on_approve = crash
+        with self.assertRaises(KeyboardInterrupt):
+            self.approve(paths)
+        self.gh.on_approve, self.gh.approve_fails = None, {}
+        got = self.approve(paths, '--withhold', 'no hardware conflicts with approve-ci')
+        self.assertEqual(self.outcomes(got), [(A, 'uncertain', False), (B, 'withheld', False)])
+        receipts = Path(got['receipts'])
+        ci_approval.append(receipts, {'kind': 'outcome', 'run': A, 'attempt': 1, 'outcome': 'withheld', 'sent': False})
+        self.assertEqual(ci_approval.last_states(receipts)[(A, 1)], 'uncertain', 'a withheld run sent nothing: it settles no send')
+        self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'uncertain', False), (B, 'approved', True)])
+        self.assertEqual(self.gh.approves, [A, B])
+
+    def test_a_withheld_approve_reads_an_unsettled_run_back(self):
+        paths = self.inputs(self.inspect())
+        self.gh.approve_fails = {A: 'lost'}
+
+        def crash(rid):
+            raise KeyboardInterrupt
+        self.gh.on_approve = crash
+        with self.assertRaises(KeyboardInterrupt):
+            self.approve(paths)
+        self.gh.on_approve, self.gh.approve_fails = None, {}
+        self.gh.runs[A].update(conclusion='cancelled')
+        got = self.approve(paths, '--withhold', 'no hardware conflicts with approve-ci')
+        self.assertEqual(self.outcomes(got), [(A, 'no-longer-held', False), (B, 'withheld', False)])
+        self.assertRegex(got['runs'][0]['why'], 'never settled, and the run no longer waits: withheld: the launcher withheld it')
+        self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'no-longer-held', False), (B, 'approved', True)])
+        self.assertEqual(self.gh.approves, [A, B])
+
+    def test_receipts_are_appended_across_attempts(self):
+        insp = self.inspect()
+        paths = self.inputs(insp)
+        self.gh.approve_fails = {A: 'refused'}
+        first = Path(self.approve(paths)['receipts']).read_text()
+        self.gh.approve_fails = {}
+        text = Path(self.approve(paths)['receipts']).read_text()
+        self.assertTrue(text.startswith(first), 'an approve appends, never rewrites')
+        records = [json.loads(line) for line in text.splitlines()]
+        self.assertEqual([(r['kind'], r.get('run'), r.get('outcome')) for r in records], [
+            ('approve', None, None), ('send', A, None), ('outcome', A, 'failed'), ('send', B, None), ('outcome', B, 'approved'),
+            ('approve', None, None), ('send', A, None), ('outcome', A, 'approved'), ('outcome', B, 'approved')])
+        self.assertEqual((records[-1]['sent'], records[-1]['why']), (False, 'settled by an earlier approve'),
+                         'each approve records every run, so its record and the outcomes after it are the whole report')
+        grant = json.loads(paths[1].read_text())
+        for r in (records[0], records[5]):
+            self.assertEqual((r['grant'], r['assessment']['verdict'], r['inspection']), (grant, 'safe', insp['digest']))
+
 
 if __name__ == '__main__':
     unittest.main()
