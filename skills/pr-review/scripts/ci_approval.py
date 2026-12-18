@@ -8,31 +8,37 @@ Both run from a checkout of the repository once prepare.py pinned SHA, whose fac
 
 inspect reads the head's held runs (lib/check_runs.py's gated_runs); with none it prints `held: []`, status `none`, and
 writes nothing. It refuses a PR not open on SHA, one not from a fork, a changed path under .github/ (in any case), and a
-base branch whose tip is not the one prepare fetched (refs/pr-review/<N>/base), whose workflows the unit reads. Else it
-writes the inspection, ci-approval-<SHA>.json beside prepare's facts: each held run {id, attempt (its run_attempt),
-path, name, event, headSha, referencedWorkflows}, the head, base, mergeBase and every changed path, and the
-fingerprints an approval rests on: the base and default branch tips (the default branch supplies the workflow_run
-consumers) and each --source, a workflow or action pinned at its own ref, this repository's included, as the commit
-that ref names. A branch, source or run it cannot resolve refuses. `digest` names the inspection by its content, not its
-time, and the assessment quotes it.
+base branch whose tip is not the one prepare fetched (refs/pr-review/<N>/base) and its facts pin, whose workflows the
+unit reads. A fork run names no PR, so it also refuses another open PR on SHA, and a held run triggered from another
+head repository or branch, naming another PR or created before the PR opened. A held run runs the workflows of the base
+tip GitHub merged the head into before creating it, so inspect also refuses a base whose .github/ read otherwise at any
+tip since the PR opened, the tips read from GitHub's record of each update of the branch (repository activity, not
+commit dates), and a record it cannot chain back from the base to before the PR opened. Else it writes the inspection,
+ci-approval-<SHA>.json beside prepare's facts: each held run {id, attempt (its run_attempt), path, name, event,
+headSha, headBranch, headRepo, pullRequests, createdAt, referencedWorkflows}, the head, base, mergeBase and every
+changed path, and the fingerprints an approval rests on: the base and default branch tips (the default branch supplies
+the workflow_run consumers) and each --source, a workflow or action pinned at its own ref, this repository's included,
+as the commit that ref names. A branch, source or run it cannot resolve refuses. `digest` names the inspection by its
+content, not its time, and the assessment quotes it.
 
 approve needs both inputs:
 - --assessment: {inspection: that digest, repo, pr, head, runs: [{id, attempt}] exactly the inspection's, verdict:
   "safe", reasons, sources: each OWNER/REPO@REF it relied on, which the inspection must fingerprint};
 - --grant: {words: the human's request verbatim, repo, pr, head, restrictions: [each later restriction, verbatim]}.
 --withhold is the launcher's reason to approve nothing (a conflict, a restriction ruling a run out). It, a verdict not
-"safe", or an assessment or inspection not of this head's runs as they still read (the PR open on SHA, the fingerprints
-unchanged, every held run of the head an inspected one at its attempt) refuses: the receipts record the refusal, as
-`refused`, and every run withheld for it, and nothing is sent. Otherwise, run by run, it reads the PR, the fingerprints
-and the run (id, attempt, path, event, head, still held) again just before POST repos/<repo>/actions/runs/<id>/approve.
-Each run ends:
+"safe", or an assessment or inspection not of this head's runs as they still read (the PR open on SHA, no other open PR
+on it, the fingerprints unchanged, every held run of the head an inspected one at its attempt) refuses: the receipts
+record the refusal, as `refused`, and every run withheld for it, and nothing is sent. Otherwise, run by run, it reads the
+PR, the other open PRs on SHA, the fingerprints and the run (id, attempt, path, event, head, head repository and branch,
+PRs, still held) again just before POST repos/<repo>/actions/runs/<id>/approve. Each run ends:
 - approved: the POST answered 2xx;
-- failed: GitHub answered 4xx (but 408), so nothing was approved, and a later approve may send it again;
+- failed: GitHub answered 4xx (but 408), or the POST never started (`sent` false), so nothing was approved, and a later
+  approve may send it again;
 - uncertain: no answer to read, and the run, read again, still waits or could not be read;
 - no-longer-held: it no longer waits, after an uncertain POST or before one was sent (`sent` false); never claimed as
   our approval;
-- withheld: not sent, `why` naming the check that failed; a moved head or a changed fingerprint withholds every run left.
-  A run whose earlier POST never settled reads uncertain instead.
+- withheld: not sent, `why` naming the check that failed; a moved head, another PR on it or a changed fingerprint
+  withholds every run left. A run whose earlier POST never settled is read again instead: no-longer-held or uncertain.
 A run approved or no longer held is not sent again, nor one whose POST was sent and never settled (uncertain, or a run
 that died in it), which is only read again, whatever a later approve withheld. A new run or attempt needs a new
 inspection and assessment.
@@ -49,15 +55,16 @@ import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ledger import digest, facts_path, ledger_dir, now, repo_of  # noqa: E402
 from prepare import gh_json, pr_view, workflow_runs  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'pr-babysit' / 'scripts'))
-from facts import FULL_SHA, Parser, Unusable, attempt, fsync_dir, locked, run, write_record  # noqa: E402
+from facts import FULL_SHA, NOT_STARTED, Parser, Unusable, attempt, fsync_dir, locked, run, write_record  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
-from check_runs import awaiting_approval, gated_runs  # noqa: E402
+from check_runs import awaiting_approval, gated_runs, stamp  # noqa: E402
 
 SOURCE = re.compile(r'\A([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([A-Za-z0-9_./-]+)\Z')
 # GitHub's answer refusing the approval; 408 is a timeout, which may have landed.
@@ -124,17 +131,101 @@ def pr_now(repo, pr, head):
     return info, None
 
 
+def head_repo(info):
+    return f"{(info.get('headRepositoryOwner') or {}).get('login')}/{(info.get('headRepository') or {}).get('name')}"
+
+
 def run_row(r):
     return {'id': r.get('id'), 'attempt': r.get('run_attempt'), 'path': r.get('path'), 'name': r.get('name'),
-            'event': r.get('event'), 'headSha': r.get('head_sha'), 'referencedWorkflows': r.get('referenced_workflows') or []}
+            'event': r.get('event'), 'headSha': r.get('head_sha'), 'headBranch': r.get('head_branch'),
+            'headRepo': (r.get('head_repository') or {}).get('full_name'),
+            'pullRequests': [p.get('number') for p in r.get('pull_requests') or []], 'createdAt': r.get('created_at'),
+            'referencedWorkflows': r.get('referenced_workflows') or []}
 
 
-def held_runs(repo, head):
+def held_runs(repo, pr, info, head):
+    """The head's held runs, each bound to the PR: GitHub leaves a fork run's pull_requests empty, so a run triggered
+    from another branch or repository, or naming another PR, refuses."""
     rows = [run_row(r) for r in gated_runs(repo, head, workflow_runs)]
     for r in rows:
         if not isinstance(r['id'], int) or not isinstance(r['attempt'], int) or not isinstance(r['path'], str):
             raise Unusable(f'held run {r["id"]} reads without an id, attempt or workflow path')
+        if r['pullRequests'] and r['pullRequests'] != [pr]:
+            raise Unusable(f"held run {r['id']} names PRs {r['pullRequests']}, not #{pr} alone: approve by hand or not at all")
+        if (r['headRepo'], r['headBranch']) != (head_repo(info), info.get('headRefName')):
+            raise Unusable(f"held run {r['id']} was triggered from {r['headRepo']}:{r['headBranch']}, not the PR's "
+                           f"{head_repo(info)}:{info.get('headRefName')}: approve by hand or not at all")
+        instant(r['createdAt'], f"held run {r['id']}")
     return rows
+
+
+def shared_head(repo, pr, head, info):
+    """Why another open PR may own the head's held runs, or None: one fork branch opened against two bases runs the same
+    workflows on the same head, and its runs name neither PR."""
+    got = gh_json('pr', 'list', '--repo', repo, '--state', 'open', '--head', info['headRefName'], '--limit', '1000',
+                  '--json', 'number,headRefOid')[1]
+    if not isinstance(got, list) or not all(isinstance(p, dict) for p in got):
+        raise Unusable(f'gh pr list --head {info["headRefName"]} read in a shape ci_approval.py does not')
+    others = sorted(p.get('number') for p in got if p.get('headRefOid') == head and p.get('number') != pr)
+    if others:
+        return (f"open PR {', '.join(f'#{n}' for n in others)} shares head {head}: its held runs cannot be told from "
+                f"#{pr}'s, approve by hand or not at all")
+    return None
+
+
+def instant(t, what):
+    try:
+        got = stamp(t) if isinstance(t, str) else None
+    except ValueError:
+        got = None
+    if not got:
+        raise Unusable(f'{what} reads no time: {t!r}')
+    return got
+
+
+def workflows_at(sha):
+    """The .github/ tree entry of base tip sha as git prints it, empty when it has none."""
+    try:
+        return run('git', 'ls-tree', '--full-tree', sha, '.github')[1]
+    except Unusable as e:
+        raise Unusable(f'base tip {sha} cannot be read in this checkout, so neither can its .github/: {e}: '
+                       'approve by hand or not at all')
+
+
+def base_workflows_moved(repo, info, base, held):
+    """Why a held run may run other workflows than base's .github/, or None. A pull_request run runs the workflows of the
+    merge GitHub made of the head and the base tip of then, at or after the PR opened and before the run was created,
+    so a run created before the PR opened refuses, and so does a .github/ other than base's at any tip of the base
+    branch since the PR opened. Those tips are the repository activity's before and after of each update of the branch,
+    chained back from base; activity that does not chain or stops short of the PR's opening refuses."""
+    opened = instant(info.get('createdAt'), 'the PR')
+    early = [f"{r['id']} ({r['createdAt']})" for r in held if instant(r['createdAt'], f"held run {r['id']}") < opened]
+    if early:
+        return f"held runs {', '.join(early)} were created before the PR opened ({info['createdAt']}): approve by hand or not at all"
+    branch = info['baseRefName']
+    pages = gh_json('api', '--paginate', '--slurp', f"repos/{repo}/activity?ref={quote('refs/heads/' + branch)}&per_page=100")[1] or []
+    if not isinstance(pages, list) or not all(isinstance(p, list) and all(isinstance(x, dict) for x in p) for p in pages):
+        raise Unusable(f'the activity of {repo} {branch} read in a shape ci_approval.py does not')
+    judged, tip, moved = workflows_at(base), base, []
+    for act in (x for p in pages for x in p):
+        what = f"{branch}'s {act.get('activity_type')} at {act.get('timestamp')}"
+        if act.get('after') != tip:
+            raise Unusable(f"{what} left {act.get('after')}, not {tip}: its activity does not chain back from {base}, "
+                           'approve by hand or not at all')
+        if instant(act.get('timestamp'), what) < opened:
+            break
+        tip = act.get('before')
+        if not FULL_SHA.match(str(tip)) or tip == '0' * 40:
+            raise Unusable(f'{what} names no earlier tip ({tip}), yet the PR opened {info["createdAt"]}: approve by hand or not at all')
+        if workflows_at(tip) != judged:
+            moved.append(f'{tip} (until {act["timestamp"]})')
+    else:
+        raise Unusable(f"the activity of {branch} reaches back to {tip} only, not to the PR's opening at {info['createdAt']}: "
+                       'approve by hand or not at all')
+    if moved:
+        return (f"the base's .github/ read otherwise than at {base} since the PR opened, at {', '.join(moved[:3])}"
+                f"{' ...' if len(moved) > 3 else ''}, and a held run may run the workflows of such a tip: approve by hand or not at all")
+    return None
 
 
 def read_json(path, what):
@@ -152,8 +243,8 @@ def prepared(repo, pr, head):
         got = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         raise Unusable(f'no prepare facts for {head} at {path}: run prepare.py first')
-    if got.get('head') != head or not isinstance(got.get('changed'), list):
-        raise Unusable(f'prepare facts {path} are not for {head}: run prepare.py again')
+    if got.get('head') != head or not isinstance(got.get('changed'), list) or not FULL_SHA.match(str(got.get('base'))):
+        raise Unusable(f'prepare facts {path} are not for {head} or pin no base: run prepare.py again')
     return got
 
 
@@ -163,21 +254,27 @@ def inspect(a, repo):
     info, why = pr_now(repo, a.pr, head)
     if why:
         raise Unusable(f'{why}; prepare pinned {head}')
-    held = held_runs(repo, head)
+    held = held_runs(repo, a.pr, info, head)
     if not held:
         return {'status': 'none', 'repo': repo, 'pr': a.pr, 'head': head, 'held': []}
     if not info.get('isCrossRepository'):
         raise Unusable('the PR is not from a fork: its runs are not held for a maintainer, and this step approves none')
+    why = shared_head(repo, a.pr, head, info)
+    if why:
+        raise Unusable(why)
     github = [p for p in pinned['changed'] if p.lower().startswith('.github/')]
     if github:
         raise Unusable(f"the PR changes {', '.join(github[:5])}{' ...' if len(github) > 5 else ''} under .github/: approve by hand or not at all")
     fp = fingerprints(repo, info, a.source)
     base = run('git', 'rev-parse', '--verify', '--quiet', f'refs/pr-review/{a.pr}/base', ok=(0, 1))[1].strip()
-    if base != fp['base']['sha']:
-        raise Unusable(f"the base branch {fp['base']['branch']} is at {fp['base']['sha']}, prepare fetched {base or 'nothing'}: "
-                       'run prepare.py again')
-    record = {'repo': repo, 'pr': a.pr, 'head': head, 'base': base, 'mergeBase': pinned['mergeBase'],
-              'headRepo': f"{(info.get('headRepositoryOwner') or {}).get('login')}/{(info.get('headRepository') or {}).get('name')}",
+    # A later prepare may move the ref and fail before it writes facts: the merge base and paths are of the facts' base.
+    if not base == pinned['base'] == fp['base']['sha'] or pinned.get('baseBranch') != fp['base']['branch']:
+        raise Unusable(f"the base branch {fp['base']['branch']} is at {fp['base']['sha']}, prepare fetched {base or 'nothing'} "
+                       f"and its facts pin {pinned.get('baseBranch')} at {pinned['base']}: run prepare.py again")
+    why = base_workflows_moved(repo, info, base, held)
+    if why:
+        raise Unusable(why)
+    record = {'repo': repo, 'pr': a.pr, 'head': head, 'base': base, 'mergeBase': pinned['mergeBase'], 'headRepo': head_repo(info),
               'changed': pinned['changed'], 'runs': held, 'fingerprints': fp}
     record['digest'] = digest(record)
     path = inspection_path(repo, a.pr, head)
@@ -254,10 +351,11 @@ def last_states(path):
 def run_now(repo, row, head):
     """(the run as GitHub reads it now, why it is no longer the run judged, or None)."""
     got = api(f"repos/{repo}/actions/runs/{row['id']}")
-    for field, key, want in (('run_attempt', 'attempt', row['attempt']), ('path', 'path', row['path']),
-                             ('event', 'event', row['event']), ('head_sha', 'head', head)):
-        if got.get(field) != want:
-            return got, f'its {key} is {got.get(field)}, not the {want} assessed: a new attempt or run needs a new assessment'
+    now_row = run_row(got)
+    for key in ('attempt', 'path', 'event', 'headSha', 'headBranch', 'headRepo', 'pullRequests'):
+        want = head if key == 'headSha' else row.get(key)
+        if now_row[key] != want:
+            return got, f'its {key} is {now_row[key]}, not the {want} assessed: a new attempt or run needs a new assessment'
     return got, None
 
 
@@ -270,21 +368,28 @@ def still_held(repo, row, head):
 
 
 def send(repo, row, head, receipts):
+    """(outcome, why, sent): a POST that never started is failed and unsent, so a later approve sends it again."""
     append(receipts, {'kind': 'send', 'at': now(), 'run': row['id'], 'attempt': row['attempt']})
-    code, out, err = attempt('gh', 'api', '--method', 'POST', f"repos/{repo}/actions/runs/{row['id']}/approve")
+    try:
+        got = attempt('gh', 'api', '--method', 'POST', f"repos/{repo}/actions/runs/{row['id']}/approve")
+    except Unusable as e:
+        return 'failed', f'not sent: {e}', False
+    if got == NOT_STARTED:
+        return 'failed', f'not sent: {got[2]}', False
+    code, out, err = got
     if code == 0:
-        return 'approved', None
+        return 'approved', None, True
     why = (err or out).strip()[:300] or f'gh exited {code}'
     if REFUSED.search(err or ''):
-        return 'failed', why
-    return ('no-longer-held' if still_held(repo, row, head) is False else 'uncertain'), why
+        return 'failed', why, True
+    return ('no-longer-held' if still_held(repo, row, head) is False else 'uncertain'), why, True
 
 
 def approve_run(repo, pr, head, row, prior, insp, receipts):
     """(outcome, why, sent, whether every later run is withheld too)."""
     info, why = pr_now(repo, pr, head)
     if not why:
-        why = '; '.join(moved_fingerprints(repo, info, insp))
+        why = '; '.join(moved_fingerprints(repo, info, insp)) or shared_head(repo, pr, head, info)
     if why:
         return 'withheld', why, False, True
     got, why = run_now(repo, row, head)
@@ -294,7 +399,7 @@ def approve_run(repo, pr, head, row, prior, insp, receipts):
         return 'no-longer-held', f"it reads {got.get('status')}/{got.get('conclusion')}, no longer held", False, False
     if prior in UNSETTLED:
         return 'uncertain', 'an earlier POST was sent and never settled, and the run still waits: not sent again', False, False
-    return (*send(repo, row, head, receipts), True, False)
+    return (*send(repo, row, head, receipts), False)
 
 
 def check_current(repo, pr, head, insp):
@@ -304,8 +409,11 @@ def check_current(repo, pr, head, insp):
     moved = moved_fingerprints(repo, info, insp)
     if moved:
         raise Unusable(f"{'; '.join(moved)}: inspect and assess again")
+    why = shared_head(repo, pr, head, info)
+    if why:
+        raise Unusable(why)
     inspected = {(r['id'], r['attempt']) for r in insp['runs']}
-    new = [f"{r['id']} attempt {r['attempt']}" for r in held_runs(repo, head) if (r['id'], r['attempt']) not in inspected]
+    new = [f"{r['id']} attempt {r['attempt']}" for r in held_runs(repo, pr, info, head) if (r['id'], r['attempt']) not in inspected]
     if new:
         raise Unusable(f"held runs the inspection does not hold: {', '.join(new)}: inspect and assess again")
     for r in insp['runs']:
@@ -349,7 +457,10 @@ def approve(a, repo):
                     outcome, why, sent, halt = 'withheld', f'a check before its POST could not read: {e}', False, True
                 stop = why if halt else None
             if outcome == 'withheld' and prior.get(key) in UNSETTLED:
-                outcome, why = 'uncertain', f'an earlier POST was sent and never settled: not sent again; withheld: {why}'
+                if still_held(repo, r, head) is False:
+                    outcome, why = 'no-longer-held', f'an earlier POST was sent and never settled, and the run no longer waits: withheld: {why}'
+                else:
+                    outcome, why = 'uncertain', f'an earlier POST was sent and never settled: not sent again; withheld: {why}'
             append(receipts, {'kind': 'outcome', 'at': now(), 'run': r['id'], 'attempt': r['attempt'], 'outcome': outcome,
                               'sent': sent, 'why': why})
             rows.append({**row, 'outcome': outcome, 'sent': sent, **({'why': why} if why else {})})

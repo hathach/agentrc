@@ -122,7 +122,7 @@ def gh_json(*argv, ok=(0,)):
 
 def pr_view(repo, pr):
     fields = ('number,url,title,state,author,headRefOid,headRefName,headRepository,headRepositoryOwner,isCrossRepository,'
-              'maintainerCanModify,baseRefName')
+              'maintainerCanModify,baseRefName,createdAt')
     return gh_json('pr', 'view', str(pr), '--repo', repo, '--json', fields)[1]
 
 
@@ -528,8 +528,8 @@ def prepare(a):
         ci, checks = ci_summary(repo, a.pr, head)
         facts = facts_path(repo, a.pr, head)
         facts.parent.mkdir(parents=True, exist_ok=True)
-        pins = {'head': head, 'mergeBase': merge_base, 'scopeBase': scope_base, 'mode': mode, 'groups': groups,
-                'recheckFrom': a.recheck_from, 'priorHead': prior}
+        pins = {'head': head, 'base': base, 'baseBranch': info['baseRefName'], 'mergeBase': merge_base, 'scopeBase': scope_base,
+                'mode': mode, 'groups': groups, 'recheckFrom': a.recheck_from, 'priorHead': prior}
         facts.write_text(json.dumps({**pins, 'changed': pr_paths, 'scope': scope, 'conflicts': conflicts, 'checks': checks,
                                      'repair': repair}, indent=1) + '\n', encoding='utf-8')
         # The selector reads one path a line: a path that line splitting breaks cannot go in the file.

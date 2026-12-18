@@ -79,8 +79,13 @@ the rig), while the selector (§2) runs.
 `approve-ci` (§2) has the launcher approve the head's Actions runs held for a maintainer's approval, a fork PR's, once
 judged safe: here, after prepare and before chief is launched; chief and pr-babysit never approve. Run `ci_approval.py
 inspect` from the checkout's top level. `held: []` ends the step: nothing waits. A moved head, a PR not from a fork, a
-changed path under `.github/` or a base branch moved since prepare (prepare again) refuses (an `{"error"}`, below).
-Otherwise it names the inspection file, the facts the tooling unit judges.
+changed path under `.github/` or a base branch moved since prepare or other than its facts pin (prepare again) refuses
+(an `{"error"}`, below). A fork's run names no PR, so another open PR on the head, or a held run from another head
+repository or branch, naming another PR or created before the PR opened, refuses too. A held run runs the workflows of
+the base tip GitHub merged the head into before creating it, not necessarily the tip judged, so a base whose `.github/`
+read otherwise at any tip since the PR opened refuses too, the tips read from GitHub's record of the branch's updates
+(repository activity, not commit dates), as does a record that does not chain back from the base to before the PR
+opened. Otherwise it names the inspection file, the facts the tooling unit judges, each run's `createdAt` included.
 
 The tooling unit, then dispatched even when `tooling` is empty and given that file, reads the whole PR diff (`git diff
 <mergeBase> <head>`), not only `tooling`: a file such as `test/unit-test/project.yml` runs at test time without matching
@@ -100,7 +105,8 @@ and default branch tips, and the launcher writes that to a file. A source the in
 
 Whatever the verdict, the launcher then writes the grant record `{words: the request verbatim, repo, pr, head,
 restrictions: [each later restriction, verbatim]}` and runs `ci_approval.py approve`, with `--withhold <why>` when a
-conflict (§2) or a restriction rules a run out. It checks the PR, the fingerprints and each run again before each POST.
+conflict (§2) or a restriction rules a run out. It checks the PR, the other open PRs on its head, the fingerprints and
+each run again before each POST.
 A `withhold` verdict, `--withhold` or a refusal approves nothing; every outcome and refusal, with its reason, is
 appended to the receipts, `agentrc/pr-review/<OWNER>__<REPO>/<N>/ci-approval.jsonl` under the checkout's git common
 directory, which `approve` prints as `receipts`. Only an `{"error"}`, from `inspect` or from an `approve` with no valid
@@ -156,7 +162,8 @@ say instead, and never substitute, drop or default a choice the words made.
 Before launching, report once, without waiting: the PR, the mode, the
 publishing choice, the boards with the warning that they build the
 contributor's code on this machine and flash it on them, the tooling summary,
-under `approve-ci` the held runs approved, withheld with their reasons, and uncertain (§1),
+under `approve-ci` the held runs approved, failed with their reasons, no longer held (never counted as approved),
+withheld with their reasons, and uncertain (§1),
 and, when no boards were chosen and the selector names some, those candidates
 with their reasons and the words that would launch with them, `full` included,
 since the same head otherwise gets only a discussion run. Under `auto-fix`, also
@@ -291,12 +298,13 @@ recipe does not settle, go to step 7 with their error or `why`.
       posted ("head moved after repair"). A base merge prepare refuses is reported with the recheck pending. Steps
       1 to 4 then run on the recheck's head, its hardware rows from runs on that head.
 7. Report the verdict and its reasons, the counts, coverage lost, the CI and
-   HIL rows, the receipts, under `approve-ci` the held runs approved, withheld with their reasons, and uncertain, read
-   from the approval's receipts (the last `approve` record whose `head` is the reviewed head, its `refused`, and the
-   outcomes after it; with no record for that head, that head's inspection result if there is one, else that approval
+   HIL rows, the receipts, under `approve-ci` the held runs approved, failed with their reasons, no longer held (never
+   counted as approved), withheld with their reasons, and uncertain, read from the approval's receipts (the last
+   `approve` record whose `head` is the reviewed head, its `refused`, and the outcomes from it up to the next `approve`
+   record or the end; with no record for that head, that head's inspection result if there is one, else that approval
    was not inspected for it) and that error,
-   a run whose last `send` line has no outcome after it other than `uncertain` or `withheld` being uncertain,
-   whatever a later error or refusal says, `post.py`'s `firstLineUnchecked`
+   a run of the reviewed head (one its inspection holds) whose last `send` line has no outcome after it other than
+   `uncertain` or `withheld` being uncertain, whatever a later error or refusal says, `post.py`'s `firstLineUnchecked`
    and `resolved` (each thread it resolved, deferred, held or found resolved),
    and the result's `heldThreads`; never the draft's text. A recheck also
    reports its scope base and `suppressedNits`, the new nits it did not raise.
