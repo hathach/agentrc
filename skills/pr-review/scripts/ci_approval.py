@@ -259,9 +259,10 @@ def base_workflows_moved(repo, pr, info, base, held):
         if act.get('after') != tip:
             raise Unusable(f"{what} left {act.get('after')}, not {tip}: its activity does not chain back from {base}, "
                            'approve by hand or not at all')
-        if instant(act.get('timestamp'), what) < opened:
+        at = instant(act.get('timestamp'), what)
+        if at < opened:
             break
-        tip, last, last_at = act.get('before'), step, instant(act.get('timestamp'), what)
+        tip, last, last_at = act.get('before'), step, at
         if not FULL_SHA.match(str(tip)) or tip == '0' * 40:
             raise Unusable(f'{what} names no earlier tip ({tip}), yet the PR opened {info["createdAt"]}: approve by hand or not at all')
         if workflows_at(tip) != judged:
