@@ -317,7 +317,12 @@ python3 <hil skill dir>/scripts/hil_reserve.py run hub-authorize <hub busport> \
 contract's rosters put under this hub, so the reservation can demand it back while it is missing
 now. What the reconfigure does is section 4's: no VBUS cut, no controller reset. Only the declared
 probes and every node that was there coming back counts as success; anything else is a blocker,
-and the next step is triage again (section 1), then 3b. `hil_reserve.py --help` has what it
+and the next step is triage again (section 1), then 3b. The exception is a blocker naming the hub's
+`authorized` reading 0 (its 0 took, its 1 did not): the locks are released, the hub is empty, a
+retry refuses that 0 and 3b's walk refuses an empty hub, so no reservation recovers it. Restore it
+with the bare `sudo <skill dir>/scripts/usb_recover.sh authorized <hub busport>` under a manual hold
+of every board lock on the host (the contract's Reservation), as on 2026-12-18 below, and check the
+declared probes come back; failing that, a host reboot. `hil_reserve.py --help` has what it
 checks, holds and judges; it needs the rig's installed `usb_recover` refreshed by `hil-farm-setup`.
 
 Recorded on ci.lan: on 2026-12-18, hub 11-2 (1a40:0201, a 7-port MTT hub with no serial and no
