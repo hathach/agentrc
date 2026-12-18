@@ -782,6 +782,9 @@ class Wrapped:
         return data
 
 
+CREATE_CONNECTION = socket.create_connection     # TclKept.tcl() wraps this, never a factory it patched earlier
+
+
 class TclKept(unittest.TestCase):
     """keep_on_interrupt: a numbered command an interrupt cut short after it was sent keeps its
     connection, bytes and number for finish(); anything else drops the connection as before."""
@@ -795,9 +798,8 @@ class TclKept(unittest.TestCase):
         tcl = es.Tcl(self.peer.port, 'tok', deadline=time.monotonic() + 5, keep_on_interrupt=True, hold=held)
         self.addCleanup(tcl.close)
         if on is not None:
-            real = socket.create_connection
             patch = mock.patch.object(es.socket, 'create_connection',
-                                      lambda *a, **k: Wrapped(real(*a, **k), on, eagain))
+                                      lambda *a, **k: Wrapped(CREATE_CONNECTION(*a, **k), on, eagain))
             patch.start()
             self.addCleanup(patch.stop)
         return tcl
@@ -856,8 +858,14 @@ class TclKept(unittest.TestCase):
         for name in ('sendall', 'recv'):
             with self.subTest(name):
                 self.peer = Peer(self)
-                tcl = self.tcl(self.interrupt_at(name, 1))
+                events, interrupt = [], self.interrupt_at(name, 1)
+
+                def on(at, n):
+                    events.append((at, n))
+                    interrupt(at, n)
+                tcl = self.tcl(on)
                 self.interrupted(tcl)
+                self.assertEqual(events[-1], (name, 1), 'the selected hook raised the interrupt')
                 self.assertDropped(tcl)
                 self.assertEqual(self.peer.got, [])
 

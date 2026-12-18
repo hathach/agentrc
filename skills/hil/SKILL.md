@@ -496,8 +496,12 @@ recovery stay the contract's. Linux only.
   in that time too, else kept and named in `withdrawError`); a second signal
   waits until the operation is listed. An interrupt once the end has sent
   `shutdown` (its exit wait) leaves cleanup `done` if openocd has exited by
-  then, else `pending`. An interrupt anywhere else before the end completed,
-  or a drain or end that fails or runs out of that time, leaves cleanup
+  then, else `pending`. An end that fails once `shutdown` ran and openocd's
+  exit is confirmed (a nonzero exit, or an FTDI session's failed `reset run`
+  ended by `shutdown` alone with its adapter proven gone) still fails the
+  operation, with cleanup `done`. An interrupt anywhere else before the end
+  completed, or a drain or end that fails before that or runs out of that
+  time, leaves cleanup
   `pending` as before, or `unknown` once the server exited on its own, and
   listing a pending one has no deadline.
   `session_state(receipt)` is a session's state for lock retention, by pid
