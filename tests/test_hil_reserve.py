@@ -1808,14 +1808,34 @@ class HubAuthorize(HubTargetFixture):
         self.assert_ended_blocked(q, token_of(line))
 
     def test_a_probe_arriving_late_within_the_budget_releases(self):
+        looks, missed, restored = (Path(f'{self.argv_out}.{x}') for x in ('looks', 'missed', 'restored'))
+
+        def patch(m):
+            self.quick_looks(m)
+            real = m.hub_gaps
+
+            def hub_gaps(*a, **k):
+                got = real(*a, **k)
+                with open(looks, 'a') as f:
+                    f.write('missing\n' if any('not under' in g for g in got) else 'back\n' if not got else 'other\n')
+                if got and not missed.exists():
+                    missed.touch()              # the parent restores the probes, then the next look runs
+                    for _ in range(50):
+                        if restored.exists():
+                            break
+                        time.sleep(0.02)
+                return got
+            m.hub_gaps = hub_gaps
         self.stage()
-        p = self.run_hub(patch=self.quick_looks)
-        self.wait_for(self.argv_out.exists, 'the command to run')
-        time.sleep(0.3)                     # after the first look, which finds the hub empty
+        p = self.run_hub(patch=patch, budget='2')
+        self.wait_for(missed.exists, 'a look to find the probes missing')
         self.unstage()
+        restored.touch()
         out = p.output()
         self.assertEqual(p.returncode, 0, out)
         self.assertIn('released 4 lock(s); 2 declared probe(s) back', out)
+        seen = looks.read_text().split()
+        self.assertEqual((seen[0], seen[-1]), ('missing', 'back'), seen)
 
     def test_a_refusal_before_writing_releases_only_when_the_hub_is_unchanged(self):
         p = self.run_hub('refuse')
@@ -1959,6 +1979,10 @@ class HubRestoration(HubTargetFixture):
         self.dev('3-1.4.1', vid='0483', serial='000987654321')       # not a J-Link: padding is no match
         self.assertIn('3-1.4.1 (serial 987654321 (udev)) not back: serial 000987654321',
                       self.gaps(probes, before, rosters))
+        self.dev('3-1.4.1', vid='0483', serial='987654321')          # admitted as no J-Link...
+        before = hr.check('3-1.4', rosters, 5, 'target', HUB_ID)
+        self.dev('3-1.4.1', vid='1366', serial='000987654321')       # ...so a J-Link there now is another device
+        self.assertIn('3-1.4.1 (serial 987654321) not back: serial 000987654321', self.gaps(probes, before, rosters))
 
 
 @unittest.skipIf(os.geteuid() == 0, 'the fake-tree seams are ignored under root')
