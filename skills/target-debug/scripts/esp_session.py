@@ -199,6 +199,9 @@ class Tcl:
     def __init__(self, port, token, timeout=10, deadline=None, keep_on_interrupt=False, hold=None):
         self.port, self.token, self.timeout, self.deadline, self.sock = port, token, timeout, deadline, None
         self.keep_on_interrupt, self.hold = keep_on_interrupt, hold or contextlib.nullcontext
+        self._reset()
+
+    def _reset(self):
         self.phase = self.seq = self._cmd = self._answer = None
         self._buf = b''
 
@@ -243,17 +246,16 @@ class Tcl:
                 except BlockingIOError:     # readiness that did not last: wait again
                     chunk = None
                 if chunk == b'':
-                    self.phase, self._lost = 'lost', closed
-                elif chunk:
+                    self.phase = 'lost'
+                    raise ToolError(closed)
+                if chunk:
                     self._buf += chunk
                     end = self._buf.find(TCL_END)
                     if end == len(self._buf) - 1:
                         self._answer, self.phase = self._buf[:-1].decode(errors='replace'), 'answered'
                     elif end >= 0:
                         self.phase = 'lost'
-                        self._lost = f'Tcl port {self.port}: bytes after the end of the answer to {self._cmd!r}'
-        if self.phase == 'lost':
-            raise ToolError(self._lost)
+                        raise ToolError(f'Tcl port {self.port}: bytes after the end of the answer to {self._cmd!r}')
 
     def _transact(self, cmd, seq):
         self._kept(seq is not None, lambda: self._send(cmd, seq))
@@ -276,8 +278,7 @@ class Tcl:
         if self.phase != 'answered' or self.seq != seq:
             raise ToolError(f'Tcl port {self.port}: #{seq} is not the answered transaction (#{self.seq}, '
                             f'{self.phase})')
-        self.phase = self.seq = self._cmd = self._answer = None
-        self._buf = b''
+        self._reset()
 
     def _ask(self, cmd, seq=None):
         if self.keep_on_interrupt:
@@ -312,8 +313,7 @@ class Tcl:
         if self.sock is not None:
             self.sock.close()
             self.sock = None
-        self.phase = self.seq = self._cmd = self._answer = None
-        self._buf = b''
+        self._reset()
 
     def states(self):
         out = self('set r {}; foreach t [target names] {append r "$t [$t curstate]\n"}; set r')

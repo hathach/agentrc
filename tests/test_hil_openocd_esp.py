@@ -2423,7 +2423,7 @@ class InterruptedEnd(SessionCase):
         def log_since(log, mark):
             calls.append(mark)
             got = real(log, mark)
-            if len(calls) == 2:         # ask's, after _startup_evidence's
+            if len(calls) == 2:         # ask's, after startup_init's
                 signal.raise_signal(signal.SIGINT)
             return got
         with mock.patch.object(oe, '_log_since', log_since):

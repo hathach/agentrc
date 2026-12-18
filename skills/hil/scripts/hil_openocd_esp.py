@@ -32,7 +32,7 @@ that init fails (openocd.c:301-313). Every connection copies the main context (s
 each one, `end`'s included, may `reset`; with `noinit`, init set only its own connection's
 context to EXEC (openocd.c:140,164) and any other was refused `reset` (command.c:400-420). The
 token's answer, the first, thus proves the startup init returned; init's outcome is then its
-log from the start (_startup_evidence), failed by a failed event hook or an unreadable log, as
+log from the start, failed by a failed event hook or an unreadable log, as
 a command's is. A server that exits first leaves init `failed` only when its log shows an
 error. A command fails when it answers an error or when its own log lines show a target event
 hook that failed (`Execution of event <name> failed:`, such as reset-assert-post during a
@@ -773,13 +773,6 @@ def _log_since(log, mark) -> tuple:
     return lines, _event_failures(lines)
 
 
-def _startup_evidence(log) -> tuple:
-    """(lines, events) of the startup init, read once the server gave its first authenticated
-    answer: the log from its start, judged as _log_since judges a command's. An `Error` line
-    alone only explains a failure: an init that returned to answer is not failed by it."""
-    return _log_since(log, 0)
-
-
 def _startup_init(rec) -> bool | None:
     """Whether a receipt's server ran init at startup (`startupInit` true and no `noinit` in its
     process-verified argv) or was started `noinit` (no marker, or false, and `noinit` in the argv);
@@ -992,7 +985,7 @@ class Session:
     def startup_init(self) -> tuple:
         """(ok, reason) of the init openocd ran at startup, judged as ask judges a command: the token
         check is the first answer, which the server gives only from server_loop, once that init
-        returned (openocd.c:301-313), and _startup_evidence is its log. _Stop when no answer came; a
+        returned (openocd.c:301-313), and its log from the start is its evidence. _Stop when no answer came; a
         server that exited first leaves init `failed` only when its log shows an error."""
         step, error = {'cmd': 'init', 'outcome': 'outstanding'}, None
         self.steps.append(step)
@@ -1005,16 +998,15 @@ class Session:
             esp_session.wait_exit(self.proc.pid, self.proc, 1)    # a failed startup init exits the server
             error = e
         finally:
-            step['log'], events = _startup_evidence(self.log)    # never raises over an interrupt
+            step['log'], events = _log_since(self.log, 0)    # never raises over an interrupt
         if error is not None:
             if self.proc.poll() is not None and any(ln.startswith('Error') for ln in step['log']):
                 self.rec['init'] = 'failed'     # the closing receipt records it
             raise _Stop(f'init: {error}')
-        ok = not events
-        step.update(answer='', outcome='ok' if ok else 'error', **({'events': events} if events else {}))
+        ok, reason = _record(step, 'HIL-OK', events)
         self.rec['init'] = 'ok' if ok else 'failed'
         esp_session.write_receipt(self.receipt, self.rec)
-        return ok, '; '.join(events)
+        return ok, reason
 
     def ask(self, cmd) -> tuple:
         """(ok, answer) of one command, failed on an error answer, an event failure in its log lines
@@ -1034,7 +1026,7 @@ class Session:
             raise _Stop(f'{cmd!r} still outstanding after the timeout', timed_out=True) from None
         except (OSError, esp_session.ToolError) as e:
             # a dying server's port closes before it is reaped
-            esp_session.wait_exit(self.proc.pid, self.proc, min(1, max(self.deadline - time.monotonic(), 0)))
+            esp_session.wait_exit(self.proc.pid, self.proc, min(1, self.deadline - time.monotonic()))
             raise _Stop(f'{cmd!r}: {e}') from None
         finally:
             step['log'], events = _log_since(self.log, step['mark'])    # never raises over an interrupt
@@ -1061,7 +1053,7 @@ class Session:
         except TimeoutError:
             return
         except (OSError, esp_session.ToolError):    # the answer is lost; a dying server is reaped as ask's is
-            esp_session.wait_exit(self.proc.pid, self.proc, min(1, max(deadline - time.monotonic(), 0)))
+            esp_session.wait_exit(self.proc.pid, self.proc, min(1, deadline - time.monotonic()))
             return
         if seq != step['seq']:
             return
@@ -2134,7 +2126,7 @@ def _end_owned(receipt, deadline) -> tuple:
                                    f"#{done or 'none'}): nothing sent; rerun later")
         if rec['init'] == 'sent':
             # the token answered, so the startup init returned (openocd.c:301-313)
-            lines, events = _startup_evidence(rec['log'])
+            lines, events = _log_since(rec['log'], 0)
             if events:
                 result['events'] = events
                 return stop('refused', f"the startup init is not proven: {'; '.join(events)}: nothing sent; "
