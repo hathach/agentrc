@@ -176,12 +176,11 @@ nothing in it through a link.
   A controller operation (`usb-kernel-recover`'s `pci-rebind`, `pci-bind`, for a
   dead controller) holds through `hil_reserve.py run pci-rebind|pci-bind <pciaddr>`, which a contract adopts in its
   Reservation before running either verb, and only once the rig's installed `usb_recover` is refreshed by
-  `hil-farm-setup`. A hub's reconfigure (`usb-kernel-recover` section 3a, its children failing enumeration) holds
-  through `hil_reserve.py run hub-authorize <hub busport>`, declared per call with the hub's VID:PID and each board
-  whose probe belongs under it, so an empty hub is admitted only as that hub and counts as restored only when those
-  probes are back; it refuses before any lock when the installed `usb_recover` does not list the verb. Every `run`
-  needs every project on the host pinned at or after the agentrc whose `hil_lock` checks the host fence (an older
-  one ignores it and creates lock names the hold cannot see). `hil_reserve.py --help` has
+  `hil-farm-setup`. A hub's reconfigure (`usb-kernel-recover` section 3a) holds through `hil_reserve.py run
+  hub-authorize <hub busport> --hub-id <vid:pid> --hub-board <lock> ...`, the boards whose probes belong under that
+  hub, which must come back for it to count as restored; it too needs the refreshed `usb_recover`. Every `run` needs
+  every project on the host pinned at or after the agentrc whose `hil_lock` checks the host fence (an older one
+  ignores it and creates lock names the hold cannot see). `hil_reserve.py --help` has
   what it checks, holds and judges. A runner that cycles one hub port under the board's own lock is a limitation of
   this rule, not an exemption, recorded in the contract's Limits with what else the cycle is known to reach.
 
