@@ -2,7 +2,7 @@
 """Approve a fork PR's Actions runs held for a maintainer's approval, once the launcher's unit judged them safe.
 
   ci_approval.py inspect --pr N --expected-head SHA [--source OWNER/REPO@REF]... [--repo OWNER/NAME]
-  ci_approval.py approve --pr N --expected-head SHA --assessment FILE --grant FILE [--repo OWNER/NAME]
+  ci_approval.py approve --pr N --expected-head SHA --assessment FILE --grant FILE [--withhold WHY] [--repo OWNER/NAME]
 
 Both run from a checkout of the repository once prepare.py pinned SHA, whose facts file they read.
 
@@ -12,30 +12,36 @@ base branch whose tip is not the one prepare fetched (refs/pr-review/<N>/base), 
 writes the inspection, ci-approval-<SHA>.json beside prepare's facts: each held run {id, attempt (its run_attempt),
 path, name, event, headSha, referencedWorkflows}, the head, base, mergeBase and every changed path, and the
 fingerprints an approval rests on: the base and default branch tips (the default branch supplies the workflow_run
-consumers) and each --source, a workflow or action pinned outside the repository, as the commit its ref names. A
-branch, source or run it cannot resolve refuses. `digest` names the inspection by its content, not its time, and the
-assessment quotes it.
+consumers) and each --source, a workflow or action pinned at its own ref, this repository's included, as the commit
+that ref names. A branch, source or run it cannot resolve refuses. `digest` names the inspection by its content, not its
+time, and the assessment quotes it.
 
 approve needs both inputs:
 - --assessment: {inspection: that digest, repo, pr, head, runs: [{id, attempt}] exactly the inspection's, verdict:
   "safe", reasons, sources: each OWNER/REPO@REF it relied on, which the inspection must fingerprint};
 - --grant: {words: the human's request verbatim, repo, pr, head, restrictions: [each later restriction, verbatim]}.
-It refuses unless the PR is still open on SHA, the fingerprints read as inspected and every held run of the head is an
-inspected one at its attempt. Then, run by run, it reads the PR, the fingerprints and the run (id, attempt, path, event,
-head, still held) again just before POST repos/<repo>/actions/runs/<id>/approve. Each run ends:
+--withhold is the launcher's reason to approve nothing (a conflict, a restriction ruling a run out). It, a verdict not
+"safe", or an assessment or inspection not of this head's runs as they still read (the PR open on SHA, the fingerprints
+unchanged, every held run of the head an inspected one at its attempt) refuses: the receipts record the refusal, as
+`refused`, and every run withheld for it, and nothing is sent. Otherwise, run by run, it reads the PR, the fingerprints
+and the run (id, attempt, path, event, head, still held) again just before POST repos/<repo>/actions/runs/<id>/approve.
+Each run ends:
 - approved: the POST answered 2xx;
 - failed: GitHub answered 4xx (but 408), so nothing was approved, and a later approve may send it again;
 - uncertain: no answer to read, and the run, read again, still waits or could not be read;
 - no-longer-held: it no longer waits, after an uncertain POST or before one was sent (`sent` false); never claimed as
   our approval;
 - withheld: not sent, `why` naming the check that failed; a moved head or a changed fingerprint withholds every run left.
+  A run whose earlier POST never settled reads uncertain instead.
 A run approved or no longer held is not sent again, nor one whose POST was sent and never settled (uncertain, or a run
-that died in it), which is only read again. A new run or attempt needs a new inspection and assessment.
+that died in it), which is only read again, whatever a later approve withheld. A new run or attempt needs a new
+inspection and assessment.
 
-The receipts, ci-approval.jsonl beside the inspection, are appended, never rewritten: each approve's grant and
-assessment, each run's send intent, stored before its POST, and its outcome. stdout ends with one JSON line; exit 0 when
-inspect read or approve left every run approved, 1 when approve left any otherwise, 2 with {"error"} when nothing was
-sent.
+The receipts, ci-approval.jsonl beside the inspection, are appended, never rewritten: each approve's grant, assessment
+and refusal, then each run's send intent, stored before its POST, and its outcome, a settled run's included. stdout
+ends with one JSON line; exit 0 when inspect read or approve left every run approved, 1 when approve left any otherwise
+or refused, 2 with {"error"} when it recorded and sent nothing: inspect's refusals, and approve's without a valid grant
+or an assessment of this PR and head.
 """
 
 import json
@@ -190,13 +196,19 @@ def check_grant(grant, repo, pr, head):
         raise Unusable("the grant's restrictions must be a list of the human's words, empty when none")
 
 
-def check_assessment(got, insp, repo, pr, head):
+def check_subject(got, repo, pr, head):
     if not isinstance(got, dict):
         raise Unusable('the assessment is not a JSON object')
-    if got.get('verdict') != 'safe':
-        raise Unusable(f"the assessment's verdict is {got.get('verdict')!r}, not 'safe': nothing is approved")
     if (got.get('repo'), got.get('pr'), got.get('head')) != (repo, pr, head):
         raise Unusable(f"the assessment is for {got.get('repo')}#{got.get('pr')} at {got.get('head')}, not {repo}#{pr} at {head}")
+
+
+def check_assessment(got, insp):
+    reasons = got.get('reasons')
+    if not isinstance(reasons, list) or not reasons or not all(isinstance(r, str) and r.strip() for r in reasons):
+        raise Unusable('the assessment gives no reasons for its verdict')
+    if got.get('verdict') != 'safe':
+        raise Unusable(f"the assessment's verdict is {got.get('verdict')!r}, not 'safe': {'; '.join(reasons)}")
     if got.get('inspection') != insp['digest']:
         raise Unusable(f"the assessment judged inspection {got.get('inspection')}, not the current {insp['digest']}: assess again")
     runs = got.get('runs')
@@ -204,9 +216,6 @@ def check_assessment(got, insp, repo, pr, head):
     if not isinstance(runs, list) or not all(isinstance(r, dict) for r in runs) or sorted(map(key, runs)) != sorted(map(key, insp['runs'])):
         raise Unusable(f"the assessment covers runs {json.dumps(runs)}, the inspection holds "
                        f"{json.dumps([[r['id'], r['attempt']] for r in insp['runs']])}: assess again")
-    reasons = got.get('reasons')
-    if not isinstance(reasons, list) or not reasons or not all(isinstance(r, str) and r.strip() for r in reasons):
-        raise Unusable('the assessment gives no reasons for its verdict')
     sources = got.get('sources', [])
     if not isinstance(sources, list) or not all(isinstance(s, str) for s in sources):
         raise Unusable('the assessment sources must be a list of OWNER/REPO@REF')
@@ -225,7 +234,8 @@ def append(path, record):
 
 
 def last_states(path):
-    """{(run id, attempt): its last receipt, `sent` for a send intent or the outcome}."""
+    """{(run id, attempt): its last send intent (`sent`) or outcome but `withheld`, which sent nothing and so leaves
+    an earlier send unsettled as it was}."""
     states = {}
     try:
         lines = path.read_text(encoding='utf-8').splitlines()
@@ -236,7 +246,7 @@ def last_states(path):
             r = json.loads(line)
         except ValueError:
             raise Unusable(f'receipts {path} line {n} unreadable: settle it by hand')
-        if r.get('kind') in ('send', 'outcome'):
+        if r.get('kind') == 'send' or r.get('kind') == 'outcome' and r['outcome'] != 'withheld':
             states[(r['run'], r['attempt'])] = 'sent' if r['kind'] == 'send' else r['outcome']
     return states
 
@@ -287,39 +297,49 @@ def approve_run(repo, pr, head, row, prior, insp, receipts):
     return (*send(repo, row, head, receipts), True, False)
 
 
+def check_current(repo, pr, head, insp):
+    info, why = pr_now(repo, pr, head)
+    if why:
+        raise Unusable(f'{why}: the assessment judged {head}')
+    moved = moved_fingerprints(repo, info, insp)
+    if moved:
+        raise Unusable(f"{'; '.join(moved)}: inspect and assess again")
+    inspected = {(r['id'], r['attempt']) for r in insp['runs']}
+    new = [f"{r['id']} attempt {r['attempt']}" for r in held_runs(repo, head) if (r['id'], r['attempt']) not in inspected]
+    if new:
+        raise Unusable(f"held runs the inspection does not hold: {', '.join(new)}: inspect and assess again")
+    for r in insp['runs']:
+        other = api(f"repos/{repo}/actions/runs/{r['id']}").get('head_sha')
+        if other != head:
+            raise Unusable(f"run {r['id']} belongs to head {other}, not {head}")
+
+
 def approve(a, repo):
     head = a.expected_head
-    insp = read_json(inspection_path(repo, a.pr, head), 'inspection (run inspect first)')
     grant, assessment = read_json(a.grant, 'grant'), read_json(a.assessment, 'assessment')
     check_grant(grant, repo, a.pr, head)
-    check_assessment(assessment, insp, repo, a.pr, head)
+    check_subject(assessment, repo, a.pr, head)
     receipts = receipts_path(repo, a.pr)
     with locked(receipts):
-        info, why = pr_now(repo, a.pr, head)
-        if why:
-            raise Unusable(f'{why}: the assessment judged {head}')
-        moved = moved_fingerprints(repo, info, insp)
-        if moved:
-            raise Unusable(f"{'; '.join(moved)}: inspect and assess again")
-        inspected = {(r['id'], r['attempt']) for r in insp['runs']}
-        new = [f"{r['id']} attempt {r['attempt']}" for r in held_runs(repo, head) if (r['id'], r['attempt']) not in inspected]
-        if new:
-            raise Unusable(f"held runs the inspection does not hold: {', '.join(new)}: inspect and assess again")
-        for r in insp['runs']:
-            other = api(f"repos/{repo}/actions/runs/{r['id']}").get('head_sha')
-            if other != head:
-                raise Unusable(f"run {r['id']} belongs to head {other}, not {head}")
+        insp, refused = None, None
+        try:
+            insp = read_json(inspection_path(repo, a.pr, head), 'inspection (run inspect first)')
+            if a.withhold is not None:
+                raise Unusable(f'the launcher withheld it: {a.withhold}')
+            check_assessment(assessment, insp)
+            check_current(repo, a.pr, head, insp)
+        except Unusable as e:
+            refused = str(e)
         prior = last_states(receipts)
-        append(receipts, {'kind': 'approve', 'at': now(), 'head': head, 'inspection': insp['digest'], 'grant': grant,
-                          'assessment': assessment})
-        rows, stop = [], None
-        for r in insp['runs']:
+        append(receipts, {'kind': 'approve', 'at': now(), 'head': head, 'inspection': insp and insp.get('digest'),
+                          'grant': grant, 'assessment': assessment, **({'refused': refused} if refused else {})})
+        rows, stop = [], refused
+        for r in (insp or {}).get('runs', []):
             key = (r['id'], r['attempt'])
             row = {'id': r['id'], 'attempt': r['attempt'], 'name': r['name']}
             if prior.get(key) in SETTLED:
-                rows.append({**row, 'outcome': prior[key], 'sent': False, 'why': 'settled by an earlier approve'})
-                continue
-            if stop:
+                outcome, why, sent = prior[key], 'settled by an earlier approve', False
+            elif stop:
                 outcome, why, sent = 'withheld', stop, False
             else:
                 try:
@@ -328,11 +348,14 @@ def approve(a, repo):
                     # Only the reads before its POST raise: once a run may be approved, no error may end the approve unrecorded.
                     outcome, why, sent, halt = 'withheld', f'a check before its POST could not read: {e}', False, True
                 stop = why if halt else None
+            if outcome == 'withheld' and prior.get(key) in UNSETTLED:
+                outcome, why = 'uncertain', f'an earlier POST was sent and never settled: not sent again; withheld: {why}'
             append(receipts, {'kind': 'outcome', 'at': now(), 'run': r['id'], 'attempt': r['attempt'], 'outcome': outcome,
                               'sent': sent, 'why': why})
             rows.append({**row, 'outcome': outcome, 'sent': sent, **({'why': why} if why else {})})
-    return {'status': 'approved' if all(r['outcome'] == 'approved' for r in rows) else 'incomplete', 'repo': repo, 'pr': a.pr,
-            'head': head, 'runs': rows, 'receipts': receipts.as_posix()}
+    done = not refused and all(r['outcome'] == 'approved' for r in rows)
+    return {'status': 'approved' if done else 'incomplete', 'repo': repo, 'pr': a.pr, 'head': head, 'runs': rows,
+            'receipts': receipts.as_posix(), **({'refused': refused} if refused else {})}
 
 
 def collect(argv):
@@ -344,16 +367,19 @@ def collect(argv):
     p.add_argument('--source', action='append', default=[])
     p.add_argument('--assessment')
     p.add_argument('--grant')
+    p.add_argument('--withhold')
     a = p.parse_args(argv)
     if not FULL_SHA.match(a.expected_head):
         raise Unusable(f'--expected-head must be a full SHA, not {a.expected_head!r}')
-    if a.command == 'inspect' and (a.assessment or a.grant):
-        raise Unusable('--assessment and --grant are for approve')
+    if a.command == 'inspect' and (a.assessment or a.grant or a.withhold is not None):
+        raise Unusable('--assessment, --grant and --withhold are for approve')
     if a.command == 'approve':
         if a.source:
             raise Unusable('--source is for inspect: the assessment names the sources it relied on')
         if not a.assessment or not a.grant:
             raise Unusable("approve needs both --assessment (the unit's verdict) and --grant (the human's words)")
+        if a.withhold is not None and not a.withhold.strip():
+            raise Unusable('--withhold needs the reason')
     repo = repo_of(a.repo)
     return inspect(a, repo) if a.command == 'inspect' else approve(a, repo)
 

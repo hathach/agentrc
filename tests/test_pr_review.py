@@ -4366,11 +4366,21 @@ class CiApproval(Case):
                                         'pr': PR, 'head': self.head, 'restrictions': []}))
         return paths
 
-    def approve(self, paths):
-        return self.ci('approve', '--expected-head', self.head, '--assessment', str(paths[0]), '--grant', str(paths[1]))
+    def approve(self, paths, *extra):
+        return self.ci('approve', '--expected-head', self.head, '--assessment', str(paths[0]), '--grant', str(paths[1]), *extra)
 
     def outcomes(self, got):
         return [(r['id'], r['outcome'], r['sent']) for r in got['runs']]
+
+    def assertRefused(self, got, want):
+        self.assertEqual(got['status'], 'incomplete')
+        self.assertRegex(got['refused'], want)
+        self.assertEqual([(r['outcome'], r['sent'], r['why']) for r in got['runs']], [('withheld', False, got['refused'])] * len(got['runs']))
+        records = [json.loads(line) for line in Path(got['receipts']).read_text().splitlines()]
+        last = max(i for i, r in enumerate(records) if r['kind'] == 'approve')
+        self.assertEqual(records[last]['refused'], got['refused'], 'the receipts carry the refusal for the report')
+        self.assertEqual([(r['run'], r['outcome'], r['why']) for r in records[last + 1:]],
+                         [(r['id'], 'withheld', got['refused']) for r in got['runs']])
 
     def test_a_safe_assessment_and_the_grant_approve_each_held_run_once(self):
         insp = self.inspect()
@@ -4398,8 +4408,7 @@ class CiApproval(Case):
         got = self.inspect()
         self.assertEqual((got['status'], got['held']), ('none', []))
         self.assertFalse(ci_approval.inspection_path(REPO, PR, self.head).exists())
-        with self.assertRaisesRegex(facts.Unusable, r'no inspection \(run inspect first\)'):
-            self.approve(self.inputs({'digest': 'x', 'held': []}))
+        self.assertRefused(self.approve(self.inputs({'digest': 'x', 'held': []})), r'no inspection \(run inspect first\)')
 
     def test_a_change_under_dot_github_refuses(self):
         self.commit('.github/workflows/build.yml', 'on: pull_request\n', 'ci')
@@ -4443,18 +4452,29 @@ class CiApproval(Case):
             ('no words', {'grant': {**words, 'words': ' '}}, 'holds no words'),
             ('another head', {'grant': {**words, 'head': 'f' * 40}}, 'the grant is for'),
             ('no restrictions field', {'grant': {k: v for k, v in words.items() if k != 'restrictions'}}, 'restrictions'),
-            ('withheld', {'verdict': 'withhold'}, "verdict is 'withhold', not 'safe'"),
-            ('no verdict', {'verdict': None}, "not 'safe'"),
-            ('no reasons', {'reasons': []}, 'no reasons'),
-            ('one run of two', {'runs': [{'id': A, 'attempt': 1}]}, 'covers runs'),
-            ('another attempt', {'runs': [{'id': A, 'attempt': 2}, {'id': B, 'attempt': 1}]}, 'covers runs'),
+            ('an assessment of another PR', {'pr': PR + 1}, 'the assessment is for'),
         ):
             with self.subTest(what), self.assertRaisesRegex(facts.Unusable, want):
                 self.approve(self.inputs(insp, **over))
         with self.assertRaisesRegex(facts.Unusable, 'no assessment at'):
             self.approve((self.tmp / 'none.json', grant))
+        with self.assertRaisesRegex(facts.Unusable, '--withhold needs the reason'):
+            self.approve((assessment, grant), '--withhold', ' ')
+        with self.assertRaisesRegex(facts.Unusable, 'are for approve'):
+            self.inspect('--withhold', 'x')
+        self.assertFalse(ci_approval.receipts_path(REPO, PR).exists(), 'no valid grant or assessment: nothing to record')
+        for what, over, want in (
+            ('withheld', {'verdict': 'withhold'}, "verdict is 'withhold', not 'safe': every held job runs on ubuntu-latest"),
+            ('no verdict', {'verdict': None}, "not 'safe'"),
+            ('no reasons', {'reasons': []}, 'no reasons'),
+            ('one run of two', {'runs': [{'id': A, 'attempt': 1}]}, 'covers runs'),
+            ('another attempt', {'runs': [{'id': A, 'attempt': 2}, {'id': B, 'attempt': 1}]}, 'covers runs'),
+        ):
+            with self.subTest(what):
+                self.assertRefused(self.approve(self.inputs(insp, **over)), want)
+        self.assertRefused(self.approve(self.inputs(insp), '--withhold', 'a restriction rules out build'),
+                           'the launcher withheld it: a restriction rules out build')
         self.assertEqual(self.gh.approves, [])
-        self.assertFalse(ci_approval.receipts_path(REPO, PR).exists(), 'a refusal records nothing')
 
     def test_a_stale_assessment_refuses(self):
         insp = self.inspect()
@@ -4470,25 +4490,27 @@ class CiApproval(Case):
             with self.subTest(what):
                 saved = copy.deepcopy(self.gh.__dict__)
                 change()
-                with self.assertRaisesRegex(facts.Unusable, want):
-                    self.approve(paths)
+                self.assertRefused(self.approve(paths), want)
                 self.gh.__dict__.update(saved)
         self.assertEqual(self.gh.approves, [])
 
     def test_a_source_the_assessment_relied_on_must_be_fingerprinted_and_unchanged(self):
         self.gh.sources['hathach/agentrc@v1'] = 'a' * 40
+        self.gh.sources[f'{REPO}@release'] = 'c' * 40
         insp = self.inspect()
-        with self.assertRaisesRegex(facts.Unusable, 'did not fingerprint: inspect again with --source hathach/agentrc@v1'):
-            self.approve(self.inputs(insp, sources=['hathach/agentrc@v1']))
-        again = self.inspect('--source', 'hathach/agentrc@v1')
+        self.assertRefused(self.approve(self.inputs(insp, sources=['hathach/agentrc@v1'])),
+                           'did not fingerprint: inspect again with --source hathach/agentrc@v1')
+        again = self.inspect('--source', 'hathach/agentrc@v1', '--source', f'{REPO}@release')
         self.assertNotEqual(again['digest'], insp['digest'])
-        with self.assertRaisesRegex(facts.Unusable, 'judged inspection'):
-            self.approve(self.inputs(insp))
-        paths = self.inputs(again, sources=['hathach/agentrc@v1'])
-        self.gh.sources['hathach/agentrc@v1'] = 'b' * 40
-        with self.assertRaisesRegex(facts.Unusable, 'sources .* now reads'):
-            self.approve(paths)
-        self.gh.sources['hathach/agentrc@v1'] = 'a' * 40
+        self.assertEqual(again['fingerprints']['sources'][1], {'source': f'{REPO}@release', 'sha': 'c' * 40},
+                         "a source pinned at its own ref in this repository is fingerprinted too")
+        self.assertRefused(self.approve(self.inputs(insp)), 'judged inspection')
+        paths = self.inputs(again, sources=['hathach/agentrc@v1', f'{REPO}@release'])
+        for source in ('hathach/agentrc@v1', f'{REPO}@release'):
+            with self.subTest(source):
+                self.gh.sources[source] = 'b' * 40
+                self.assertRefused(self.approve(paths), 'sources .* now reads')
+                self.gh.sources[source] = 'c' * 40 if source.startswith(REPO) else 'a' * 40
         self.assertEqual(self.approve(paths)['status'], 'approved')
 
     def test_the_head_moving_between_two_posts_withholds_the_rest(self):
@@ -4533,6 +4555,42 @@ class CiApproval(Case):
         self.assertEqual((third['status'], self.outcomes(third)), ('incomplete', [(A, 'no-longer-held', False), (B, 'no-longer-held', False)]))
         self.assertEqual(self.gh.approves, [A, B])
 
+    def test_a_withheld_run_after_an_unsettled_post_is_never_sent_again(self):
+        paths = self.inputs(self.inspect())
+        self.gh.approve_fails = {A: 'lost'}
+        self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'uncertain', True), (B, 'approved', True)])
+        real = ci_approval.run_now
+
+        def unreadable(repo, row, head):
+            if row['id'] == A:
+                raise facts.Unusable('temporary read failure')
+            return real(repo, row, head)
+        with mock.patch.object(ci_approval, 'run_now', unreadable):
+            got = self.approve(paths)
+        self.assertEqual(self.outcomes(got), [(A, 'uncertain', False), (B, 'approved', False)])
+        self.assertRegex(got['runs'][0]['why'], 'never settled: not sent again; withheld: .*temporary read failure')
+        self.gh.approve_fails = {}
+        self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'uncertain', False), (B, 'approved', False)])
+        self.assertEqual(self.gh.approves, [A, B])
+
+    def test_a_post_cut_by_a_crash_stays_unsettled_through_a_refused_approve(self):
+        paths = self.inputs(self.inspect())
+        self.gh.approve_fails = {A: 'lost'}
+
+        def crash(rid):
+            raise KeyboardInterrupt
+        self.gh.on_approve = crash
+        with self.assertRaises(KeyboardInterrupt):
+            self.approve(paths)
+        self.gh.on_approve, self.gh.approve_fails = None, {}
+        got = self.approve(paths, '--withhold', 'no hardware conflicts with approve-ci')
+        self.assertEqual(self.outcomes(got), [(A, 'uncertain', False), (B, 'withheld', False)])
+        receipts = Path(got['receipts'])
+        ci_approval.append(receipts, {'kind': 'outcome', 'run': A, 'attempt': 1, 'outcome': 'withheld', 'sent': False})
+        self.assertEqual(ci_approval.last_states(receipts)[(A, 1)], 'uncertain', 'a withheld run sent nothing: it settles no send')
+        self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'uncertain', False), (B, 'approved', True)])
+        self.assertEqual(self.gh.approves, [A, B])
+
     def test_receipts_are_appended_across_attempts(self):
         insp = self.inspect()
         paths = self.inputs(insp)
@@ -4544,7 +4602,9 @@ class CiApproval(Case):
         records = [json.loads(line) for line in text.splitlines()]
         self.assertEqual([(r['kind'], r.get('run'), r.get('outcome')) for r in records], [
             ('approve', None, None), ('send', A, None), ('outcome', A, 'failed'), ('send', B, None), ('outcome', B, 'approved'),
-            ('approve', None, None), ('send', A, None), ('outcome', A, 'approved')])
+            ('approve', None, None), ('send', A, None), ('outcome', A, 'approved'), ('outcome', B, 'approved')])
+        self.assertEqual((records[-1]['sent'], records[-1]['why']), (False, 'settled by an earlier approve'),
+                         'each approve records every run, so its record and the outcomes after it are the whole report')
         grant = json.loads(paths[1].read_text())
         for r in (records[0], records[5]):
             self.assertEqual((r['grant'], r['assessment']['verdict'], r['inspection']), (grant, 'safe', insp['digest']))

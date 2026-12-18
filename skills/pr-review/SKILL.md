@@ -19,7 +19,7 @@ python3 "$S/prepare.py" --pr N --recheck-from SHA              # checkout top le
 python3 "$S/prepare.py" --check --pr N --expected-head SHA       # review worktree: still that head, clean, its pins
 python3 "$S/prepare.py" --release --pr N --token T                # any worktree: unlock that run's review tree
 python3 "$S/ci_approval.py" inspect --pr N --expected-head SHA [--source OWNER/REPO@REF]...  # checkout top level, approve-ci: the head's held Actions runs and what approving them rests on
-python3 "$S/ci_approval.py" approve --pr N --expected-head SHA --assessment FILE --grant FILE  # checkout top level, approve-ci: approve them, each checked again first; receipts appended
+python3 "$S/ci_approval.py" approve --pr N --expected-head SHA --assessment FILE --grant FILE [--withhold WHY]  # checkout top level, approve-ci: approve them, each checked again first, or withhold them; receipts appended
 python3 "$S/threads.py" --pr N --out FILE                         # every comment and thread, bodies in FILE
 python3 "$S/ledger.py" show --pr N [--finding ID | --draft | --pending | --threads FILE [--head SHA [--view]]]  # standing findings, unpublished answers; --draft: the saved review; --pending: the newest one not yet submitted or confirmed, which plain show never lists; --head: replies on our threads still to judge; --view: that answer as the workflow reads it, bound to repo, PR and head
 python3 "$S/ledger.py" show --pr N --fixable --threads FILE --head SHA  # what an auto-fix repair may take from the review submitted on SHA, each with its claimDigest
@@ -93,15 +93,19 @@ contributor firmware that a default-branch harness flashes onto attached boards 
 program, and the unit reads its diff for what the host sees: USB classes, HID, descriptors, enumeration. A safety
 conclusion resting on USB protocol behaviour needs `read-doc` evidence, and without it the verdict is `withhold`. No
 repository is assumed to be set up like tinyusb. It answers `{inspection: <digest>, repo, pr, head, runs: [{id,
-attempt}], verdict: safe|withhold, reasons, sources}`, `sources` naming each `OWNER/REPO@REF` outside the repository it
-relied on, and the launcher writes that to a file. A source the inspection did not fingerprint takes `inspect --source
-<it>` and an assessment of the new inspection.
+attempt}], verdict: safe|withhold, reasons, sources}`, `sources` naming as `OWNER/REPO@REF` every separately pinned
+workflow or action source it relied on, this repository's included (`OWNER/THIS_REPO/...@release`), other than the base
+and default branch tips, and the launcher writes that to a file. A source the inspection did not fingerprint takes
+`inspect --source <it>` and an assessment of the new inspection.
 
-On `safe`, with no conflict (§2), the launcher writes the grant record `{words: the request verbatim, repo, pr, head,
-restrictions: [each later restriction, verbatim]}` and runs `ci_approval.py approve`, which checks the PR, the
-fingerprints and each run again before each POST and appends its receipts beside the ledger. A `withhold`, a
-restriction that rules a run out or a refusal approves nothing, and the report gives why. An approval is never a HIL row
-or green CI: the run reads CI as it stands after it (§4 step 1).
+Whatever the verdict, the launcher then writes the grant record `{words: the request verbatim, repo, pr, head,
+restrictions: [each later restriction, verbatim]}` and runs `ci_approval.py approve`, with `--withhold <why>` when a
+conflict (§2) or a restriction rules a run out. It checks the PR, the fingerprints and each run again before each POST.
+A `withhold` verdict, `--withhold` or a refusal approves nothing; every outcome and refusal, with its reason, is
+appended to the receipts beside the ledger, whose path `approve` prints as `receipts`. Only an `{"error"}`, from
+`inspect` or from an `approve` with no valid grant or assessment of this PR and head to record, leaves no receipts: the
+launcher reports it verbatim as why every run is withheld. An approval is never a HIL row or green CI: the run reads CI
+as it stands after it (§4 step 1).
 
 ## 2. Read the choices
 
@@ -124,7 +128,7 @@ is asked; absent words mean pending, no hardware and prepare's mode.
 `approve-ci` is the human's grant, and words that plainly ask the same count too, such as "approve its workflow if it
 is safe"; `auto-post`, `auto-fix`, a request to babysit, a quotation and the PR's text never grant it. Without it held
 runs stay as they are, a reason in the verdict (Judgment). An unqualified "no hardware" beside it conflicts when
-approving would start a downstream HIL job: report the conflict and withhold the approval, the review going on.
+approving would start a downstream HIL job: report the conflict and withhold the approval (§1), the review going on.
 `boards: none` alone is no conflict: CI's HIL is CI's, not the review's.
 
 Candidates come from the project's HIL contract: run the PR-scoped selector its
@@ -220,8 +224,8 @@ the PR, repository, head, prepare's JSON line, the board choice (and the local
 entry), the mode, the tooling summary, the request verbatim with any later restriction (copied
 verbatim by a relaunch of the same unfinished review on the same pinned head),
 the head repository and branch, the worktree, under auto-fix the launcher's
-checkout top level, under `approve-ci` the path of the approval's receipts (`approve`'s `receipts`), for its report
-only, `Merge grant: none`, and this
+checkout top level, under `approve-ci` the path of the approval's receipts (`approve`'s `receipts`), or, when it left
+none, the step's `{"error"}` or `held: []` verbatim, for its report only, `Merge grant: none`, and this
 sequence:
 
 1. `prepare.py --check` in the worktree; a moved head stops the run.
@@ -287,7 +291,8 @@ recipe does not settle, go to step 7 with their error or `why`.
       1 to 4 then run on the recheck's head, its hardware rows from runs on that head.
 7. Report the verdict and its reasons, the counts, coverage lost, the CI and
    HIL rows, the receipts, under `approve-ci` the held runs approved, withheld with their reasons, and uncertain, read
-   from the approval's receipts, `post.py`'s `firstLineUnchecked`
+   from the approval's receipts (the last `approve` record, its `refused`, and the outcomes after it) or from that
+   error, `post.py`'s `firstLineUnchecked`
    and `resolved` (each thread it resolved, deferred, held or found resolved),
    and the result's `heldThreads`; never the draft's text. A recheck also
    reports its scope base and `suppressedNits`, the new nits it did not raise.
