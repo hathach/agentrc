@@ -505,16 +505,24 @@ recovery stay the contract's. Linux only.
   another `end`) still holds the receipt's lock, the process is not the
   receipt's, no pidfd is available, init failed or is unproven (that board
   needs a separately reviewed recovery), or the last command sent is not known
-  to have run. A server whose owner left before init (init never sent, nothing
-  submitted) gets `shutdown` alone, once it proves no command ran. An
+  to have run. The server runs init itself at startup (receipt `startupInit:
+  true`), so `end`'s own connection may reset it. A receipt still at init `sent`
+  with nothing submitted (its owner gone before the startup init answered) is
+  proven first: the token answered, no command ran and the startup log shows
+  no failed event hook; init ok is recorded before `reset run` is sent. An
   initialised FTDI session whose adapter is proven disconnected (every usbfs
-  file the server holds polls POLLHUP: `adapter_gone`) gets `shutdown` alone
-  too, the target left as the session left it (`targetReset: false`); the
-  session itself does the same after a failed `reset run`. Any other
-  initialised orphan gets `reset run`, which openocd refuses before 'init' on
-  `end`'s own connection, so it fails with the receipt open: a server that may
-  still reach its target is never shut down without the reviewed reset, and
-  that board needs a separately reviewed recovery. Exit 0 closes the receipt
+  file the server holds polls POLLHUP: `adapter_gone`) gets `shutdown` alone,
+  the target left as the session left it (`targetReset: false`); the session
+  itself does the same after a failed `reset run`. A receipt from before
+  startup init (started `noinit`, no `startupInit`) keeps its old end: a server
+  whose owner left before init (init never sent, nothing submitted) gets
+  `shutdown` alone, once it proves no command ran, as does an FTDI one whose
+  adapter is proven gone; any other initialised one gets `reset run`, which
+  openocd refuses before 'init' on `end`'s own connection, so it fails with the
+  receipt open: a server that may still reach its target is never shut down
+  without the reviewed reset, and that board needs a separately reviewed
+  recovery. A receipt whose `startupInit` contradicts its argv is refused.
+  Exit 0 closes the receipt
   with the results and keeps it, and a rerun on it exits 0 again; either
   withdraws its entry from the probe's pending
   record (`withdrawn`, with `withdrawError` when it could not: a receipt from

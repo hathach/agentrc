@@ -24,33 +24,45 @@ since it may hold the board's serial, unless it has no serial at all and a produ
 is not the USJ's (USJ_PRODUCT): an app on Espressif's default ids, which no serial compare can
 match. openocd-esp32 source citations are at tag v0.12.0-esp32-20260703.
 
-Session: one openocd server per operation, started with `noinit` in its own session (the
-terminal's SIGINT never reaches it) and driven over a Tcl port that must first answer this
-session's token (target-debug's esp_session.py Tcl). A command fails when it answers an error
-or when its own log lines show a target event hook that failed (`Execution of event <name>
-failed:`, such as reset-assert-post during a reset): target_handle_event logs the hook's
-error and does not propagate it (target.c), so the command still answers success. Its pid,
-start time, argv, port, token and log are written to <dir>/receipt.json, in esp_session.py's
-receipt format, before an interrupt can be acted on. It is never signalled or killed. The
-reviewed end is `reset run`, then `shutdown` and its exit confirmed within CLEANUP_TIMEOUT;
-it follows success and a command that failed and returned. An init that failed, a command
-still outstanding (timed out, interrupted, its connection lost or answered by a foreign
-server) or a reset run that failed gets no reset and no shutdown: the operation's cleanup is
-`pending` and its receipt names the server left running, for the caller's cleanup log. The one
-exception is an initialised FTDI session whose reset run failed and returned while its adapter is
-proven disconnected (adapter_gone): nothing it sends can reach the target, so it gets `shutdown`
-alone and its confirmed exit, the receipt closes with `targetReset: false`, and the operation
-still fails (a lost adapter otherwise leaves the server re-examining a dead handle for good). A
-server that exited on its own leaves cleanup `unknown` (`done` when it exited before init was
-asked, so no adapter was opened). There is no bare init/shutdown: examining a running app
-built with the end-of-stack watchpoint panics it, and only the reset run brings it back.
+Session: one openocd server per operation, started in its own session (the terminal's SIGINT
+never reaches it) and driven over a Tcl port that must first answer this session's token
+(target-debug's esp_session.py Tcl). It starts without `noinit`: openocd runs init on its main
+command context after the Tcl port listens and before it serves any connection, and exits when
+that init fails (openocd.c:301-313). Every connection copies the main context (server.c:68), so
+each one, `end`'s included, may `reset`; with `noinit`, init set only its own connection's
+context to EXEC (openocd.c:140,164) and any other was refused `reset` (command.c:400-420). The
+token's answer, the first, thus proves the startup init returned; init's outcome is then its
+log from the start (_startup_evidence), failed by a failed event hook or an unreadable log, as
+a command's is. A server that exits first leaves init `failed` only when its log shows an
+error. A command fails when it answers an error or when its own log lines show a target event
+hook that failed (`Execution of event <name> failed:`, such as reset-assert-post during a
+reset): target_handle_event logs the hook's error and does not propagate it (target.c), so the
+command still answers success. Its pid, start time, argv, port, token and log are written to
+<dir>/receipt.json, in esp_session.py's receipt format, before an interrupt can be acted on. It
+is never signalled or killed. The reviewed end is `reset run`, then `shutdown` and its exit
+confirmed within CLEANUP_TIMEOUT; it follows success and a command that failed and returned. An
+init that failed, a command still outstanding (timed out, interrupted, its connection lost or
+answered by a foreign server) or a reset run that failed gets no reset and no shutdown: the
+operation's cleanup is `pending` and its receipt names the server left running, for the
+caller's cleanup log. The one exception is an initialised FTDI session whose reset run failed
+and returned while its adapter is proven disconnected (adapter_gone): nothing it sends can
+reach the target, so it gets `shutdown` alone and its confirmed exit, the receipt closes with
+`targetReset: false`, and the operation still fails (a lost adapter otherwise leaves the server
+re-examining a dead handle for good). A server that exited on its own leaves cleanup `unknown`,
+even before its first answer and with an empty log: init starts with the process. There is no
+bare init/shutdown: examining a running app built with the end-of-stack watchpoint panics it,
+and only the reset run brings it back.
 
 The session holds an exclusive flock on <dir>/receipt.json.lock, a file never replaced, from
 before the spawn until its operation is built; the openocd child never inherits it. The
-receipt is replaced atomically and also records `init` (sent, ok, failed) and `submitted`,
-the sequence number of the last command sent, persisted before it is sent; every command sets
-the server's Tcl global `hil_done` to its number once it has run. `end` (below) ends a pending
-session from its receipt:
+receipt is replaced atomically and also records `startupInit: true`, `init` (`sent` from the
+spawn, then ok or failed) and `submitted`, the sequence number of the last command sent,
+persisted before it is sent; every command sets the server's Tcl global `hil_done` to its number
+once it has run. A receipt from before startup init (no `startupInit`, `noinit` in its argv) is
+still ended as it was: shutdown alone before init or once its FTDI adapter is proven gone,
+else a reset run, which its server refuses on `end`'s connection. `end` (below) ends a
+pending session from its receipt; a startup-init receipt still at init `sent`, with nothing
+submitted, is proven by `end` as the session proves it, then persisted ok before its reset run:
 
   hil_openocd_esp.py end --receipt <dir>/receipt.json [--timeout S]
 """
@@ -702,13 +714,14 @@ def server_argv(tool: dict, cfgs: list, location: str, serial: str, *, tcl_port:
                 log: str) -> list:
     """The one place the configuration order is decided: ports and the session token, then the
     route with `adapter usb location` and `adapter serial` after the interface cfg (inside a
-    board cfg, or before the target cfg) and `noinit`, so init runs only when asked over Tcl.
-    Each cfg is named by its path in the verified scripts, never relative to a cwd."""
+    board cfg, or before the target cfg). No `noinit`: openocd runs init itself at startup
+    (module docstring). Each cfg is named by its path in the verified scripts, never relative
+    to a cwd."""
     selectors = ['-c', f'adapter usb location {location}', '-c', f'adapter serial {serial}']
     files = [os.path.join(tool['scripts'], cfg) for cfg in cfgs]
     route = ['-f', files[0], *selectors] + [x for f in files[1:] for x in ('-f', f)]
     return [tool['exe'], '-s', tool['scripts'], '-c', 'gdb port disabled', '-c', 'telnet port disabled',
-            '-c', f'tcl port {tcl_port}', '-c', f'set ESPS_SESSION {token}', *route, '-c', 'noinit', '-l', log]
+            '-c', f'tcl port {tcl_port}', '-c', f'set ESPS_SESSION {token}', *route, '-l', log]
 
 
 class _Stop(Exception):
@@ -747,6 +760,23 @@ def _log_since(log, mark) -> tuple:
     except OSError as e:
         return [], [f'its log could not be read, so a failed event hook is not ruled out ({e})']
     return lines, _event_failures(lines)
+
+
+def _startup_evidence(log) -> tuple:
+    """(lines, events) of the startup init, read once the server gave its first authenticated
+    answer: the log from its start, judged as _log_since judges a command's. An `Error` line
+    alone only explains a failure: an init that returned to answer is not failed by it."""
+    return _log_since(log, 0)
+
+
+def _startup_init(rec) -> bool | None:
+    """Whether a receipt's server ran init at startup (`startupInit` true and no `noinit` in its
+    process-verified argv) or was started `noinit` (no marker, or false, and `noinit` in the argv);
+    None when the two disagree or either is malformed."""
+    marker, argv = rec.get('startupInit', False), rec['argv']
+    if type(marker) is not bool or not isinstance(argv, list):
+        return None
+    return marker if marker != ('noinit' in argv) else None
 
 
 def _lock(receipt):
@@ -892,7 +922,8 @@ class Session:
                 self.rec = {'pid': self.proc.pid, 'startTime': esp_session.start_time(self.proc.pid),
                             'argv': self.argv, 'ports': [None, None, self.tcl.port], 'token': self.tcl.token,
                             'log': self.log, 'closed': False, 'startedAt': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
-                            'tool': 'hil_openocd_esp', 'init': None, 'submitted': 0, 'serial': self.serial}
+                            'tool': 'hil_openocd_esp', 'init': 'sent', 'submitted': 0, 'startupInit': True,
+                            'serial': self.serial}
                 esp_session.write_receipt(self.receipt, self.rec)
                 self.receipt_written = True
             except BaseException:
@@ -919,17 +950,38 @@ class Session:
         except esp_session.ToolError as e:
             raise _Stop(str(e), timed_out=self.proc.poll() is None) from None
 
-    @property
-    def init_sent(self):
-        return self.rec is not None and self.rec['init'] is not None
+    def startup_init(self) -> tuple:
+        """(ok, reason) of the init openocd ran at startup, judged as ask judges a command: the token
+        check is the first answer, which the server gives only from server_loop, once that init
+        returned (openocd.c:301-313), and _startup_evidence is its log. _Stop when no answer came; a
+        server that exited first leaves init `failed` only when its log shows an error."""
+        step, error = {'cmd': 'init', 'outcome': 'outstanding'}, None
+        self.steps.append(step)
+        self.tcl.deadline = self.deadline
+        try:
+            self.tcl(DONE_QUERY)        # any command: the token check before it is the first answer
+        except TimeoutError:
+            raise _Stop('init still outstanding after the timeout', timed_out=True) from None
+        except (OSError, esp_session.ToolError) as e:
+            esp_session.wait_exit(self.proc.pid, self.proc, 1)    # a failed startup init exits the server
+            error = e
+        finally:
+            step['log'], events = _startup_evidence(self.log)    # never raises over an interrupt
+        if error is not None:
+            if self.proc.poll() is not None and any(ln.startswith('Error') for ln in step['log']):
+                self.rec['init'] = 'failed'     # the closing receipt records it
+            raise _Stop(f'init: {error}')
+        ok = not events
+        step.update(answer='', outcome='ok' if ok else 'error', **({'events': events} if events else {}))
+        self.rec['init'] = 'ok' if ok else 'failed'
+        esp_session.write_receipt(self.receipt, self.rec)
+        return ok, '; '.join(events)
 
     def ask(self, cmd) -> tuple:
         """(ok, answer) of one command, failed on an error answer, an event failure in its log lines
         or a log it could not read (`events`); _Stop when it is left outstanding or was never sent."""
         if self.deadline <= time.monotonic():
             raise _Stop(f'timed out before {cmd!r}', end=True, timed_out=True)
-        if cmd == 'init':
-            self.rec['init'] = 'sent'
         self.seq += 1
         self.rec['submitted'] = self.seq
         esp_session.write_receipt(self.receipt, self.rec)
@@ -955,11 +1007,8 @@ class Session:
         elif ok or step['answer']:
             reason = step['answer']
         else:
-            # a failed init answers empty; its reason is only in the log
+            # an empty error answer's reason is only in the log
             reason = '; '.join(ln for ln in step['log'] if ln.startswith('Error'))
-        if cmd == 'init':
-            self.rec['init'] = 'ok' if ok else 'failed'
-            esp_session.write_receipt(self.receipt, self.rec)
         return ok, reason
 
     def check(self, cmd) -> str:
@@ -1012,7 +1061,8 @@ class Session:
         if self.proc is not None and self.proc.poll() is None:
             return 'pending'
         orderly = bool(self.steps) and self.steps[-1]['cmd'] == 'shutdown'
-        cleanup = 'done' if orderly or not self.init_sent else 'unknown'
+        # init starts with the process, so any other exit may have touched the target
+        cleanup = 'done' if orderly or self.proc is None else 'unknown'
         if not self.closed and self.proc is not None:
             self.exit, self.closed = self.proc.returncode, True
             if self.receipt_written:
@@ -1127,9 +1177,9 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
     try:
         s.start(time.monotonic() + timeout)
         s.wait_ready()
-        ok, answer = s.ask('init')
+        ok, answer = s.startup_init()
         if not ok:
-            # init runs once even when it fails (openocd.c:115-119): nothing may follow it
+            # init runs once (openocd.c:115-117): nothing may follow a failed one
             raise _Stop(f'init failed: {answer}')
         try:
             work(s)
@@ -1860,11 +1910,12 @@ def end_session(receipt: str, *, timeout: float = END_TIMEOUT) -> tuple:
 
     Invariants: the receipt's lock is held throughout and the receipt read only once it is
     taken, so the session has finalized and no other `end` runs. The process is pinned by a
-    pidfd, the only accepted evidence of its exit. `hil_done` must equal `submitted` before
-    anything changes the target: an answer alone is no proof, since the server reads a
-    connection 256 bytes at a time (tcl_server.c:172-176) and services connections in turn
-    (server.c:572-590), so an older command still unread on a dropped connection could run
-    after a new connection's, and one still running holds the server, so the query times out."""
+    pidfd, the only accepted evidence of its exit. `hil_done` must equal `submitted`, or not
+    exist while `submitted` is 0, before anything changes the target: an answer alone is no
+    proof, since the server reads a connection 256 bytes at a time (tcl_server.c:172-176) and
+    services connections in turn (server.c:572-590), so an older command still unread on a
+    dropped connection could run after a new connection's, and one still running holds the
+    server, so the query times out."""
     deadline = time.monotonic() + timeout
     os.stat(receipt)
     while True:
@@ -1956,17 +2007,39 @@ def _end_owned(receipt, deadline) -> tuple:
                                    f'{NEEDS_RECOVERY}')
         if not esp_session.same_process(rec):        # the pidfd now names the identified process
             return stop('refused', f"process {rec['pid']} changed while it was identified: nothing sent")
-        if rec['init'] is None and rec['submitted'] == 0:
+        if not _int(rec['submitted']) or rec['submitted'] < 0:
+            return stop('refused', f"submitted {rec['submitted']!r} is not a command count: nothing sent; "
+                                   f'{NEEDS_RECOVERY}')
+        startup = _startup_init(rec)
+        if startup is None:
+            return stop('refused', f"startupInit {rec.get('startupInit')!r} contradicts its argv's init mode: "
+                                   f'nothing sent; {NEEDS_RECOVERY}')
+        if not startup and rec['init'] is None and rec['submitted'] == 0:
             return _end_uninitialised(receipt, rec, pidfd, deadline, result, stop)
-        if rec['init'] != 'ok':
-            return stop('refused', f"init {rec['init']}: the ordinary end (reset run, shutdown) is refused after a "
-                                   f'failed or unproven init; {NEEDS_RECOVERY}')
+        # a startup init still `sent` is proven below, and only before any command was submitted
+        if rec['init'] != 'ok' and not (startup and rec['init'] == 'sent' and rec['submitted'] == 0):
+            return stop('refused', f"init {rec['init']} with #{rec['submitted']} submitted: the ordinary end (reset "
+                                   f'run, shutdown) is refused after a failed or unproven init; {NEEDS_RECOVERY}')
         tcl = esp_session.Tcl(rec['ports'][2], rec['token'], deadline=deadline)
         done = tcl(DONE_QUERY)
         result['done'] = done
-        if done != str(rec['submitted']):
+        if rec['submitted'] == 0 and done != '':      # no hil_done before the first numbered command
+            return stop('refused', f'no command was submitted, yet the server has run #{done}: nothing sent; '
+                                   f'{NEEDS_RECOVERY}')
+        if rec['submitted'] > 0 and done != str(rec['submitted']):
             return stop('refused', f"command #{rec['submitted']} is not known to have run (the server has run "
                                    f"#{done or 'none'}): nothing sent; rerun later")
+        if rec['init'] == 'sent':
+            # the token answered, so the startup init returned (openocd.c:301-313)
+            lines, events = _startup_evidence(rec['log'])
+            if events:
+                result['events'] = events
+                return stop('refused', f"the startup init is not proven: {'; '.join(events)}: nothing sent; "
+                                       f'{NEEDS_RECOVERY}')
+            rec.update(init='ok', initEvidence=f'end: the server answered its token having run no command, and its '
+                                               f'startup log ({len(lines)} lines) shows no failed event hook')
+            esp_session.write_receipt(receipt, rec)      # before anything is submitted
+            result['init'] = rec['initEvidence']
         if _receipt_is_ftdi(rec):
             loss = result['adapterLoss'] = adapter_gone(rec['pid'], pidfd)
             if loss['gone']:

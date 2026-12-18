@@ -80,7 +80,13 @@ BANNER = f'Open On-Chip Debugger {oe.VERIFIED_OPENOCD} (2026-07-03-13:49)'
 # `<first word>#<n>` for the n-th such command, to "ok:<answer>", "err:<message>", "hang" (never
 # answers), "die" (exits without answering), "gate:<file>" (logs a `gated` event, then runs the
 # command once <file> exists) or "event:<name>" (logs that target event <name> failed, as
-# target_handle_event does, then runs the command and answers success). Otherwise flash write_image,
+# target_handle_event does, then runs the command and answers success). Started without `noinit`,
+# it runs init itself once it listens and before it serves a connection, as openocd does, by
+# FAKE_SCRIPT's `init`: "err:<message>" logs the error and exits 1, "die" exits without a line,
+# "event:<name>" logs the failed hook and goes on, "hang" never serves, "gate:<file>" waits for
+# <file>; every connection may then reset. Started `noinit`, only the connection that sent `init`
+# may (server.c:68, openocd.c:140,164), any other's reset answers an empty error and logs why
+# (command.c:400-420). Otherwise flash write_image,
 # esp verify_bank_hash, flash list and flash read_bank work on FAKE_FLASH, a FAKE_BANK_SIZE image:
 # the write erases whole sectors and writes, the verify checks only the 4-byte-aligned prefix as
 # verify_bank_hash does; FAKE_CORRUPT=tail corrupts an unaligned segment's last byte, =after_verify
@@ -133,10 +139,28 @@ srv.bind(('127.0.0.1', port)); srv.listen(4)
 if os.environ.get('FAKE_NO_LISTEN'):
     time.sleep(120)
 say(f'Info : Listening on port {port} for tcl connections')
+noinit = 'noinit' in cs
+if not noinit:
+    action = script.get('init', '')
+    event(startup_init=action)
+    kind, _, text = action.partition(':')
+    if kind == 'err':
+        say(f'Error: {text}')
+        sys.exit(1)
+    if action == 'die':
+        os._exit(3)
+    if action == 'hang':
+        time.sleep(120)
+    if kind == 'gate':
+        while not os.path.exists(text):
+            time.sleep(0.01)
+    if kind == 'event':
+        say(f'Error: [esp32p4.hp.cpu0] Execution of event {text} failed:')
+    say('Info : startup init done')
 sent = {}
 WRAPPED = re.compile(r'^set hil_r \[catch \{(.*)\} hil_m\]; set hil_done (\d+); if \{\$hil_r\} \{set hil_m "HIL-ERR \$hil_m"\} else \{set hil_m "HIL-OK \$hil_m"\}$', re.S)
 DONE_QUERY = 'if {[info exists hil_done]} {set hil_done} else {list}'
-done, held = 0, []
+done, held, initialized = 0, [], False
 FLASH, BANK = os.environ.get('FAKE_FLASH'), int(os.environ.get('FAKE_BANK_SIZE', '0'), 0)
 def image():
     with open(FLASH, 'rb') as f:
@@ -230,10 +254,13 @@ def reply(conn, text):
     except OSError:
         pass                        # the client gave up; the command has run all the same
 def serve(conn):
-    global done
-    buf, conn_init = b'', False     # FAKE_CONN_MODE: init puts only its own connection in exec mode
+    global done, initialized
+    buf, conn_init = b'', not noinit     # in exec mode: every connection after a startup init
     while True:
-        chunk = conn.recv(65536)
+        try:
+            chunk = conn.recv(65536)
+        except OSError:
+            return                  # reset by a client that died
         if not chunk:
             return
         buf += chunk
@@ -258,13 +285,15 @@ def serve(conn):
                 sys.exit(int(os.environ.get('FAKE_SHUTDOWN_RC', '0')))
             m = WRAPPED.match(cmd)
             event(tcl=m[1] if m else cmd)
-            if m and os.environ.get('FAKE_CONN_MODE') and m[1].split()[0] == 'reset' and not conn_init:
+            if m and m[1].split()[:1] == ['reset'] and not conn_init:
                 say("Error: The 'reset' command must be used after 'init'.")
                 answer = 'HIL-ERR '
+            elif m and m[1] == 'init' and initialized:      # returns early, mode unchanged (openocd.c:115-117)
+                answer = 'HIL-OK '
             else:
                 answer = run(m[1]) if m else 'unwrapped'
             if m and m[1] == 'init':
-                conn_init = True
+                conn_init = initialized = True
             if answer is None:
                 held.append(conn)   # its frame stays unread while the next connection is served
                 return
@@ -642,13 +671,13 @@ class ServerArgv(unittest.TestCase):
     def argv(self, cfgs):
         return oe.server_argv(self.TOOL, cfgs, '5-3.4', SERIAL, tcl_port=4444, token='t0k', log='/w/openocd.log')
 
-    def test_location_before_serial_both_after_the_interface_and_before_init(self):
+    def test_location_before_serial_both_after_the_interface_and_init_at_startup(self):
         argv = self.argv(['board/esp32p4-builtin.cfg'])
         self.assertEqual(argv, [
             '/opt/ocd/bin/openocd', '-s', '/opt/ocd/share/openocd/scripts', '-c', 'gdb port disabled',
             '-c', 'telnet port disabled', '-c', 'tcl port 4444', '-c', 'set ESPS_SESSION t0k',
             '-f', '/opt/ocd/share/openocd/scripts/board/esp32p4-builtin.cfg', '-c', 'adapter usb location 5-3.4', '-c', f'adapter serial {SERIAL}',
-            '-c', 'noinit', '-l', '/w/openocd.log'])
+            '-l', '/w/openocd.log'])
 
     def test_an_ftdi_gets_its_location_and_serial(self):
         argv = oe.server_argv(self.TOOL, ['board/esp32s3-ftdi.cfg'], '5-4.4', FTDI_SERIAL, tcl_port=4444,
@@ -662,8 +691,8 @@ class ServerArgv(unittest.TestCase):
         self.assertLess(i(f'{scripts}/interface/esp_usb_jtag.cfg'), i('adapter usb location 5-3.4'))
         self.assertLess(i('adapter usb location 5-3.4'), i(f'adapter serial {SERIAL}'))
         self.assertLess(i(f'adapter serial {SERIAL}'), i(f'{scripts}/target/esp32c3.cfg'))
-        self.assertLess(i(f'{scripts}/target/esp32c3.cfg'), i('noinit'))
-        self.assertNotIn('init', argv)
+        self.assertLess(i(f'{scripts}/target/esp32c3.cfg'), i('-l'))
+        self.assertFalse({'init', 'noinit'} & set(argv))
 
 
 class SessionCase(unittest.TestCase):
@@ -824,11 +853,12 @@ class Lifecycle(SessionCase):
 
     def test_success_is_init_the_work_then_reset_run_and_a_confirmed_shutdown(self):
         op = self.session(lambda s: s.check('esp foo'))
-        self.assertEqual(self.tcl(), ['token?', 'init', 'esp foo', 'reset run', 'shutdown'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'esp foo', 'reset run', 'shutdown'])
         self.assertEqual((op.returncode, op.attempts[0].kind, op.session['exit']), (0, 'exited', 0))
         self.assertEnded(op)
         self.assertEqual(op.attempts[0].script, 'init\nesp foo\nreset run\nshutdown\n')
         self.assertEqual([s['outcome'] for s in op.steps], ['ok', 'ok', 'ok', 'sent'])
+        self.assertIn('Info : startup init done', op.steps[0]['log'])
         self.assertIn('Info : esp foo done', op.steps[1]['log'])
         argv = self.events()[0]['argv']
         self.assertIn('adapter usb location 5-3.4', argv)
@@ -837,27 +867,37 @@ class Lifecycle(SessionCase):
 
     def test_a_failed_command_that_returned_gets_the_reviewed_end(self):
         op = self.session(lambda s: (s.check('bad'), s.check('never')), script={'bad': 'err:nope'})
-        self.assertEqual(self.tcl(), ['token?', 'init', 'bad', 'reset run', 'shutdown'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'bad', 'reset run', 'shutdown'])
         self.assertEqual(op.returncode, 1)
         self.assertIn('nope', op.session['failure'])
         self.assertEnded(op)
 
-    def test_an_init_failure_gets_no_reset_and_stays_pending(self):
-        op = self.session(script={'init': 'err:esp_usb_jtag: could not find or open device!'})
-        self.assertEqual(self.tcl(), ['token?', 'init'])
-        self.assertEqual(op.returncode, 1)
-        self.assertIn('init failed', op.session['failure'])
-        self.assertPending(op)
+    def test_a_startup_init_that_fails_exits_the_server_and_leaves_cleanup_unknown(self):
+        """openocd exits when its startup init fails (openocd.c:306-310): init is `failed` only when the log shows
+        it, and the cleanup is never `done`, even with nothing in the log."""
+        for action, state in (('err:esp_usb_jtag: could not find or open device!', 'failed'), ('die', 'sent')):
+            with self.subTest(action=action):
+                op = self.session(script={'init': action})
+                a, = op.attempts
+                self.assertEqual((op.returncode, a.cleanup, a.receipt), (1, 'unknown', None))
+                self.assertIn('init: ', op.session['failure'])
+                rec = json.loads(Path(op.session['receipt']).read_text())
+                self.assertEqual((rec['closed'], rec['cleanup'], rec['init'], rec['submitted']),
+                                 (True, 'unknown', state, 0))
+                self.assertEqual([(st['cmd'], st['outcome']) for st in op.steps], [('init', 'outstanding')])
+                self.assertEqual('Error: esp_usb_jtag: could not find or open device!' in op.steps[0]['log'],
+                                 state == 'failed')
+                self.assertEqual(self.tcl(), [])
 
     def test_an_empty_error_answer_reports_the_logs_errors(self):
-        op = self.session(script={'init': 'err:'})
-        self.assertEqual(op.session['failure'], 'init failed: Error: ')
+        op = self.session(lambda s: s.check('bad'), script={'bad': 'err:'})
+        self.assertEqual(op.session['failure'], "'bad' failed: Error: ")
 
     def test_a_command_outstanding_at_the_timeout_gets_no_cleanup(self):
         t0 = time.monotonic()
         op = self.session(lambda s: s.check('slow'), timeout=2, script={'slow': 'hang'})
         self.assertLess(time.monotonic() - t0, 10)
-        self.assertEqual(self.tcl(), ['token?', 'init', 'slow'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'slow'])
         self.assertEqual((op.returncode, op.attempts[0].kind), (124, 'timed_out'))
         self.assertEqual(op.steps[-1]['outcome'], 'outstanding')
         self.assertPending(op)
@@ -871,7 +911,7 @@ class Lifecycle(SessionCase):
     def test_a_shutdown_that_leaves_the_server_running_is_pending(self):
         with mock.patch.object(oe, 'CLEANUP_TIMEOUT', 0.5):
             op = self.session(FAKE_IGNORE_SHUTDOWN='1')
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset run', 'shutdown'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run', 'shutdown'])
         self.assertEqual(op.returncode, 1)
         self.assertIn('still runs after shutdown', op.session['failure'])
         self.assertPending(op)
@@ -883,19 +923,19 @@ class Lifecycle(SessionCase):
 
     def test_a_failed_reset_run_is_pending_without_shutdown(self):
         op = self.session(script={'reset run': 'err:target not examined'})
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset run'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run'])
         self.assertIn("'reset run' failed", op.session['failure'])
         self.assertPending(op)
 
     def test_an_event_failure_on_the_ends_reset_run_is_pending_without_shutdown(self):
         op = self.session(script={'reset run': 'event:reset-assert-post'})
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset run'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run'])
         self.assertEqual(op.session['failure'], "'reset run' failed: event reset-assert-post failed on esp32p4.hp.cpu0")
         self.assertPending(op)
 
     def test_an_event_failure_fails_a_command_that_answered_success(self):
         op = self.session(lambda s: (s.check('a'), s.check('never')), script={'a': 'event:halted'})
-        self.assertEqual(self.tcl(), ['token?', 'init', 'a', 'reset run', 'shutdown'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'a', 'reset run', 'shutdown'])
         self.assertEqual((op.steps[1]['outcome'], op.steps[1]['answer']), ('error', ''))
         self.assertIn("'a' failed: event halted failed on esp32p4.hp.cpu0", op.session['failure'])
         self.assertEnded(op)
@@ -903,7 +943,7 @@ class Lifecycle(SessionCase):
     def test_an_unreadable_log_fails_the_command_and_the_end_stays_pending(self):
         with self.unreadable_log(after=1):
             op = self.session(lambda s: (s.check('a'), s.check('never')))
-        self.assertEqual(self.tcl(), ['token?', 'init', 'a', 'reset run'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'a', 'reset run'])
         self.assertIn("'a' failed: its log could not be read", op.session['failure'])
         self.assertEqual([s['outcome'] for s in op.steps], ['ok', 'error', 'error'])
         self.assertPending(op)
@@ -922,14 +962,14 @@ class Lifecycle(SessionCase):
 
     def test_an_event_failure_during_init_is_a_failed_init(self):
         op = self.session(script={'init': 'event:examine-end'})
-        self.assertEqual(self.tcl(), ['token?', 'init'])
+        self.assertEqual(self.tcl(), ['token?', 'done?'])
         self.assertEqual(json.loads(Path(op.session['receipt']).read_text())['init'], 'failed')
         self.assertIn('init failed: event examine-end failed', op.session['failure'])
         self.assertPending(op)
 
     def test_the_deadline_passing_between_commands_still_ends_the_session(self):
         op = self.session(lambda s: (time.sleep(1.5), s.check('late')), timeout=1)
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset run', 'shutdown'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run', 'shutdown'])
         self.assertEqual(op.returncode, 124)
         self.assertEnded(op)
 
@@ -939,10 +979,28 @@ class Lifecycle(SessionCase):
         self.assertEqual((op.returncode, a.cleanup, a.receipt), (1, 'unknown', None))
         self.assertTrue(json.loads(Path(op.session['receipt']).read_text())['closed'])
 
-    def test_a_server_that_exits_before_init_is_done(self):
+    def test_a_server_that_exits_before_it_listens_leaves_cleanup_unknown(self):
         op = self.session(FAKE_EXIT_AT_START='2')
         self.assertEqual(self.tcl(), [])
-        self.assertEqual((op.returncode, op.attempts[0].cleanup, op.session['exit']), (1, 'done', 2))
+        self.assertEqual((op.returncode, op.attempts[0].cleanup, op.session['exit']), (1, 'unknown', 2))
+        self.assertEqual(op.steps, ())
+        rec = json.loads(Path(op.session['receipt']).read_text())
+        self.assertEqual((rec['init'], rec['startupInit'], rec['cleanup']), ('sent', True, 'unknown'))
+
+    def test_a_startup_init_that_hangs_is_pending_at_the_deadline(self):
+        op = self.session(timeout=1.5, script={'init': 'hang'})
+        self.assertEqual((op.returncode, self.tcl()), (124, []))
+        self.assertEqual([(st['cmd'], st['outcome']) for st in op.steps], [('init', 'outstanding')])
+        self.assertEqual(json.loads(Path(op.session['receipt']).read_text())['init'], 'sent')
+        self.assertPending(op)
+
+    def test_a_startup_init_whose_event_hook_failed_is_failed_though_it_answered(self):
+        op = self.session(lambda s: s.check('never'), script={'init': 'event:examine-end'})
+        self.assertEqual(self.tcl(), ['token?', 'done?'])
+        st, = op.steps
+        self.assertEqual((st['cmd'], st['outcome'], st['events']),
+                         ('init', 'error', ['event examine-end failed on esp32p4.hp.cpu0']))
+        self.assertPending(op)
 
     def test_a_server_that_never_listens_is_pending(self):
         op = self.session(timeout=1.5, FAKE_NO_LISTEN='1')
@@ -960,7 +1018,7 @@ class Lifecycle(SessionCase):
         op = cm.exception.operation
         self.assertEqual((op.returncode, op.attempts[0].kind), (None, 'interrupted'))
         self.assertEqual(op.steps[-1], {**op.steps[-1], 'cmd': 'slow', 'outcome': 'interrupted'})
-        self.assertEqual(self.tcl(), ['token?', 'init', 'slow'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'slow'])
         self.assertPending(op)
 
     def test_an_interrupt_during_the_spawn_is_acted_on_once_registered(self):
@@ -1010,7 +1068,7 @@ class Lifecycle(SessionCase):
             signal.raise_signal(signal.SIGINT)
             return real(s)
         with mock.patch.object(oe.Session, 'cleanup', interrupted), self.assertRaises(KeyboardInterrupt) as cm:
-            self.session(script={'init': 'err:no device'})
+            self.session(script={'init': 'event:examine-end'})
         op = cm.exception.operation
         self.assertIn('init failed', op.session['failure'])
         self.assertPending(op)
@@ -1186,7 +1244,7 @@ class ProgrammingCase(SessionCase):
 class Programming(ProgrammingCase):
     def test_each_segment_programmed_in_order_then_read_back_exactly(self):
         op = self.flash_op()
-        self.assertEqual(self.tcl(), ['token?', 'init', *self.expected(self.copies(op)), *self.RESTORE,
+        self.assertEqual(self.tcl(), ['token?', 'done?', *self.expected(self.copies(op)), *self.RESTORE,
                                       *self.read_cmds(op), 'reset run', 'shutdown'])
         self.assertEqual(op.returncode, 0)
         self.assertEqual([e['wab'] for e in self.events() if 'wab' in e][-1],
@@ -1295,7 +1353,7 @@ class Programming(ProgrammingCase):
 
     def test_the_first_failed_segment_stops_programming(self):
         op = self.flash_op(script={self.script_key(2, self.VERIFY): 'err:hash mismatch'})
-        self.assertEqual(self.tcl(), ['token?', 'init', *self.expected(self.copies(op)[:2]), 'reset run', 'shutdown'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', *self.expected(self.copies(op)[:2]), 'reset run', 'shutdown'])
         self.assertEqual([r.get('program', {}).get('ok') for r in op.segments], [True, False, None])
         self.assertEqual([r.get('program', {}).get('verified') for r in op.segments], [True, False, None])
         self.assertEqual(op.segments[1]['program']['answer'], 'hash mismatch')
@@ -1304,7 +1362,7 @@ class Programming(ProgrammingCase):
 
     def test_an_event_failure_in_a_write_stops_before_the_next_segment(self):
         op = self.flash_op(script={self.script_key(1, self.WRITE): 'event:reset-assert-post'})
-        self.assertEqual(self.tcl(), ['token?', 'init', *self.expected(self.copies(op)[:1])[:-1], 'reset run',
+        self.assertEqual(self.tcl(), ['token?', 'done?', *self.expected(self.copies(op)[:1])[:-1], 'reset run',
                                       'shutdown'])
         self.assertEqual(op.segments[0]['program'], {**op.segments[0]['program'], 'ok': False, 'verified': False,
                                                      'answer': 'event reset-assert-post failed on esp32p4.hp.cpu0'})
@@ -1315,7 +1373,7 @@ class Programming(ProgrammingCase):
 
     def test_an_event_failure_on_the_first_reset_init_then_a_clean_one_proceeds(self):
         op = self.flash_op(script={'reset#1': 'event:reset-assert-post'})
-        self.assertEqual(self.tcl()[:5], ['token?', 'init', 'reset init', 'reset init', 'flash probe 0'])
+        self.assertEqual(self.tcl()[:5], ['token?', 'done?', 'reset init', 'reset init', 'flash probe 0'])
         self.assertEqual(op.steps[1], {**op.steps[1], 'cmd': 'reset init', 'outcome': 'error',
                                        'events': ['event reset-assert-post failed on esp32p4.hp.cpu0']})
         self.assertEqual(op.returncode, 0)
@@ -1324,14 +1382,14 @@ class Programming(ProgrammingCase):
     def test_an_unreadable_log_after_init_writes_nothing_and_ends_nothing(self):
         with self.unreadable_log(after=1):
             op = self.flash_op()
-        self.assertEqual(self.tcl(), ['token?', 'init', *['reset init'] * oe.RESET_INIT_ATTEMPTS, 'reset run'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', *['reset init'] * oe.RESET_INIT_ATTEMPTS, 'reset run'])
         self.assertIn('its log could not be read', op.session['failure'])
         self.assertEqual([r.get('program') for r in op.segments], [None, None, None])
         self.assertPending(op)
 
     def test_three_failed_reset_inits_stop_before_any_write(self):
         op = self.flash_op(script={f'reset#{n}': 'event:reset-assert-post' for n in range(1, oe.RESET_INIT_ATTEMPTS + 1)})
-        self.assertEqual(self.tcl(), ['token?', 'init', *['reset init'] * oe.RESET_INIT_ATTEMPTS, 'reset run',
+        self.assertEqual(self.tcl(), ['token?', 'done?', *['reset init'] * oe.RESET_INIT_ATTEMPTS, 'reset run',
                                       'shutdown'])
         self.assertIn("'reset init' failed 3 times", op.session['failure'])
         self.assertEqual([r.get('program') for r in op.segments], [None, None, None])
@@ -1380,7 +1438,7 @@ class Programming(ProgrammingCase):
     def test_a_segment_whose_erase_leaves_the_bank_is_refused_before_any_write(self):
         segs = [self.segs[0], {'offset': self.BANK - 0x1000, 'file': self.segs[1]['file'], 'size': 1003}]
         op = self.flash_op(segs, bank=self.BANK - 0x1000)
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset init', 'flash probe 0', 'flash list', 'reset run',
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset init', 'flash probe 0', 'flash list', 'reset run',
                                       'shutdown'])
         self.assertIn('leaves bank esp32p4.hp.cpu0.flash', op.session['failure'])
         self.assertEqual(op.returncode, 1)
@@ -1453,8 +1511,8 @@ class RomRewrite(ProgrammingCase):
         self.assertEqual(op.session['security'], SECURITY)
         self.assertTrue(all(r['readBack']['match'] and r['copy'].startswith(op.session['dir']) for r in op.segments))
         tcl = self.tcl()
-        self.assertEqual(tcl[:6], ['token?', 'init', 'reset init', 'flash probe 0', 'reset run', 'shutdown'])
-        self.assertEqual(tcl[6:], ['token?', 'init', *self.expected(self.copies(op)), *self.RESTORE,
+        self.assertEqual(tcl[:6], ['token?', 'done?', 'reset init', 'flash probe 0', 'reset run', 'shutdown'])
+        self.assertEqual(tcl[6:], ['token?', 'done?', *self.expected(self.copies(op)), *self.RESTORE,
                                    *self.read_cmds(op), 'reset run', 'shutdown'])
         self.assertEqual(oe.pending_entries(SERIAL), {'receipts': [], 'retained': [], 'unrecheckable': []})
 
@@ -1479,7 +1537,7 @@ class RomRewrite(ProgrammingCase):
         self.assertEqual((len(self.calls), op.returncode), (1, 1))
         self.assertEqual(op.session['romRewrite']['unverified'], 'no time left for the openocd session')
         self.assertEqual(len(op.session['romRewrite']['writes']), 3)
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset init', 'flash probe 0', 'reset run', 'shutdown'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset init', 'flash probe 0', 'reset run', 'shutdown'])
 
     def test_a_security_read_without_its_rom_settings_is_refused_before_the_rewrite(self):
         with self.rewrite(), self.assertRaisesRegex(ValueError, 'carries no `rom` settings'):
@@ -1497,7 +1555,7 @@ class RomRewrite(ProgrammingCase):
         self.assertEqual(set(first), {'session', 'failure'})
         self.assertTrue((Path(first['session']) / 'segment_0_0x0.bin').exists(), first)
         self.assertIn('Failed to get flash maps', first['failure'])
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset init', 'flash probe 0', 'reset run', 'shutdown'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset init', 'flash probe 0', 'reset run', 'shutdown'])
 
 
 class FtdiProgramming(ProgrammingCase):
@@ -1787,7 +1845,7 @@ class FtdiLoss(SessionCase):
     def test_a_lost_adapter_is_shut_down_and_the_operation_still_fails(self):
         op = self.op()
         a, = op.attempts
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset run', 'shutdown'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run', 'shutdown'])
         self.assertEqual((op.returncode, a.cleanup, a.receipt), (1, 'done', None))
         self.assertIn("'reset run' failed", op.session['failure'])
         self.assertEqual(op.session['adapterLoss']['gone'], True)
@@ -1802,26 +1860,26 @@ class FtdiLoss(SessionCase):
 
     def test_an_adapter_not_proven_lost_stays_pending(self):
         op = self.op(gone=False)
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset run'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run'])
         self.assertEqual(op.session['adapterLoss'], {'gone': False, 'evidence': 'its usbfs fd 7 is still connected'})
         self.assertPending(op)
         self.assertTrue(oe.pending_refusal(FTDI_SERIAL))
 
     def test_a_usj_route_is_never_asked(self):
         op = self.op(board=BOARD)
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset run'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run'])
         self.assertEqual((self.asked, op.session['adapterLoss']), ([], None))
         self.assertPending(op)
 
     def test_a_failed_init_is_never_asked(self):
-        op = self.op(script={'init': 'err:LIBUSB_ERROR_NO_DEVICE'})
-        self.assertEqual((self.tcl(), self.asked), (['token?', 'init'], []))
+        op = self.op(script={'init': 'event:examine-end'})
+        self.assertEqual((self.tcl(), self.asked), (['token?', 'done?'], []))
         self.assertPending(op)
 
     def test_a_shutdown_that_leaves_the_server_running_stays_pending(self):
         with mock.patch.object(oe, 'CLEANUP_TIMEOUT', 0.5):
             op = self.op(FAKE_IGNORE_SHUTDOWN='1')
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset run', 'shutdown'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run', 'shutdown'])
         self.assertIn('still runs after shutdown', op.session['failure'])
         self.assertPending(op)
 
@@ -1860,7 +1918,7 @@ class Reset(SessionCase):
 
     def test_init_then_reset_run_and_a_confirmed_shutdown(self):
         op = self.reset()
-        self.assertEqual(self.tcl(), ['token?', 'init', 'reset run', 'shutdown'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run', 'shutdown'])
         self.assertEqual(op.returncode, 0)
         self.assertFalse(hasattr(op, 'segments'))
         self.assertEnded(op)
@@ -1881,12 +1939,12 @@ class Reset(SessionCase):
 
     def test_an_event_failure_on_reset_run_is_pending(self):
         op = self.reset(script={'reset run': 'event:reset-assert-post'})
-        self.assertEqual((op.returncode, self.tcl()), (1, ['token?', 'init', 'reset run']))
+        self.assertEqual((op.returncode, self.tcl()), (1, ['token?', 'done?', 'reset run']))
         self.assertPending(op)
 
     def test_an_init_outstanding_at_the_timeout_is_pending(self):
         op = self.reset(timeout=2, script={'init': 'hang'})
-        self.assertEqual((op.returncode, self.tcl()), (124, ['token?', 'init']))
+        self.assertEqual((op.returncode, self.tcl()), (124, []))
         self.assertPending(op)
 
 
@@ -2027,7 +2085,7 @@ class PendingRegistry(SessionCase):
         real, seen = oe.subprocess.Popen, []
 
         def popen(argv, *a, **k):
-            if 'noinit' in argv:                 # the server, not `openocd --version`
+            if '--version' not in argv:          # the server
                 seen.append(oe.pending(SERIAL).read())
             return real(argv, *a, **k)
         with mock.patch.object(oe.subprocess, 'Popen', popen):
@@ -2043,7 +2101,7 @@ class PendingRegistry(SessionCase):
         real = oe.esp_session.write_receipt
 
         def write(path, rec):
-            if not rec.get('closed') and rec.get('submitted') == 0 and rec.get('init') is None:
+            if not rec.get('closed') and rec.get('submitted') == 0 and rec.get('init') == 'sent':
                 raise OSError(errno.ENOSPC, 'No space left on device')
             return real(path, rec)
         with mock.patch.object(oe.esp_session, 'write_receipt', write), self.assertRaises(OSError) as cm:
@@ -2058,7 +2116,7 @@ class PendingRegistry(SessionCase):
         real = oe.subprocess.Popen
 
         def popen(argv, *a, **k):
-            if 'noinit' in argv:
+            if '--version' not in argv:
                 raise FileNotFoundError('openocd')
             return real(argv, *a, **k)
         with mock.patch.object(oe.subprocess, 'Popen', popen), self.assertRaises(FileNotFoundError):
@@ -2276,6 +2334,25 @@ class ReceiptKind(unittest.TestCase):
             oe.pending('../x')
 
 
+# An owner process for End's SIGKILL cases: one `_latched` session on the test's fake bus, locks and
+# openocd, whose work runs `cmds` and then touches `ready` and waits to be killed.
+OWNER = r'''
+import importlib.util, json, sys, time
+cfg = json.loads(sys.argv[1])
+spec = importlib.util.spec_from_file_location('agentrc_hil_openocd_esp', cfg['module'])
+oe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(oe)
+oe.usb_observe.SYS_USB_DEVICES, oe.usb_observe.UDEV_DATA, oe.hil_lock.BOARD_LOCK_DIR = cfg['sys'], cfg['udev'], cfg['locks']
+oe.BOOT_SETTLE = 0
+def work(s):
+    for cmd in cfg['cmds']:
+        s.check(cmd)
+    open(cfg['ready'], 'w').close()
+    time.sleep(60)
+oe._latched(cfg['board'], work, workdir=cfg['work'], timeout=60, openocd=cfg['openocd'])
+'''
+
+
 class End(SessionCase):
     """`end` from a pending session's receipt, against the fake server the session left running."""
 
@@ -2311,17 +2388,18 @@ class End(SessionCase):
     def test_the_receipt_records_init_and_every_command_submitted(self):
         op = self.session(lambda s: s.check('a'))
         rec = self.receipt(op.session['receipt'])
-        self.assertEqual((rec['tool'], rec['init'], rec['submitted'], rec['cleanup']), ('hil_openocd_esp', 'ok', 3, 'done'))
+        self.assertEqual((rec['tool'], rec['startupInit'], rec['init'], rec['submitted'], rec['cleanup']),
+                         ('hil_openocd_esp', True, 'ok', 2, 'done'))
         self.assertEqual(sorted(p.name for p in Path(op.session['dir']).glob('.receipt.*')), [])
 
     def test_a_command_that_finished_after_the_timeout_is_ended_then_idempotent(self):
         path = self.pending()
         n = len(self.tcl())
         rc, result = self.end(path)
-        self.assertEqual((rc, result['outcome'], result['done']), (0, 'ended', '2'))
+        self.assertEqual((rc, result['outcome'], result['done']), (0, 'ended', '1'))
         self.assertEqual(self.after(n), ['token?', 'done?', 'reset run', 'shutdown'])
         rec = self.receipt(path)
-        self.assertEqual((rec['closed'], rec['cleanup'], rec['submitted']), (True, 'done', 3))
+        self.assertEqual((rec['closed'], rec['cleanup'], rec['submitted']), (True, 'done', 2))
         self.assertTrue(rec['end']['resetRun'].startswith('HIL-OK'))
         self.assertFalse(self.alive(rec['pid']))
         self.assertEqual(self.signals(), [])
@@ -2442,43 +2520,246 @@ class End(SessionCase):
         path = self.pending({'work': 'defer'})
         n = len(self.tcl())
         rc, result = self.end(path)
-        self.assertEqual((result['outcome'], result['done']), ('refused', '1'))
-        self.assertIn('#2 is not known to have run', result['error'])
+        self.assertEqual((result['outcome'], result['done']), ('refused', ''))
+        self.assertIn('#1 is not known to have run (the server has run #none)', result['error'])
         self.assertEqual(self.after(n), ['token?', 'done?'])
         self.assertKept(path, rc)
 
-    def test_a_server_left_before_init_is_listed_and_ended_by_shutdown_alone(self):
-        """ci.lan P4: the owner gone before init (here interrupted as it would send it). The server
-        stays listed, and `end` shuts it down without `reset run`: no target was touched."""
-        real = oe.Session.ask
+    def interrupted_before(self, method, script=None):
+        """The receipt of a session whose owner was interrupted as `method` began, its server left running."""
+        def interrupt(*a, **k):
+            raise KeyboardInterrupt
+        with mock.patch.dict(os.environ, {'FAKE_SCRIPT': json.dumps(script or {})}), \
+                mock.patch.object(oe.Session, method, interrupt), self.assertRaises(KeyboardInterrupt) as cm:
+            oe._latched(BOARD, lambda s: s.check('never'), workdir=str(self.work), timeout=5, openocd=str(self.exe))
+        return cm.exception.operation.session['receipt']
 
-        def ask(s, cmd):
-            if cmd == 'init':
-                raise KeyboardInterrupt
-            return real(s, cmd)
-        with mock.patch.object(oe.Session, 'ask', ask), self.assertRaises(KeyboardInterrupt) as cm:
-            oe._latched(BOARD, lambda s: None, workdir=str(self.work), timeout=5, openocd=str(self.exe))
-        path = cm.exception.operation.session['receipt']
-        self.assertEqual((self.receipt(path)['init'], self.receipt(path)['submitted']), (None, 0))
+    def assertEndedByReset(self, path, n, submitted):
+        self.assertEqual(self.after(n), ['token?', 'done?', 'reset run', 'shutdown'])
+        rec = self.receipt(path)
+        self.assertEqual((rec['closed'], rec['cleanup'], rec['init'], rec['submitted']), (True, 'done', 'ok', submitted))
+        self.assertTrue(rec['end']['resetRun'].startswith('HIL-OK'))
+        self.assertFalse(self.alive(rec['pid']))
+        self.assertEqual(self.signals(), [])
+        self.assertEqual(oe.pending(SERIAL).read(), [], 'end withdrew its own entry (#620)')
+
+    def test_an_owner_gone_before_its_startup_init_answered_is_proven_then_reset(self):
+        """The receipt says init `sent` with nothing submitted: `end` proves the startup init returned by the token's
+        answer and its log, persists init ok before anything is submitted, then ends it as any initialised orphan."""
+        path = self.interrupted_before('startup_init')
+        rec = self.receipt(path)
+        self.assertEqual((rec['startupInit'], rec['init'], rec['submitted']), (True, 'sent', 0))
         self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': path, 'uid': os.geteuid()}])
-        self.assertIn('end --receipt', oe.pending_refusal(SERIAL))
+        n, real, persisted = len(self.tcl()), oe.esp_session.write_receipt, []
+
+        def write(p, r):
+            persisted.append((r['init'], r['submitted'], r['closed']))
+            return real(p, r)
+        with mock.patch.object(oe.esp_session, 'write_receipt', write):
+            rc, result = self.end(path)
+        self.assertEqual((rc, result['outcome'], result['done'], result['withdrawn']), (0, 'ended', '', True))
+        self.assertEqual(persisted, [('ok', 0, False), ('ok', 1, False), ('ok', 1, True)], 'init ok before the reset')
+        self.assertIn('no failed event hook', result['init'])
+        self.assertEqual(self.receipt(path)['initEvidence'], result['init'])
+        self.assertEndedByReset(path, n, 1)
+
+    def test_an_owner_gone_after_init_before_any_command_is_reset(self):
+        """Round 3: init ok with nothing submitted, so the server has no hil_done: '' is the zero-command answer."""
+        path = self.interrupted_before('ask')
+        self.assertEqual((self.receipt(path)['init'], self.receipt(path)['submitted']), ('ok', 0))
+        n = len(self.tcl())
+        rc, result = self.end(path)
+        self.assertEqual((rc, result['outcome'], result['done']), (0, 'ended', ''))
+        self.assertNotIn('init', result, 'nothing to prove')
+        self.assertEndedByReset(path, n, 1)
+
+    def test_a_server_that_ran_a_command_its_receipt_never_submitted_is_refused(self):
+        for method in ('startup_init', 'ask'):
+            with self.subTest(method=method):
+                fresh_locks(self)
+                path = self.interrupted_before(method)
+                rec = self.receipt(path)
+                tcl = oe.esp_session.Tcl(rec['ports'][2], rec['token'], deadline=time.monotonic() + 5)
+                tcl(oe._wrap('stray', 1))
+                tcl.close()
+                n = len(self.tcl())
+                rc, result = self.end(path)
+                self.assertEqual((result['outcome'], result['done']), ('refused', '1'))
+                self.assertIn('no command was submitted, yet the server has run #1', result['error'])
+                self.assertEqual(self.after(n), ['token?', 'done?'])
+                self.assertEqual(self.receipt(path)['init'], rec['init'], 'not promoted')
+                self.assertKept(path, rc)
+                self.reap()
+
+    def test_a_startup_init_not_proven_by_its_log_is_refused(self):
+        """A failed event hook during the startup init, or a log that cannot be read, leaves init `sent` unproven:
+        refused once the server answered, nothing submitted, the receipt as it was."""
+        for name, script, log in (('event', {'init': 'event:examine-end'}, contextlib.nullcontext()),
+                                  ('unreadable', None, self.unreadable_log())):
+            with self.subTest(name), log:
+                fresh_locks(self)
+                path = self.interrupted_before('startup_init', script)
+                before = self.receipt(path)
+                n = len(self.tcl())
+                rc, result = self.end(path)
+                self.assertEqual(result['outcome'], 'refused')
+                self.assertIn('the startup init is not proven', result['error'])
+                self.assertEqual(self.after(n), ['token?', 'done?'])
+                self.assertEqual(self.receipt(path), before)
+                self.assertKept(path, rc)
+                self.reap()
+
+    def test_a_startup_init_that_failed_or_hung_is_refused(self):
+        for script, state in (({'init': 'event:examine-end'}, 'failed'), ({'init': 'hang'}, 'sent')):
+            with self.subTest(state=state):
+                op = self.session(timeout=1.5, script=script)
+                path = op.session['receipt']
+                self.assertEqual(self.receipt(path)['init'], state)
+                n = len(self.tcl())
+                rc, result = self.end(path, timeout=1)
+                if state == 'failed':
+                    self.assertEqual(result['outcome'], 'refused')
+                    self.assertIn('separately reviewed recovery', result['error'])
+                else:       # still in init: the token is never answered
+                    self.assertEqual(result['outcome'], 'failed')
+                self.assertEqual(self.after(n), [])
+                self.assertKept(path, rc)
+                self.reap()
+
+    def test_contradictory_lifecycle_fields_are_refused(self):
+        path = self.pending()
+        rec = self.receipt(path)
+        for change in ({'startupInit': False}, {'startupInit': 'yes'}, {'startupInit': 1}, {'startupInit': None},
+                       {k: v for k, v in rec.items() if k != 'startupInit'}, {'init': None, 'submitted': 0},
+                       {'init': 'sent', 'submitted': 1}, {'init': 'failed'}, {'submitted': None},
+                       {'submitted': False}, {'submitted': ''}, {'submitted': -1}, {'submitted': 1.0},
+                       {'init': 'ok', 'submitted': None}):
+            with self.subTest(change=change):
+                bad = change if 'argv' in change else {**rec, **change}
+                oe.esp_session.write_receipt(path, bad)
+                n = len(self.tcl())
+                rc, result = self.end(path)
+                self.assertEqual(result['outcome'], 'refused')
+                self.assertIn(oe.NEEDS_RECOVERY, result['error'])
+                self.assertEqual(self.after(n), [])
+                self.assertKept(path, rc)
+        legacy = self.legacy(['init', 'work'])
+        oe.esp_session.write_receipt(legacy, {**self.receipt(legacy), 'startupInit': True})
+        n = len(self.tcl())
+        rc, result = self.end(legacy)
+        self.assertIn("startupInit True contradicts its argv's init mode", result['error'])
+        self.assertEqual(self.after(n), [])
+        self.assertKept(legacy, rc)
+
+    def killed_owner(self, cmds=(), script=None):
+        """The receipt of an OWNER SIGKILLed once its work ran `cmds`, or, with init gated in `script`, once its
+        receipt was written, before the startup init answered (the gate then opens)."""
+        ready, gate = self.root / 'ready', (script or {}).get('init', '').removeprefix('gate:')
+        ready.unlink(missing_ok=True)
+        cfg = {'module': str(SCRIPTS / 'hil_openocd_esp.py'), 'sys': str(self.bus.sys), 'udev': str(self.bus.udev),
+               'locks': self.locks, 'board': BOARD, 'work': str(self.work), 'openocd': str(self.exe),
+               'cmds': list(cmds), 'ready': str(ready)}
+        env = {**os.environ, 'FAKE_SCRIPT': json.dumps(script or {})}
+        owner = subprocess.Popen([sys.executable, '-c', OWNER, json.dumps(cfg)], env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(owner.wait, 10)
+        self.addCleanup(owner.kill)
+        deadline = time.monotonic() + 20
+        while not (ready.exists() if not gate else list(self.work.glob('*/receipt.json'))):
+            self.assertLess(time.monotonic(), deadline, 'the owner never got there')
+            self.assertIsNone(owner.poll())
+            time.sleep(0.05)
+        owner.kill()
+        owner.wait(10)
+        if gate:
+            # the fake binds its Tcl port before its startup init, which the gate holds
+            while not any('startup_init' in e for e in self.events()):
+                self.assertLess(time.monotonic(), deadline, 'the fake never listened')
+                time.sleep(0.05)
+            Path(gate).touch()
+        path, = self.work.glob('*/receipt.json')
+        return str(path)
+
+    def test_a_sigkilled_owner_is_ended_by_reset_run_wherever_it_stopped(self):
+        """Owners killed before their startup init answered (init `sent`, nothing submitted), after init with no
+        command (init ok, nothing submitted) and after a command ran: each closed by `end` with the reviewed end."""
+        for name, cmds, script, init, done in (('before startup', (), {'init': f'gate:{self.root / "gate"}'}, 'sent', ''),
+                                               ('after init', (), None, 'ok', ''),
+                                               ('after a command', ('a',), None, 'ok', '1')):
+            with self.subTest(name):
+                for p in self.work.iterdir():
+                    shutil.rmtree(p)
+                self.locks = fresh_locks(self)
+                path = self.killed_owner(cmds, script)
+                rec = self.receipt(path)
+                self.assertEqual((rec['init'], rec['submitted'], rec['closed']), (init, len(cmds), False))
+                self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': path, 'uid': os.geteuid()}])
+                n = len(self.tcl())
+                rc, result = self.end(path)
+                self.assertEqual((rc, result['outcome'], result.get('done'), result.get('withdrawn')), (0, 'ended', done, True), result)
+                self.assertEqual('init' in result, init == 'sent')
+                # the dead owner's own token check, still queued behind a gated init, may be served first
+                after = self.after(n)
+                self.assertEqual(after[-4:], ['token?', 'done?', 'reset run', 'shutdown'])
+                self.assertIn(after[:-4], ([], ['token?']) if script else ([],))
+                rec = self.receipt(path)
+                self.assertEqual((rec['closed'], rec['cleanup'], rec['init'], rec['submitted']),
+                                 (True, 'done', 'ok', len(cmds) + 1))
+                self.assertFalse(self.alive(rec['pid']))
+                self.assertEqual(oe.pending(SERIAL).read(), [])
+
+    def legacy(self, sent=(), board=BOARD, script=None):
+        """A server started `noinit` and the receipt this provider wrote for it before startup init (no
+        `startupInit`), its gone owner having sent `sent` on its own connection, init first as it did then."""
+        tool, cfgs = oe.find_openocd(str(self.exe)), oe.admit(board)[1]
+        out = Path(tempfile.mkdtemp(prefix='hil_openocd_esp_', dir=self.work))
+        log, path = out / 'openocd.log', str(out / 'receipt.json')
+        log.touch()
+        port, token = oe.esp_session.free_ports(1)[0], 'legacy-token'
+        argv = oe.server_argv(tool, cfgs, oe.adapter_location(board['uid'], cfgs), board['uid'], tcl_port=port,
+                              token=token, log=str(log))
+        argv[-2:-2] = ['-c', 'noinit']
+        env = {**os.environ, 'FAKE_SCRIPT': json.dumps(script or {})}
+        proc = subprocess.Popen(argv, cwd=out, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        oe.esp_session.wait_for(proc, str(log), f'Listening on port {port}', time.monotonic() + 10)
+        rec = {'pid': proc.pid, 'startTime': oe.esp_session.start_time(proc.pid), 'argv': argv,
+               'ports': [None, None, port], 'token': token, 'log': str(log), 'closed': False,
+               'tool': 'hil_openocd_esp', 'init': None, 'submitted': 0, 'serial': board['uid']}
+        oe.esp_session.write_receipt(path, rec)
+        tcl = oe.esp_session.Tcl(port, token, deadline=time.monotonic() + 1)
+        try:
+            for seq, cmd in enumerate(sent, 1):
+                rec.update(submitted=seq, **({'init': 'sent'} if cmd == 'init' else {}))
+                oe.esp_session.write_receipt(path, rec)
+                try:
+                    answer = tcl(oe._wrap(cmd, seq))
+                except TimeoutError:
+                    break
+                if cmd == 'init':
+                    rec['init'] = 'ok' if answer.startswith('HIL-OK') else 'failed'
+                    oe.esp_session.write_receipt(path, rec)
+        finally:
+            tcl.close()
+        return path
+
+    def test_an_old_noinit_server_left_before_init_is_ended_by_shutdown_alone(self):
+        """ci.lan P4: the owner gone before init. A `noinit` server touched no target, so `end` shuts it down
+        without `reset run`."""
+        path = self.legacy()
         n = len(self.tcl())
         rc, result = self.end(path)
         self.assertEqual((rc, result['outcome'], result['done'], result['withdrawn']), (0, 'ended', '', True))
-        self.assertEqual(oe.pending(SERIAL).read(), [], 'end withdrew its own entry, no later recheck needed (#620)')
         self.assertEqual(self.after(n), ['token?', 'done?', 'shutdown'])
         rec = self.receipt(path)
         self.assertEqual((rec['closed'], rec['cleanup'], rec['end']['shutdownOnly']), (True, 'done', 'init never sent'))
         self.assertFalse(self.alive(rec['pid']))
         self.assertEqual(self.signals(), [])
-        self.assertEqual(oe.pending_refusal(SERIAL), '')
-        self.assertEqual(oe.pending(SERIAL).read(), [])
 
-    def test_after_a_failed_or_unproven_init_the_ordinary_end_is_refused(self):
+    def test_an_old_noinit_receipt_after_a_failed_or_unproven_init_is_refused(self):
         for script, state in (({'init': 'err:no device'}, 'failed'), ({'init': 'hang'}, 'sent')):
             with self.subTest(state=state):
-                op = self.session(timeout=1.5, script=script)
-                path = op.session['receipt']
+                path = self.legacy(['init'], script=script)
                 self.assertEqual(self.receipt(path)['init'], state)
                 n = len(self.tcl())
                 rc, result = self.end(path, timeout=2)
@@ -2488,15 +2769,15 @@ class End(SessionCase):
                 self.assertKept(path, rc)
                 self.reap()
 
-    def test_an_orphan_whose_owner_inited_on_its_own_connection_is_not_shut_down(self):
+    def test_an_old_noinit_orphan_whose_owner_inited_on_its_own_connection_is_not_shut_down(self):
         """init ran on the dead owner's connection, so end's `reset run` is refused before 'init': a
         failed reset run, never followed by shutdown, since the server may still reach the target. A USJ
         route is never asked whether its adapter is gone."""
-        path = self.pending(FAKE_CONN_MODE='1')
+        path = self.legacy(['init', 'work'])
         n = len(self.tcl())
         with mock.patch.object(oe, 'adapter_gone', side_effect=AssertionError('asked')):
             rc, result = self.end(path)
-        self.assertEqual(result['outcome'], 'failed')
+        self.assertEqual((result['outcome'], result['done']), ('failed', '2'))
         self.assertNotIn('adapterLoss', result)
         self.assertEqual(self.after(n), ['token?', 'done?', 'reset run'])
         self.assertKept(path, rc)
@@ -2507,31 +2788,45 @@ class End(SessionCase):
         return self.pending(board=FTDI_BOARD, **kw)
 
     def test_an_ftdi_orphan_whose_adapter_is_gone_is_shut_down_alone(self):
-        path = self.ftdi_pending()
-        oe.pending(FTDI_SERIAL).add([{'receipt': path}])
-        n = len(self.tcl())
-        with self.fake_adapter_gone():
-            rc, result = self.end(path)
-        self.assertEqual((rc, result['outcome'], result['targetReset'], result['withdrawn']), (0, 'ended', False, True))
-        self.assertEqual(self.after(n), ['token?', 'done?', 'shutdown'], 'no reset run')
-        rec = self.receipt(path)
-        self.assertEqual(self.asked, [rec['pid']])
-        self.assertEqual((rec['closed'], rec['cleanup'], rec['end']['targetReset']), (True, 'done', False))
-        self.assertIn('POLLHUP', rec['end']['shutdownOnly'])
-        self.assertEqual(rec['submitted'], 2, 'nothing but shutdown was sent')
-        self.assertFalse(self.alive(rec['pid']))
-        self.assertEqual(self.signals(), [])
-        self.assertEqual(oe.pending(FTDI_SERIAL).read(), [])
-        self.assertEqual(self.end(path)[1]['outcome'], 'alreadyEnded')
+        self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
+        for name, make, submitted in (('startup', lambda: self.pending(board=FTDI_BOARD), 1),
+                                      ('noinit', lambda: self.legacy(['init', 'work'], board=FTDI_BOARD), 2)):
+            with self.subTest(name):
+                path = make()
+                oe.pending(FTDI_SERIAL).add([{'receipt': path}])
+                n = len(self.tcl())
+                with self.fake_adapter_gone():
+                    rc, result = self.end(path)
+                self.assertEqual((rc, result['outcome'], result['targetReset'], result['withdrawn']),
+                                 (0, 'ended', False, True))
+                self.assertEqual(self.after(n), ['token?', 'done?', 'shutdown'], 'no reset run')
+                rec = self.receipt(path)
+                self.assertEqual(self.asked, [rec['pid']])
+                self.assertEqual((rec['closed'], rec['cleanup'], rec['end']['targetReset']), (True, 'done', False))
+                self.assertIn('POLLHUP', rec['end']['shutdownOnly'])
+                self.assertEqual(rec['submitted'], submitted, 'nothing but shutdown was sent')
+                self.assertFalse(self.alive(rec['pid']))
+                self.assertEqual(self.signals(), [])
+                self.assertEqual(oe.pending(FTDI_SERIAL).read(), [])
+                self.assertEqual(self.end(path)[1]['outcome'], 'alreadyEnded')
 
     def test_an_ftdi_orphan_whose_adapter_is_not_proven_gone_gets_the_ordinary_end(self):
-        path = self.ftdi_pending(FAKE_CONN_MODE='1')
-        n = len(self.tcl())
-        with self.fake_adapter_gone(gone=False):
-            rc, result = self.end(path)
-        self.assertEqual((result['outcome'], result['adapterLoss']['gone']), ('failed', False))
-        self.assertEqual(self.after(n), ['token?', 'done?', 'reset run'])
-        self.assertKept(path, rc)
+        """A startup-init server lets `end`'s connection reset run; an old `noinit` one refuses it there."""
+        self.bus.add('5-4.4', FTDI_SERIAL, vid_pid=FTDI_VID_PID, dev=52)
+        for name, make, outcome in (('startup', lambda: self.pending(board=FTDI_BOARD), 'ended'),
+                                    ('noinit', lambda: self.legacy(['init', 'work'], board=FTDI_BOARD), 'failed')):
+            with self.subTest(name):
+                path = make()
+                n = len(self.tcl())
+                with self.fake_adapter_gone(gone=False):
+                    rc, result = self.end(path)
+                self.assertEqual((result['outcome'], result['adapterLoss']['gone']), (outcome, False))
+                if outcome == 'ended':
+                    self.assertEqual((rc, self.after(n)), (0, ['token?', 'done?', 'reset run', 'shutdown']))
+                    self.assertFalse(self.alive(self.receipt(path)['pid']))
+                else:
+                    self.assertEqual(self.after(n), ['token?', 'done?', 'reset run'])
+                    self.assertKept(path, rc)
 
     def test_an_ftdi_orphan_with_a_command_not_known_to_have_run_is_never_asked(self):
         path = self.ftdi_pending(script={'work': 'defer'})
