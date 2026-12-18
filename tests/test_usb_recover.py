@@ -284,7 +284,15 @@ class Shield(Tree):
 
 
 SLEEP = f'#!/bin/sh\nexec {shutil.which("sleep")} 0.05\n'   # resolved before the stub shadows it on PATH
+# a stub's re-enumeration of $TARGET: a copy (new inode) behind the same link, the original kept as $old.gone
+REENUM_SH = ('old=$(readlink "$USB_RECOVER_SYSFS/bus/usb/devices/$TARGET"); '
+             'mv "$old" "$old.gone" && cp -r "$old.gone" "$old"')
 UDEVADM = '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$UDEVADM_ARGV"\n[ -n "$UDEVADM_PATH" ] || exit 1\necho "$UDEVADM_PATH"\n'
+
+
+def default_signals():
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):    # a worker may start us with SIGINT ignored
+        signal.signal(sig, signal.SIG_DFL)
 
 
 class VerbTree(Tree):
@@ -329,6 +337,22 @@ class VerbTree(Tree):
 
     def verb(self, *args, ok=True, code=None, **env):
         return self.run_script(*args, ok=ok, env={**self.stub_env, **env}, code=code)
+
+    def start(self, *args, **env):
+        """The script in the background, in its own process group, for a test to signal."""
+        e = {**os.environ, 'USB_RECOVER_SYSFS': str(self.sys), 'USB_RECOVER_STATE': str(self.state),
+             **self.stub_env, **env}
+        p = subprocess.Popen(['bash', str(SCRIPT), *args], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, start_new_session=True, preexec_fn=default_signals)
+        self.addCleanup(p.wait)
+        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL))
+        return p
+
+    def reap_survivor(self, pidfile):
+        """The pid a stub left in PIDFILE when it outlived the script, killed at cleanup."""
+        pid = int(Path(pidfile).read_text())
+        self.addCleanup(lambda: os.path.exists(f'/proc/{pid}') and os.kill(pid, signal.SIGKILL))
+        return pid
 
     def fifo(self, path):
         """Replace the attribute with a FIFO held open here, so every write to it is kept in order."""
@@ -469,7 +493,7 @@ UHUBCTL_CALLED = '#!/bin/sh\necho "$@" >> "$UHUBCTL_CALLS"\n'   # neither cycle 
 REENUM_SLEEP = f'''#!/bin/sh
 [ -n "$OFF_HANG" ] && [ "$1" = 2 ] && exec {shutil.which("sleep")} 30
 if [ -n "$REENUM" ] && [ "$(wc -l < "$WRITES" 2>/dev/null)" = 2 ] && [ ! -e "$REENUM.done" ]; then
-  old=$(readlink "$USB_RECOVER_SYSFS/bus/usb/devices/$TARGET"); mv "$old" "$old.gone" && cp -r "$old.gone" "$old"
+  {REENUM_SH}
   touch "$REENUM.done"
 fi
 exec {shutil.which("sleep")} 0.05
@@ -504,15 +528,8 @@ class HubCycle(VerbTree):
         self.stub_env.update(UHUBCTL_CALLS=str(self.uhubctl_calls), DISABLE=str(self.disable),
                              WRITES=str(self.write_log), USB_RECOVER_PORT_WRITE_TIMEOUT='1')
 
-    def cycle(self, *args, ok=True, code=None, **env):
-        e = {**os.environ, 'USB_RECOVER_SYSFS': str(self.sys), 'USB_RECOVER_STATE': str(self.state),
-             **self.stub_env, **env}
-        r = subprocess.run(['bash', str(SCRIPT), 'hub-cycle', *args], env=e, capture_output=True, text=True)
-        if code is not None:
-            self.assertEqual(r.returncode, code, r.stdout + r.stderr)
-        elif ok:
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        return r.stdout + r.stderr
+    def cycle(self, *args, code=None, **env):
+        return self.verb('hub-cycle', *args, code=code, **env)
 
     def written(self):
         return self.write_log.read_text().split() if self.write_log.exists() else []
@@ -579,10 +596,7 @@ class HubCycle(VerbTree):
 
     def test_a_group_signal_during_the_off_delay_still_powers_the_port_back_on(self):
         """hil_reserve forwards SIGTERM to the command's process group, sleep included."""
-        e = {**os.environ, 'USB_RECOVER_SYSFS': str(self.sys), 'USB_RECOVER_STATE': str(self.state),
-             **self.stub_env, 'OFF_HANG': '1'}
-        p = subprocess.Popen(['bash', str(SCRIPT), 'hub-cycle', '13-1.6'], env=e, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        p = self.start('hub-cycle', '13-1.6', OFF_HANG='1')
         for _ in range(500):
             if self.written() == ['1']:
                 break
@@ -596,10 +610,7 @@ class HubCycle(VerbTree):
         self.assertEqual(self.disable.read_text().strip(), '0')
 
     def test_an_interrupted_cycle_powers_the_port_back_on_and_fails(self):
-        e = {**os.environ, 'USB_RECOVER_SYSFS': str(self.sys), 'USB_RECOVER_STATE': str(self.state),
-             **self.stub_env, 'HANG_VALUE': '1'}
-        p = subprocess.Popen(['bash', str(SCRIPT), 'hub-cycle', '13-1.6'], env=e, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True)
+        p = self.start('hub-cycle', '13-1.6', HANG_VALUE='1')
         for _ in range(200):
             if self.written():
                 break
@@ -617,7 +628,7 @@ class HubCycle(VerbTree):
 AUTH_SH = f'''#!/bin/sh
 [ "$1" = -c ] || exec {shutil.which("sh")} "$@"
 if [ -n "$REPLACE" ] && [ ! -e "$REPLACE" ]; then
-  old=$(readlink "$USB_RECOVER_SYSFS/bus/usb/devices/$TARGET"); mv "$old" "$old.gone" && cp -r "$old.gone" "$old"
+  {REENUM_SH}
   echo new > "$old/authorized"; touch "$REPLACE"
 fi
 echo "$5 $(pwd -P)" >> "$WRITES"
@@ -631,16 +642,11 @@ exec {shutil.which("sh")} "$@"
 AUTH_SLEEP = f'''#!/bin/sh
 [ -n "$SETTLE_HANG" ] && [ "$1" = 1 ] && touch "$SETTLE_HANG" && exec {shutil.which("sleep")} 30
 if [ -n "$SETTLE_REPLACE" ] && [ "$1" = 1 ]; then
-  old=$(readlink "$USB_RECOVER_SYSFS/bus/usb/devices/$TARGET"); mv "$old" "$old.gone" && cp -r "$old.gone" "$old"
+  {REENUM_SH}
   echo new > "$old/authorized"
 fi
 exec {shutil.which("sleep")} 0.05
 '''
-
-
-def default_signals():
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):    # a worker may start us with SIGINT ignored
-        signal.signal(sig, signal.SIG_DFL)
 
 
 @unittest.skipIf(os.geteuid() == 0, 'the fake-tree seams are ignored under root')
@@ -676,21 +682,6 @@ class HubAuthorize(VerbTree):
 
     def values(self):
         return [v for v, _ in self.written()]
-
-    def reap_survivor(self):
-        pid = int(Path(str(self.write_log) + '.pid').read_text())
-        self.addCleanup(lambda: os.path.exists(f'/proc/{pid}') and os.kill(pid, signal.SIGKILL))
-        return pid
-
-    def start(self, *args, **env):
-        e = {**os.environ, 'USB_RECOVER_SYSFS': str(self.sys), 'USB_RECOVER_STATE': str(self.state),
-             **self.stub_env, **env}
-        p = subprocess.Popen(['bash', str(SCRIPT), 'hub-authorize', '13-1', self.token(), *args], env=e,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
-                             preexec_fn=default_signals)
-        self.addCleanup(p.wait)
-        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL))
-        return p
 
     def await_file(self, path):
         for _ in range(500):
@@ -752,7 +743,7 @@ class HubAuthorize(VerbTree):
         (self.hub / 'authorized').write_text('0\n')
         self.assertIn("13-1's authorized reads '0', not 1", self.verb('hub-authorize', '13-1', tok, code=3))
         (self.hub / 'authorized').unlink()
-        self.assertIn('13-1 has no authorized file', self.verb('hub-authorize', '13-1', tok, code=3))
+        self.assertIn("cannot read 13-1's authorized", self.verb('hub-authorize', '13-1', tok, code=3))
         self.assertEqual(self.written(), [])
 
     def test_a_hub_replaced_after_the_check_is_never_written_through_the_busport(self):
@@ -785,20 +776,20 @@ class HubAuthorize(VerbTree):
 
     def test_a_surviving_deauthorization_gets_no_competing_write(self):
         out = self.verb('hub-authorize', '13-1', self.token(), code=1, SURVIVE_VALUE='0')
-        pid = self.reap_survivor()
+        pid = self.reap_survivor(f'{self.write_log}.pid')
         self.assertIn(f'failed (off 125, on 0); authorization not attempted: pid {pid} survived', out)
         self.assertEqual(self.values(), ['0'])
 
     def test_a_surviving_authorization_is_reported(self):
         out = self.verb('hub-authorize', '13-1', self.token(), code=1, SURVIVE_VALUE='1')
-        pid = self.reap_survivor()
+        pid = self.reap_survivor(f'{self.write_log}.pid')
         self.assertIn(f'(off 0, on 125); authorization NOT restored (125): pid {pid} survived', out)
 
     def test_a_signal_during_the_deauthorization_still_authorizes(self):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(sig=sig.name):
                 self.write_log.unlink(missing_ok=True)
-                p = self.start(HANG_VALUE='0')
+                p = self.start('hub-authorize', '13-1', self.token(), HANG_VALUE='0')
                 self.await_file(self.write_log)
                 p.send_signal(sig)
                 out, _ = p.communicate(timeout=10)
@@ -808,7 +799,7 @@ class HubAuthorize(VerbTree):
 
     def test_a_group_signal_during_the_settle_still_authorizes(self):
         hang = Path(self.td.name) / 'settling'
-        p = self.start(SETTLE_HANG=str(hang))
+        p = self.start('hub-authorize', '13-1', self.token(), SETTLE_HANG=str(hang))
         for _ in range(500):
             if hang.exists():
                 break
@@ -841,7 +832,7 @@ case "$mode" in
 esac
 [ "$1" = check ] && echo 189:1536:4242
 if [ "$1" = on ] && [ -n "$REENUM" ]; then
-  old=$(readlink "$USB_RECOVER_SYSFS/bus/usb/devices/$TARGET"); mv "$old" "$old.gone" && cp -r "$old.gone" "$old"
+  {REENUM_SH}
 fi
 exit 0
 '''
@@ -876,15 +867,6 @@ class RootCycle(VerbTree):
     def ran(self):
         return [line.split()[0] for line in self.calls.read_text().splitlines()] if self.calls.exists() else []
 
-    def start(self, **env):
-        e = {**os.environ, 'USB_RECOVER_SYSFS': str(self.sys), 'USB_RECOVER_STATE': str(self.state),
-             **self.stub_env, **env}
-        p = subprocess.Popen(['bash', str(SCRIPT), 'root-cycle', '13-1.6'], env=e, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        self.addCleanup(p.wait)
-        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL))
-        return p
-
     def signal_on_hang(self, p, group=True):
         """SIGTERM once a stub entered its hang: to the process group, or to the shell only."""
         hang = Path(str(self.calls) + '.hang')
@@ -899,11 +881,6 @@ class RootCycle(VerbTree):
             p.send_signal(signal.SIGTERM)
         out, _ = p.communicate(timeout=10)
         return p.returncode, out
-
-    def reap_survivor(self):
-        pid = int(Path(str(self.calls) + '.pid').read_text())
-        self.addCleanup(lambda: os.path.exists(f'/proc/{pid}') and os.kill(pid, signal.SIGKILL))
-        return pid
 
     def test_check_off_on_go_to_the_root_port_and_success_needs_a_new_inode(self):
         out = self.cycle('13-1.6', 'PROBE-SN', code=0, REENUM='1')
@@ -951,7 +928,8 @@ class RootCycle(VerbTree):
                 self.assertIn(says, out)
                 self.assertEqual(self.ran(), ['check'])
                 if mode == 'survive':
-                    self.assertIn(f'pid {self.reap_survivor()} survived; nothing switched, no further request', out)
+                    pid = self.reap_survivor(f'{self.calls}.pid')
+                    self.assertIn(f'pid {pid} survived; nothing switched, no further request', out)
 
     def test_a_failed_or_hung_off_still_powers_the_port_back_on_and_fails(self):
         for mode, code in (('fail', 1), ('hang', 124), ('refuse', 3)):
@@ -969,24 +947,25 @@ class RootCycle(VerbTree):
 
     def test_a_surviving_off_sends_no_on(self):
         out = self.cycle('13-1.6', code=1, RPC_off='survive')
-        pid = self.reap_survivor()
+        pid = self.reap_survivor(f'{self.calls}.pid')
         self.assertIn(f'failed (off 125, on 0); power-on not attempted: pid {pid} survived', out)
         self.assertEqual(self.ran(), ['check', 'off'])
 
     def test_a_surviving_on_is_reported(self):
         out = self.cycle('13-1.6', code=1, RPC_on='survive')
-        pid = self.reap_survivor()
+        pid = self.reap_survivor(f'{self.calls}.pid')
         self.assertIn(f'(off 0, on 125); power-on NOT restored (125): pid {pid} survived', out)
 
     def test_a_group_signal_during_the_check_aborts_without_the_power_off(self):
-        rc, out = self.signal_on_hang(self.start(RPC_check='hang'))
+        rc, out = self.signal_on_hang(self.start('root-cycle', '13-1.6', RPC_check='hang'))
         self.assertEqual(rc, 1, out)
         self.assertIn('interrupted before the power-off; nothing switched', out)
         self.assertEqual(self.ran(), ['check'])
 
     def test_a_signal_to_the_shell_during_a_check_that_succeeds_aborts_without_the_power_off(self):
         """The check completes and prints its token; the checks before the off still stop it."""
-        p = self.start(RPC_check='slow', USB_RECOVER_PORT_WRITE_TIMEOUT='10')   # well inside the bound
+        p = self.start('root-cycle', '13-1.6', RPC_check='slow',
+                       USB_RECOVER_PORT_WRITE_TIMEOUT='10')                  # well inside the bound
         rc, out = self.signal_on_hang(p, group=False)
         self.assertNotIn('failed (', out)
         self.assertEqual(rc, 1, out)
@@ -1007,7 +986,7 @@ class RootCycle(VerbTree):
                           ({'OFF_HANG': '1'}, 'failed (off 0, on 0, interrupted)')):
             with self.subTest(env=env):
                 self.calls.unlink(missing_ok=True)
-                rc, out = self.signal_on_hang(self.start(**env))
+                rc, out = self.signal_on_hang(self.start('root-cycle', '13-1.6', **env))
                 self.assertEqual(rc, 1, out)
                 self.assertIn(f'{says}; power-on restored', out)
                 self.assertEqual(self.ran(), ['check', 'off', 'on'])

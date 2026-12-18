@@ -503,7 +503,6 @@ case "$action" in
       if [ "$have" = - ]; then have=$(cat "$field" 2>/dev/null) || refuse "hub-authorize: cannot read $target's $field"; fi
       [ "$have" = "$want" ] || refuse "hub-authorize: $target's $field is '$have', the token's is '$want' — stale busport or a replaced device, refusing"
     done
-    [ -e authorized ] || refuse "hub-authorize: $target has no authorized file"
     auth=$(cat authorized 2>/dev/null) || refuse "hub-authorize: cannot read $target's authorized"
     [ "$auth" = 1 ] || refuse "hub-authorize: $target's authorized reads '$auth', not 1; refusing"
     echo "hub-authorize: $target is hub $want_vid:$want_pid (bus $want_bus dev $want_num); writing 0, then 1 after ${AUTH_SETTLE_SECS} s, to its authorized"
