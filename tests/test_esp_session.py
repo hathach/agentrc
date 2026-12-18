@@ -800,6 +800,16 @@ class TclKept(unittest.TestCase):
             self.addCleanup(patch.stop)
         return tcl
 
+    def interrupt_in(self, seconds):
+        """A real SIGINT to this process while the main thread blocks in a socket wait."""
+        if os.name == 'nt':
+            self.skipTest('Windows has no SIGINT to interrupt a blocked socket wait, and os.kill with it '
+                          'terminates the process')
+        timer = threading.Timer(seconds, os.kill, (os.getpid(), signal.SIGINT))
+        self.addCleanup(timer.join)
+        self.addCleanup(timer.cancel)      # never fires into the next test
+        timer.start()
+
     @staticmethod
     def interrupt_at(name, n):
         def on(at, count):
@@ -851,14 +861,14 @@ class TclKept(unittest.TestCase):
 
     def test_an_interrupt_in_an_unnumbered_command_drops_the_connection(self):
         tcl = self.tcl()
-        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        self.interrupt_in(0.3)
         with self.assertRaises(KeyboardInterrupt):
             tcl('q')
         self.assertDropped(tcl)
 
     def test_an_interrupt_awaiting_the_answer_keeps_it_for_finish(self):
         tcl = self.tcl()
-        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        self.interrupt_in(0.3)
         self.interrupted(tcl, seq=7)
         self.assertEqual((tcl.phase, tcl.seq), ('sent', 7))
         self.assertIsNotNone(tcl.sock)
@@ -899,7 +909,7 @@ class TclKept(unittest.TestCase):
 
     def test_an_eof_while_finishing_drops_the_connection(self):
         tcl = self.tcl()
-        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        self.interrupt_in(0.3)
         self.interrupted(tcl)
         self.peer.send(b'HIL-OK pa')
         self.peer.hang_up()
@@ -927,7 +937,7 @@ class TclKept(unittest.TestCase):
 
     def test_finish_is_bounded_by_its_deadline(self):
         tcl = self.tcl()
-        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        self.interrupt_in(0.3)
         self.interrupted(tcl)
         t0 = time.monotonic()
         with self.assertRaises(TimeoutError):
@@ -943,7 +953,7 @@ class TclKept(unittest.TestCase):
     def test_without_keep_on_interrupt_an_interrupt_drops_the_connection(self):
         tcl = es.Tcl(self.peer.port, 'tok', deadline=time.monotonic() + 5)
         self.addCleanup(tcl.close)
-        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        self.interrupt_in(0.3)
         with self.assertRaises(KeyboardInterrupt):
             tcl('cmd')
         self.assertDropped(tcl)
