@@ -1953,6 +1953,26 @@ class HubRestoration(HubTargetFixture):
         got = self.gaps(probes, before, rosters)
         self.assertIn('evk: probe 987654321 not under 3-1.4', got)
 
+    def test_a_jlink_admitted_unpadded_by_udev_is_back_with_its_padded_sysfs_serial(self):
+        roster = Path(self.td.name) / 'evk.json'
+        roster.write_text(json.dumps({'boards': [{'name': 'evk', 'uid': 'EVK-DUT',
+                                                  'flasher': {'name': 'jlink', 'uid': '987654321'}}]}))
+        rosters = hr.load_rosters([str(roster)])
+        shutil.rmtree(self.sys / '3-1.4.2')
+        (self.sys / '3-1.4.1' / 'serial').unlink()                  # wedged: udev's record admits it
+        self.dev('3-1.4.1', vid='1366', udev='987654321')
+        probes = hr.declared_probes(rosters, ['evk'])
+        before = hr.check('3-1.4', rosters, 5, 'target', HUB_ID)
+        self.assertEqual(before['3-1.4.1']['identity'], '987654321')
+        self.dev('3-1.4.1', vid='1366', serial='000987654321')       # back, as the probe spells it
+        self.assertEqual(self.gaps(probes, before, rosters), [])
+        (self.sys / '3-1.4.1' / 'serial').write_text('000987654322\n')
+        self.assertIn('3-1.4.1 (serial 987654321 (udev)) not back: serial 000987654322',
+                      self.gaps(probes, before, rosters))
+        self.dev('3-1.4.1', vid='0483', serial='000987654321')       # not a J-Link: padding is no match
+        self.assertIn('3-1.4.1 (serial 987654321 (udev)) not back: serial 000987654321',
+                      self.gaps(probes, before, rosters))
+
 
 @unittest.skipIf(os.geteuid() == 0, 'the fake-tree seams are ignored under root')
 class HubAuthorizeScript(HubTargetFixture):

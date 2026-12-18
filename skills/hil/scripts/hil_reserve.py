@@ -876,6 +876,9 @@ def hub_gaps(before, busport, hub_id, probes, rosters, deadline, seen):
         if name == busport:
             continue
         got = after.get(name)
+        if got and got['serial'] is not None and (number := _jlink_number(n)) in rosters['jlink'] \
+                and _jlink_number(got) == number:
+            continue                      # one J-Link serial, padded or not, as _judge covers it
         if p := _not_back(name, n, got):
             problems.append(p)
         elif n['identity'] is None and (got['cls'], got['vid'], got['pid']) != (n['cls'], n['vid'], n['pid']):
