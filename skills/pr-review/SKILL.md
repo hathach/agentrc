@@ -79,8 +79,8 @@ the rig), while the selector (§2) runs.
 `approve-ci` (§2) has the launcher approve the head's Actions runs held for a maintainer's approval, a fork PR's, once
 judged safe: here, after prepare and before chief is launched; chief and pr-babysit never approve. Run `ci_approval.py
 inspect` from the checkout's top level. `held: []` ends the step: nothing waits. A moved head, a PR not from a fork, a
-changed path under `.github/` or a base branch moved since prepare (prepare again) refuses, withholding every run for
-that reason. Otherwise it names the inspection file, the facts the tooling unit judges.
+changed path under `.github/` or a base branch moved since prepare (prepare again) refuses (an `{"error"}`, below).
+Otherwise it names the inspection file, the facts the tooling unit judges.
 
 The tooling unit, then dispatched even when `tooling` is empty and given that file, reads the whole PR diff (`git diff
 <mergeBase> <head>`), not only `tooling`: a file such as `test/unit-test/project.yml` runs at test time without matching
@@ -292,7 +292,9 @@ recipe does not settle, go to step 7 with their error or `why`.
       1 to 4 then run on the recheck's head, its hardware rows from runs on that head.
 7. Report the verdict and its reasons, the counts, coverage lost, the CI and
    HIL rows, the receipts, under `approve-ci` the held runs approved, withheld with their reasons, and uncertain, read
-   from the approval's receipts (the last `approve` record, its `refused`, and the outcomes after it) and that error,
+   from the approval's receipts (the last `approve` record whose `head` is the reviewed head, its `refused`, and the
+   outcomes after it; with no record for that head, that head's inspection result if there is one, else that approval
+   was not inspected for it) and that error,
    a run whose last `send` line has no outcome after it other than `uncertain` or `withheld` being uncertain,
    whatever a later error or refusal says, `post.py`'s `firstLineUnchecked`
    and `resolved` (each thread it resolved, deferred, held or found resolved),
