@@ -626,9 +626,14 @@ echo "$5 $(pwd -P)" >> "$WRITES"
 if [ "$5" = "$SURVIVE_VALUE" ]; then echo $$ > "$WRITES.pid"; trap '' USR2; exec {shutil.which("sleep")} 30 >/dev/null 2>&1; fi
 exec {shutil.which("sh")} "$@"
 '''
-# SETTLE_HANG stretches the settle (`sleep 1`) so a test can interrupt it
+# SETTLE_HANG stretches the settle (`sleep 1`) so a test can interrupt it; SETTLE_REPLACE
+# re-enumerates the target during it, between the 0-write and the 1-write
 AUTH_SLEEP = f'''#!/bin/sh
 [ -n "$SETTLE_HANG" ] && [ "$1" = 1 ] && touch "$SETTLE_HANG" && exec {shutil.which("sleep")} 30
+if [ -n "$SETTLE_REPLACE" ] && [ "$1" = 1 ]; then
+  old=$(readlink "$USB_RECOVER_SYSFS/bus/usb/devices/$TARGET"); mv "$old" "$old.gone" && cp -r "$old.gone" "$old"
+  echo new > "$old/authorized"
+fi
 exec {shutil.which("sleep")} 0.05
 '''
 
@@ -755,6 +760,14 @@ class HubAuthorize(VerbTree):
         self.assertIn('authorization sequence completed', out)
         gone = str(self.targets / '13-1.gen1.gone')
         self.assertEqual(self.written(), [['0', gone], ['1', gone]])
+        self.assertEqual((self.hub / 'authorized').read_text(), 'new\n')    # the replacement is untouched
+
+    def test_a_hub_replaced_during_the_settle_gets_its_authorization_in_the_retained_directory(self):
+        out = self.verb('hub-authorize', '13-1', self.token(), code=0, SETTLE_REPLACE='1')
+        self.assertIn('authorization sequence completed', out)
+        gone = self.targets / '13-1.gen1.gone'
+        self.assertEqual(self.written(), [['0', str(self.hub)], ['1', str(gone)]])   # the 0 went in before the move
+        self.assertEqual((gone / 'authorized').read_text(), '1\n')
         self.assertEqual((self.hub / 'authorized').read_text(), 'new\n')    # the replacement is untouched
 
     def test_a_failed_or_hung_deauthorization_is_followed_by_one_authorization(self):
