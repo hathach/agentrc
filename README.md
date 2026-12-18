@@ -364,7 +364,7 @@ submits under its own PR review exception, as `skills/pr-review/SKILL.md` asks
 it, an auto-fix review with the babysitting of its repairs; its pending reviews
 need no grant, under chief's standing exception. A review's `approve-ci` approval of held CI runs happens in the
 launching session before the launch (`skills/pr-review/SKILL.md` §1), never in chief, whose task carries only the
-path of its receipts, or the step's error when it left none, for the report.
+path of its receipts, when they exist, and the step's error, if any, for the report.
 Leave the checkout to chief until it exits.
 
 ## Starting a session

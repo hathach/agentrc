@@ -94,7 +94,7 @@ program, and the unit reads its diff for what the host sees: USB classes, HID, d
 conclusion resting on USB protocol behaviour needs `read-doc` evidence, and without it the verdict is `withhold`. No
 repository is assumed to be set up like tinyusb. It answers `{inspection: <digest>, repo, pr, head, runs: [{id,
 attempt}], verdict: safe|withhold, reasons, sources}`, `sources` naming as `OWNER/REPO@REF` every separately pinned
-workflow or action source it relied on, this repository's included (`OWNER/THIS_REPO/...@release`), other than the base
+workflow or action source it relied on, this repository's included (`OWNER/THIS_REPO@release`), other than the base
 and default branch tips, and the launcher writes that to a file. A source the inspection did not fingerprint takes
 `inspect --source <it>` and an assessment of the new inspection.
 
@@ -102,10 +102,11 @@ Whatever the verdict, the launcher then writes the grant record `{words: the req
 restrictions: [each later restriction, verbatim]}` and runs `ci_approval.py approve`, with `--withhold <why>` when a
 conflict (§2) or a restriction rules a run out. It checks the PR, the fingerprints and each run again before each POST.
 A `withhold` verdict, `--withhold` or a refusal approves nothing; every outcome and refusal, with its reason, is
-appended to the receipts beside the ledger, whose path `approve` prints as `receipts`. Only an `{"error"}`, from
-`inspect` or from an `approve` with no valid grant or assessment of this PR and head to record, leaves no receipts: the
-launcher reports it verbatim as why every run is withheld. An approval is never a HIL row or green CI: the run reads CI
-as it stands after it (§4 step 1).
+appended to the receipts, `agentrc/pr-review/<OWNER>__<REPO>/<N>/ci-approval.jsonl` under the checkout's git common
+directory, which `approve` prints as `receipts`. Only an `{"error"}`, from `inspect` or from an `approve` with no valid
+grant or assessment of this PR and head to record, adds none and sends nothing: the launcher reports it verbatim as why
+each run is withheld that no earlier receipt shows approved, no longer held or uncertain (§4 step 7). An approval is
+never a HIL row or green CI: the run reads CI as it stands after it (§4 step 1).
 
 ## 2. Read the choices
 
@@ -224,8 +225,8 @@ the PR, repository, head, prepare's JSON line, the board choice (and the local
 entry), the mode, the tooling summary, the request verbatim with any later restriction (copied
 verbatim by a relaunch of the same unfinished review on the same pinned head),
 the head repository and branch, the worktree, under auto-fix the launcher's
-checkout top level, under `approve-ci` the path of the approval's receipts (`approve`'s `receipts`), or, when it left
-none, the step's `{"error"}` or `held: []` verbatim, for its report only, `Merge grant: none`, and this
+checkout top level, under `approve-ci` the receipts' path (§1) whenever that file exists and the step's `{"error"}`
+or `held: []` verbatim when it ended so, for its report only, `Merge grant: none`, and this
 sequence:
 
 1. `prepare.py --check` in the worktree; a moved head stops the run.
@@ -291,8 +292,9 @@ recipe does not settle, go to step 7 with their error or `why`.
       1 to 4 then run on the recheck's head, its hardware rows from runs on that head.
 7. Report the verdict and its reasons, the counts, coverage lost, the CI and
    HIL rows, the receipts, under `approve-ci` the held runs approved, withheld with their reasons, and uncertain, read
-   from the approval's receipts (the last `approve` record, its `refused`, and the outcomes after it) or from that
-   error, `post.py`'s `firstLineUnchecked`
+   from the approval's receipts (the last `approve` record, its `refused`, and the outcomes after it) and that error,
+   a run whose last `send` line has no outcome after it other than `uncertain` or `withheld` being uncertain,
+   whatever a later error or refusal says, `post.py`'s `firstLineUnchecked`
    and `resolved` (each thread it resolved, deferred, held or found resolved),
    and the result's `heldThreads`; never the draft's text. A recheck also
    reports its scope base and `suppressedNits`, the new nits it did not raise.
