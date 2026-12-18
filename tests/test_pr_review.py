@@ -4283,7 +4283,8 @@ class ApprovalGitHub(FakeGitHub):
         # 'not-installed' and 'not-started' (gh never ran)
         self.approve_fails = {}
         self.on_approve = None
-        self.other_prs = []  # other PRs from the PR's head repository and branch: {number, headRefOid[, state]}
+        # other PRs from the PR's head repository and branch: {number, headRefOid[, state, created_at, closed_at]}
+        self.other_prs = []
         self.events = []  # the PR's issue events
         self.opened = '2026-01-01T00:00:00Z'
         # the base branch's updates, newest first: {before, after, timestamp, activity_type}; None reads one creation
@@ -4321,8 +4322,10 @@ class ApprovalGitHub(FakeGitHub):
         if path == f'repos/{REPO}/pulls':
             q = {k: urllib.parse.unquote(v) for k, v in (q.split('=', 1) for q in query.split('&'))}
             assert '--paginate' in argv and (q['head'], q['state']) == ('contrib:feature', 'all'), argv
-            rest = lambda p: {'number': p['number'], 'state': p.get('state', 'open'), 'head': {'sha': p['headRefOid']}}  # noqa: E731
-            return 0, json.dumps([[rest({'number': PR, 'headRefOid': self.head})], [rest(p) for p in self.other_prs]])
+            rest = lambda p: {'number': p['number'], 'state': p.get('state', 'open'), 'head': {'sha': p['headRefOid']},  # noqa: E731
+                              **{k: p[k] for k in ('created_at', 'closed_at') if k in p}}
+            return 0, json.dumps([[rest({'number': PR, 'headRefOid': self.head, 'created_at': self.opened})],
+                                  [rest(p) for p in self.other_prs]])
         if path == f'repos/{REPO}/issues/{PR}/events':
             assert '--paginate' in argv, argv
             return 0, json.dumps([self.events])
@@ -4451,6 +4454,8 @@ class CiApproval(Case):
             self.inspect()
 
     def test_a_moved_head_a_pr_not_from_a_fork_an_unpinned_base_or_source_refuses_inspect(self):
+        closed_sibling = {'number': PR + 1, 'headRefOid': 'f' * 40, 'state': 'closed', 'created_at': '2025-12-01T00:00:00Z',
+                          'closed_at': '2099-01-02T00:00:00Z'}
         for what, change, want in (
             ('head moved', lambda: setattr(self.gh, 'head', 'f' * 40), f'the PR head moved to {"f" * 40}'),
             ('closed', lambda: setattr(self.gh, 'pr_state', 'CLOSED'), 'the PR is closed'),
@@ -4468,9 +4473,30 @@ class CiApproval(Case):
             ('a retargeted PR', lambda: self.gh.events.extend([{'event': 'labeled', 'created_at': '2026-01-02T00:00:00Z'},
                                                                {'event': 'base_ref_changed', 'created_at': '2026-01-03T00:00:00Z'}]),
              "base branch changed at 2026-01-03T00:00:00Z"),
+            ('a PR GitHub retargeted when its base branch was merged and deleted',
+             lambda: self.gh.events.append({'event': 'automatic_base_change_succeeded', 'created_at': '2026-01-03T00:00:00Z'}),
+             "base branch changed at 2026-01-03T00:00:00Z"),
+            ('an automatic retarget that failed',
+             lambda: self.gh.events.append({'event': 'automatic_base_change_failed', 'created_at': '2026-01-03T00:00:00Z'}),
+             "base branch changed at 2026-01-03T00:00:00Z"),
             ('other events of the PR', lambda: self.gh.events.append({'event': 'labeled', 'created_at': '2026-01-02T00:00:00Z'}), None),
             ('the PR events unreadable', lambda: setattr(self.gh, 'events', {'message': 'x'}), 'events of #'),
-            ('another PR from the branch at another head', lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': 'f' * 40}), None),
+            ('a PR from the branch it replaced, closed before the runs',
+             lambda: self.gh.other_prs.append({**closed_sibling, 'closed_at': '2026-01-01T00:00:00Z'}), None),
+            ('a closed PR from the branch, open when a run was created, its branch pushed back since',
+             lambda: self.gh.other_prs.append(closed_sibling),
+             rf'PR #{PR + 1} \(closed\) from contrib:feature was open from 2025-12-01T00:00:00Z to 2099-01-02T00:00:00Z, '
+             rf'when held runs {A}, {B} were created'),
+            ('a run created within seconds of another PR from the branch closing',
+             lambda: self.gh.other_prs.append({**closed_sibling, 'closed_at': '2098-12-31T23:59:58Z'}), rf'PR #{PR + 1} \(closed\) from'),
+            ('an open PR from the branch at another head',
+             lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': 'f' * 40, 'created_at': '2026-01-01T00:00:00Z'}),
+             rf'PR #{PR + 1} \(open\) from contrib:feature was open from 2026-01-01T00:00:00Z to now'),
+            ('a PR from the branch with no creation time',
+             lambda: self.gh.other_prs.append({k: v for k, v in closed_sibling.items() if k != 'created_at'}), f'PR #{PR + 1} reads no time'),
+            ('a closed PR from the branch with no closing time',
+             lambda: self.gh.other_prs.append({k: v for k, v in closed_sibling.items() if k != 'closed_at'}),
+             f'PR #{PR + 1} from contrib:feature is closed and reads no closing time'),
             ('a run naming another PR', lambda: self.gh.runs[A].update(pull_requests=[{'number': PR + 1}]), rf'names PRs \[{PR + 1}\]'),
             ('a run of another branch', lambda: self.gh.runs[B].update(head_branch='other'), 'triggered from contrib/r:other'),
             ('a run of another repository', lambda: self.gh.runs[B].update(head_repository={'full_name': 'x/r'}), 'triggered from x/r:feature'),
@@ -4544,6 +4570,10 @@ class CiApproval(Case):
             ('another PR on the head', lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': self.head}), rf'PR #{PR + 1} \(open\)'),
             ('a closed PR on the head', lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': self.head, 'state': 'closed'}),
              rf'PR #{PR + 1} \(closed\)'),
+            ('a closed PR from the branch, open when a run was created',
+             lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': 'f' * 40, 'state': 'closed',
+                                               'created_at': '2025-12-01T00:00:00Z', 'closed_at': '2099-01-02T00:00:00Z'}),
+             rf'PR #{PR + 1} \(closed\) from contrib:feature was open'),
             ('a run of another branch', lambda: self.gh.runs[A].update(head_branch='other'), 'triggered from contrib/r:other'),
         ):
             with self.subTest(what):
@@ -4586,6 +4616,15 @@ class CiApproval(Case):
         got = self.approve(self.inputs(insp))
         self.assertEqual(self.outcomes(got), [(A, 'approved', True), (B, 'withheld', False)])
         self.assertRegex(got['runs'][1]['why'], rf'PR #{PR + 1} \(open\) shares head')
+        self.assertEqual(self.gh.approves, [A])
+
+    def test_another_pr_from_the_branch_open_when_the_runs_were_created_read_between_two_posts_withholds_the_rest(self):
+        insp = self.inspect()
+        self.gh.on_approve = lambda rid: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': 'f' * 40, 'state': 'closed',
+                                                                   'created_at': '2026-01-01T00:00:00Z', 'closed_at': '2099-01-02T00:00:00Z'})
+        got = self.approve(self.inputs(insp))
+        self.assertEqual(self.outcomes(got), [(A, 'approved', True), (B, 'withheld', False)])
+        self.assertRegex(got['runs'][1]['why'], rf'PR #{PR + 1} \(closed\) from contrib:feature was open .* when held runs {A}, {B}')
         self.assertEqual(self.gh.approves, [A])
 
     def test_a_base_ref_moved_without_new_facts_refuses_inspect(self):
@@ -4664,6 +4703,8 @@ class CiApproval(Case):
         self.assertEqual(self.inspect()['status'], 'held', 'a tip whose .github/ reads as the judged one is no change')
         self.gh.activity.insert(1, {**self.gh.activity[0], 'id': 2})
         self.assertEqual(self.inspect()['status'], 'held', 'GitHub records some updates twice: an exact repeat is no gap')
+        self.gh.activity[1]['timestamp'] = '2026-02-01T00:00:01Z'
+        self.assertEqual(self.inspect()['status'], 'held', 'a repeat within a second of the update is the same update')
         self.gh.activity.pop(1)
         creation = self.gh.activity.pop()
         for what, activity, want in (
@@ -4672,6 +4713,8 @@ class CiApproval(Case):
             ('a gap', [self.gh.activity[0], {**creation, 'after': 'e' * 40}], f'left {"e" * 40}, not {self.base}'),
             ('a repeat of an update that is not exact', [self.gh.activity[0], {**self.gh.activity[0], 'before': 'e' * 40}, creation],
              f'left {tip}, not {self.base}'),
+            ('a repeat of an update at another time', [self.gh.activity[0], {**self.gh.activity[0], 'timestamp': '2026-02-01T00:00:02Z'},
+                                                       creation], f'left {tip}, not {self.base}'),
             ('the branch created after the PR', [self.gh.activity[0], {**creation, 'timestamp': '2026-01-02T00:00:00Z'}],
              'names no earlier tip'),
             ('a tip this checkout lacks', [{**self.gh.activity[0], 'before': 'e' * 40}], f'base tip {"e" * 40} cannot be read'),

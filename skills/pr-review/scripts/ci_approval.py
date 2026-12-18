@@ -10,12 +10,13 @@ inspect reads the head's held runs (lib/check_runs.py's gated_runs); with none i
 writes nothing. It refuses a PR not open on SHA, one not from a fork, a changed path under .github/ (in any case), and a
 base branch whose tip is not the one prepare fetched (refs/pr-review/<N>/base) and its facts pin, whose workflows the
 unit reads. A fork run names no PR, so it also refuses another PR on SHA, open or closed (a closed PR's runs stay held),
-and a held run triggered from another head repository or branch, naming another PR or created before the PR opened. A
-held run runs the workflows of the base tip GitHub merged the head into before creating it, so inspect also refuses a PR
-whose base branch ever changed (its base_ref_changed events), a base whose .github/ read otherwise at any tip since the
-PR opened, the tips read from GitHub's record of each update of the branch (repository activity, not commit dates; an
-exact repeat of an update is one), and a record it cannot chain back from the base to before the PR opened. Else it
-writes the inspection,
+a held run created while another PR from the PR's head repository and branch was open, whatever that PR's head now, and
+a held run triggered from another head repository or branch, naming another PR or created before the PR opened. A held
+run runs the workflows of the base tip GitHub merged the head into before creating it, so inspect also refuses a PR
+whose base branch ever changed (its base_ref_changed or automatic_base_change_* events), a base whose .github/ read
+otherwise at any tip since the PR opened, the tips read from GitHub's record of each update of the branch (repository
+activity, not commit dates; a repeat of an update within a second of it is one), and a record it cannot chain back from
+the base to before the PR opened. Else it writes the inspection,
 ci-approval-<SHA>.json beside prepare's facts: each held run {id, attempt (its run_attempt), path, name, event,
 headSha, headBranch, headRepo, pullRequests, createdAt, referencedWorkflows}, the head, base, mergeBase and every
 changed path, and the fingerprints an approval rests on: the base and default branch tips (the default branch supplies
@@ -28,11 +29,12 @@ approve needs both inputs:
   "safe", reasons, sources: each OWNER/REPO@REF it relied on, which the inspection must fingerprint};
 - --grant: {words: the human's request verbatim, repo, pr, head, restrictions: [each later restriction, verbatim]}.
 --withhold is the launcher's reason to approve nothing (a conflict, a restriction ruling a run out). It, a verdict not
-"safe", or an assessment or inspection not of this head's runs as they still read (the PR open on SHA, no other PR
-on it, the fingerprints unchanged, every held run of the head an inspected one at its attempt) refuses: the receipts
-record the refusal, as `refused`, and every run withheld for it, and nothing is sent. Otherwise, run by run, it reads the
-PR, the other PRs on SHA, the fingerprints and the run (id, attempt, path, event, head, head repository and branch,
-PRs, still held) again just before POST repos/<repo>/actions/runs/<id>/approve. Each run ends:
+"safe", or an assessment or inspection not of this head's runs as they still read (the PR open on SHA, no other PR on it
+or open when a held run was created, the fingerprints unchanged, every held run of the head an inspected one at its
+attempt) refuses: the receipts record the refusal, as `refused`, and every run withheld for it, and nothing is sent.
+Otherwise, run by run, it reads the PR, the other PRs from its branch, the fingerprints and the run (id, attempt, path,
+event, head, head repository and branch, PRs, still held) again just before POST repos/<repo>/actions/runs/<id>/approve.
+Each run ends:
 - approved: the POST answered 2xx;
 - failed: GitHub answered 4xx (but 408), or the POST never started (`sent` false), so nothing was approved, and a later
   approve may send it again;
@@ -56,6 +58,7 @@ import json
 import os
 import re
 import sys
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import quote
 
@@ -73,6 +76,8 @@ SOURCE = re.compile(r'\A([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([A-Za-z0-9_./-]+)\Z')
 REFUSED = re.compile(r'\(HTTP 4(?!08)\d\d\)')
 SETTLED = ('approved', 'no-longer-held')
 UNSETTLED = ('sent', 'uncertain')
+# A run's created_at may trail the push it comes of by seconds, so a window of another PR is widened by as much.
+SLACK = timedelta(seconds=5)
 
 
 def inspection_path(repo, pr, head):
@@ -169,9 +174,11 @@ def pages_of(path, what):
     return [x for p in pages for x in p]
 
 
-def shared_head(repo, pr, head, info):
+def shared_head(repo, pr, head, info, held):
     """Why another PR may own the head's held runs, or None: one fork branch opened against two bases runs the same
-    workflows on the same head, its runs name neither PR, and GitHub keeps a closed PR's runs held."""
+    workflows on the same head, its runs name neither PR, and GitHub keeps a closed PR's runs held. So another PR on
+    the head refuses, and so does a held run created while another PR from the branch was open, whatever its head now:
+    the branch may have moved on and come back."""
     owner = (info.get('headRepositoryOwner') or {}).get('login')
     if not owner:
         raise Unusable("the PR's head repository names no owner, so the other PRs on its head cannot be read")
@@ -183,6 +190,22 @@ def shared_head(repo, pr, head, info):
     if others:
         return (f"PR {', '.join(f'#{n} ({s})' for n, s in others)} shares head {head}: its held runs cannot be told from "
                 f"#{pr}'s, approve by hand or not at all")
+    for p in prs:
+        if p['number'] == pr:
+            continue
+        start = instant(p.get('created_at'), f"PR #{p['number']}")
+        end = None if p.get('state') == 'open' else p.get('closed_at')
+        if p.get('state') != 'open' and not end:
+            raise Unusable(f"PR #{p['number']} from {label} is {p.get('state')} and reads no closing time")
+        until = instant(end, f"PR #{p['number']}'s closing") if end else None
+        during = []
+        for r in held:
+            at = instant(r['createdAt'], f"held run {r['id']}")
+            if start - SLACK <= at and (until is None or at <= until + SLACK):
+                during.append(str(r['id']))
+        if during:
+            return (f"PR #{p['number']} ({p.get('state')}) from {label} was open from {p['created_at']} to {end or 'now'}, when held "
+                    f"runs {', '.join(during)} were created: they may be its runs, approve by hand or not at all")
     return None
 
 
@@ -217,25 +240,28 @@ def base_workflows_moved(repo, pr, info, base, held):
     if early:
         return f"held runs {', '.join(early)} were created before the PR opened ({info['createdAt']}): approve by hand or not at all"
     # Any retarget refuses, not only one after the first held run: a run created after it may come of an event before it.
+    # GitHub's own retarget, when the base branch is merged and deleted, records only automatic_base_change_*.
     retargets = [str(e.get('created_at')) for e in pages_of(f'repos/{repo}/issues/{pr}/events?per_page=100', f'the events of #{pr}')
-                 if e.get('event') == 'base_ref_changed']
+                 if e.get('event') == 'base_ref_changed' or 'base_change' in str(e.get('event'))]
     if retargets:
         return (f"the PR's base branch changed at {', '.join(retargets)}, and a held run may run the workflows of the branch "
                 'it targeted then: approve by hand or not at all')
     branch = info['baseRefName']
     acts = pages_of(f"repos/{repo}/activity?ref={quote('refs/heads/' + branch)}&per_page=100", f'the activity of {repo} {branch}')
-    judged, tip, moved, last = workflows_at(base), base, [], None
+    judged, tip, moved, last, last_at = workflows_at(base), base, [], None, None
     for act in acts:
         what = f"{branch}'s {act.get('activity_type')} at {act.get('timestamp')}"
         step = (act.get('before'), act.get('after'))
-        if step == last:
-            continue  # GitHub records some updates twice, under distinct ids: no tip of its own
+        # GitHub records some updates twice, under distinct ids and at one time: no tip of its own. The same step at
+        # another time is another update, the branch's moves between them missing.
+        if step == last and abs(instant(act.get('timestamp'), what) - last_at) <= timedelta(seconds=1):
+            continue
         if act.get('after') != tip:
             raise Unusable(f"{what} left {act.get('after')}, not {tip}: its activity does not chain back from {base}, "
                            'approve by hand or not at all')
         if instant(act.get('timestamp'), what) < opened:
             break
-        tip, last = act.get('before'), step
+        tip, last, last_at = act.get('before'), step, instant(act.get('timestamp'), what)
         if not FULL_SHA.match(str(tip)) or tip == '0' * 40:
             raise Unusable(f'{what} names no earlier tip ({tip}), yet the PR opened {info["createdAt"]}: approve by hand or not at all')
         if workflows_at(tip) != judged:
@@ -280,7 +306,7 @@ def inspect(a, repo):
         return {'status': 'none', 'repo': repo, 'pr': a.pr, 'head': head, 'held': []}
     if not info.get('isCrossRepository'):
         raise Unusable('the PR is not from a fork: its runs are not held for a maintainer, and this step approves none')
-    why = shared_head(repo, a.pr, head, info)
+    why = shared_head(repo, a.pr, head, info, held)
     if why:
         raise Unusable(why)
     github = [p for p in pinned['changed'] if p.lower().startswith('.github/')]
@@ -410,7 +436,7 @@ def approve_run(repo, pr, head, row, prior, insp, receipts):
     """(outcome, why, sent, whether every later run is withheld too)."""
     info, why = pr_now(repo, pr, head)
     if not why:
-        why = '; '.join(moved_fingerprints(repo, info, insp)) or shared_head(repo, pr, head, info)
+        why = '; '.join(moved_fingerprints(repo, info, insp)) or shared_head(repo, pr, head, info, insp['runs'])
     if why:
         return 'withheld', why, False, True
     got, why = run_now(repo, row, head)
@@ -430,7 +456,7 @@ def check_current(repo, pr, head, insp):
     moved = moved_fingerprints(repo, info, insp)
     if moved:
         raise Unusable(f"{'; '.join(moved)}: inspect and assess again")
-    why = shared_head(repo, pr, head, info)
+    why = shared_head(repo, pr, head, info, insp['runs'])
     if why:
         raise Unusable(why)
     inspected = {(r['id'], r['attempt']) for r in insp['runs']}

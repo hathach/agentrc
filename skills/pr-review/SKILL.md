@@ -81,11 +81,14 @@ judged safe: here, after prepare and before chief is launched; chief and pr-baby
 inspect` from the checkout's top level. `held: []` ends the step: nothing waits. A moved head, a PR not from a fork, a
 changed path under `.github/` or a base branch moved since prepare or other than its facts pin (prepare again) refuses
 (an `{"error"}`, below). A fork's run names no PR, so another PR on the head, open or closed (a closed PR's runs stay
-held), or a held run from another head repository or branch, naming another PR or created before the PR opened, refuses
+held), a held run created while another PR from the same head repository and branch was open, whatever that PR's head
+now, or a held run from another head repository or branch, naming another PR or created before the PR opened, refuses
 too. A held run runs the workflows of the base tip GitHub merged the head into before creating it, not necessarily the
-tip judged, so a PR whose base branch ever changed refuses too, as does a base whose `.github/` read otherwise at any tip
-since the PR opened, the tips read from GitHub's record of the branch's updates (repository activity, not commit dates),
-and a record that does not chain back from the base to before the PR opened. Otherwise it names the inspection file, the facts the tooling unit judges, each run's `createdAt` included.
+tip judged, so a PR whose base branch ever changed, by hand or by GitHub when its base was merged and deleted, refuses
+too, as does a base whose `.github/` read otherwise at any tip since the PR opened, the tips read from GitHub's record
+of the branch's updates (repository activity, not commit dates), and a record that does not chain back from the base to
+before the PR opened. Otherwise it names the inspection file, the facts the tooling unit judges, each run's `createdAt`
+included.
 
 The tooling unit, then dispatched even when `tooling` is empty and given that file, reads the whole PR diff (`git diff
 <mergeBase> <head>`), not only `tooling`: a file such as `test/unit-test/project.yml` runs at test time without matching
@@ -105,7 +108,7 @@ and default branch tips, and the launcher writes that to a file. A source the in
 
 Whatever the verdict, the launcher then writes the grant record `{words: the request verbatim, repo, pr, head,
 restrictions: [each later restriction, verbatim]}` and runs `ci_approval.py approve`, with `--withhold <why>` when a
-conflict (§2) or a restriction rules a run out. It checks the PR, the other PRs on its head, the fingerprints and
+conflict (§2) or a restriction rules a run out. It checks the PR, the other PRs from its branch, the fingerprints and
 each run again before each POST.
 A `withhold` verdict, `--withhold` or a refusal approves nothing; every outcome and refusal, with its reason, is
 appended to the receipts, `agentrc/pr-review/<OWNER>__<REPO>/<N>/ci-approval.jsonl` under the checkout's git common
