@@ -4,7 +4,18 @@
 #
 # Usage, by path (sudo's PATH does not include the script; <skill dir> is this skill's directory):
 #   sudo <skill dir>/scripts/usb_recover.sh <verb> ...
-#   authorized <busport>   # e.g. 3-2  -> deauthorize+reauthorize: unconfigure and reconfigure, no re-enumeration, NO VBUS cut
+#   authorized <busport>   # e.g. 3-2  -> deauthorize+reauthorize (`authorized` 0, 1 s, 1): the kernel
+#                          # unconfigures and reconfigures it, NO VBUS cut. On a hub the hub's node
+#                          # survives but its children are torn down and enumerate again. Each write is
+#                          # bounded; a failed or interrupted 0 still writes 1 unless a writer outlived its
+#                          # bound. Exit 3: refused before anything was written.
+#   hub-authorize <busport> <token>  # e.g. 3-2 -> authorized's sequence on a HUB that is still the device
+#                          # the caller checked: <token> is st_dev:st_ino:idVendor:idProduct:busnum:devnum
+#                          # of its sysfs directory. The script enters that directory once and re-reads
+#                          # every field there (class 09, `authorized` 1 too), never through the busport
+#                          # again. Success proves the writes; the children's recovery is the caller's to
+#                          # verify. Exit 3: refused before anything was written.
+#   verbs                  # print the supported verbs, one per line; an older copy prints usage, exit 2
 #   root-cycle <busport> [serial]  # e.g. 13-1.6 -> port power off, 5 s, on at the ROOT port
 #                          # feeding it, sent over the root hub's own usbfs node only
 #                          # (root_port_cycle.py); [serial] is verified against the device and
@@ -133,6 +144,7 @@ await_reenum() {  # await_reenum TARGET GEN: print its new generation; non-zero 
 [[ $PORT_WRITE_TIMEOUT =~ ^[1-9][0-9]*$ ]] || PORT_WRITE_TIMEOUT=15
 PORT_OFF_SECS=2
 ROOT_OFF_SECS=5
+AUTH_SETTLE_SECS=1
 interrupted='' survivor=''
 supervised() {
   # supervised CMD...: run it in a child bounded by PORT_WRITE_TIMEOUT. Its own status; 124 when
@@ -156,17 +168,17 @@ supervised() {
   wait "$child"
 }
 cycle_port() {
-  # cycle_port LABEL SECS OFF_CMD... -- ON_CMD...: the off request, SECS, the on request, each
-  # supervised. From the off request on, any failure or interruption still runs the on request,
-  # unless a run survived (it could still act after the restore); anything but a clean cycle
-  # dies, never with 3.
-  local label=$1 secs=$2 off=0 on=0 restored offcmd=()
-  shift 2
+  # cycle_port LABEL SECS OFF_NAME ON_NAME OFF_CMD... -- ON_CMD...: the off request, SECS, the on
+  # request, each supervised. From the off request on, any failure or interruption still runs the
+  # on request, unless a run survived (it could still act after the restore); anything but a clean
+  # cycle dies, never with 3.
+  local label=$1 secs=$2 offname=$3 onname=$4 off=0 on=0 restored offcmd=()
+  shift 4
   while [ "$1" != -- ]; do offcmd+=("$1"); shift; done
   shift
   trap 'interrupted=yes' INT TERM HUP
   # a signal already taken (root-cycle arms the trap before its check) must not reach the off request
-  [ -z "$interrupted" ] || { trap - INT TERM HUP; die "$label: interrupted before the power-off; nothing switched"; }
+  [ -z "$interrupted" ] || { trap - INT TERM HUP; die "$label: interrupted before the $offname; nothing switched"; }
   supervised "${offcmd[@]}" || off=$?
   # `|| :`: a signal to the process group kills the sleep too, and set -e must not skip the restore
   if [ $off -eq 0 ] && [ -z "$interrupted" ]; then sleep "$secs" || :; fi
@@ -178,8 +190,15 @@ cycle_port() {
   fi
   trap - INT TERM HUP
   if [ $off -ne 0 ] || [ $on -ne 0 ] || [ -n "$interrupted" ]; then
-    die "$label failed (off ${off}, on ${on}${interrupted:+, interrupted}); power-on ${restored}"
+    die "$label failed (off ${off}, on ${on}${interrupted:+, interrupted}); $onname ${restored}"
   fi
+}
+reauthorize() {
+  # reauthorize LABEL: `authorized` 0, settle, 1 in the current directory, which the caller entered
+  # once, so a re-enumerated busport can never redirect a write to another device
+  local write='echo "$2" > "$1"'
+  cycle_port "$1" "$AUTH_SETTLE_SECS" deauthorization authorization \
+    sh -c "$write" sh authorized 0 -- sh -c "$write" sh authorized 1
 }
 usage() { sed -n '/^# Usage/,/^set -euo pipefail/p' "$0" | grep -E '^#   (sudo|[a-z])' >&2; exit 2; }
 
@@ -442,7 +461,7 @@ resolve() {
 
 action=${1:-}; target=${2:-}
 [ -n "$action" ] || usage
-[ -n "$target" ] || [ "$action" = shield-status ] || usage
+[ -n "$target" ] || [ "$action" = shield-status ] || [ "$action" = verbs ] || usage
 
 case "$action" in
   shield)
@@ -457,12 +476,39 @@ case "$action" in
   resolve)
     resolve "$target"
     ;;
+  verbs)
+    printf '%s\n' authorized hub-authorize root-cycle hub-cycle pci-rebind pci-bind resolve shield unshield \
+      shield-status verbs
+    ;;
   authorized)
-    [[ "$target" =~ $USBPATH_RE ]] || die "bad usb path: $target"
-    d="$SYSFS/bus/usb/devices/$target"
-    [ -e "$d/authorized" ] || die "no such usb device: $target"
-    echo 0 > "$d/authorized"; sleep 1; echo 1 > "$d/authorized"
+    [[ "$target" =~ $USBPATH_RE ]] || refuse "bad usb path: $target"
+    { cd -P "$SYSFS/bus/usb/devices/$target" 2>/dev/null && [ -e authorized ]; } || refuse "no such usb device: $target"
+    reauthorize "authorized: authorization of $target"
     echo "re-authorized $target"
+    ;;
+  hub-authorize)
+    [[ "$target" =~ $USBPATH_RE ]] || refuse "bad usb path: $target"
+    token=${3:-}
+    [[ "$token" =~ ^[0-9]+:[0-9]+:[0-9a-f]{4}:[0-9a-f]{4}:[0-9]+:[0-9]+$ ]] \
+      || refuse "hub-authorize: token '$token' is not st_dev:st_ino:idVendor:idProduct:busnum:devnum"
+    cd -P "$SYSFS/bus/usb/devices/$target" 2>/dev/null || refuse "no such usb device: $target"
+    # every read below is a lock-free attribute, safe on a wedged hub or child
+    cls=$(cat bDeviceClass 2>/dev/null) || refuse "hub-authorize: cannot read $target's class"
+    [ "$cls" = 09 ] || refuse "hub-authorize: $target is not a hub (class $cls)"
+    st=$(stat -c '%d:%i' . 2>/dev/null) || refuse "hub-authorize: cannot stat $target"
+    IFS=: read -r want_dev want_ino want_vid want_pid want_bus want_num <<< "$token"
+    for check in "st_dev ${st%:*} $want_dev" "st_ino ${st#*:} $want_ino" "idVendor - $want_vid" \
+                 "idProduct - $want_pid" "busnum - $want_bus" "devnum - $want_num"; do
+      read -r field have want <<< "$check"
+      if [ "$have" = - ]; then have=$(cat "$field" 2>/dev/null) || refuse "hub-authorize: cannot read $target's $field"; fi
+      [ "$have" = "$want" ] || refuse "hub-authorize: $target's $field is '$have', the token's is '$want' — stale busport or a replaced device, refusing"
+    done
+    [ -e authorized ] || refuse "hub-authorize: $target has no authorized file"
+    auth=$(cat authorized 2>/dev/null) || refuse "hub-authorize: cannot read $target's authorized"
+    [ "$auth" = 1 ] || refuse "hub-authorize: $target's authorized reads '$auth', not 1; refusing"
+    echo "hub-authorize: $target is hub $want_vid:$want_pid (bus $want_bus dev $want_num); writing 0, then 1 after ${AUTH_SETTLE_SECS} s, to its authorized"
+    reauthorize "hub-authorize: authorization of $target"
+    echo "hub-authorize: authorization sequence completed for $target; recovery of its children is for the caller to verify"
     ;;
   pci-rebind)
     [[ "$target" =~ $PCI_RE ]] || refuse "bad pci addr: $target"
@@ -547,7 +593,7 @@ case "$action" in
     [ $rc -eq 0 ] || die "root-cycle: check of bus $bus port $rootport failed (${rc}); nothing switched"
     [[ "$token" =~ ^[0-9]+:[0-9]+:[0-9]+$ ]] || die "root-cycle: check printed no identity token; nothing switched"
     echo "root-cycle: cycling bus $bus root port $rootport (feeds $target, bounces its siblings; VBUS drop depends on the host's hub)"
-    cycle_port "root-cycle: cycle of bus $bus port $rootport" "$ROOT_OFF_SECS" \
+    cycle_port "root-cycle: cycle of bus $bus port $rootport" "$ROOT_OFF_SECS" power-off power-on \
       "$ROOT_PORT_CYCLE" off "$bus" "$rootport" "$token" -- "$ROOT_PORT_CYCLE" on "$bus" "$rootport" "$token"
     if now=$(await_reenum "$target" "$gen"); then
       echo "root-cycled $bus port $rootport: $target re-enumerated"\
@@ -592,7 +638,7 @@ case "$action" in
     # each write is read back (both take the hub's lock) by the shell's own `read`, so the
     # bound's SIGKILL reaches every process doing the work
     write='echo "$2" > "$1" && read -r v < "$1" && [ "$v" = "$2" ]'
-    cycle_port "hub-cycle: cycle of $hub port $port" "$PORT_OFF_SECS" \
+    cycle_port "hub-cycle: cycle of $hub port $port" "$PORT_OFF_SECS" power-off power-on \
       sh -c "$write" sh "$disable" 1 -- sh -c "$write" sh "$disable" 0
     if now=$(await_reenum "$target" "$gen"); then
       echo "hub-cycled $hub port $port: $target re-enumerated (gen $gen -> $now)"; exit 0

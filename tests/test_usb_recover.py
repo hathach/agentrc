@@ -5,6 +5,7 @@ foreign owner blocks unshield while a dead one does not. Never run as root: the 
 (USB_RECOVER_SYSFS/USB_RECOVER_STATE) are ignored under root and the partial-acquisition
 case chmods a root-owned procfs file expecting EPERM."""
 import os
+import re
 import sys
 import unittest
 
@@ -275,8 +276,8 @@ class Shield(Tree):
     def test_usage_lists_the_full_path_and_every_verb_but_no_record_format(self):
         out = self.run_script(ok=False)
         self.assertIn('sudo <skill dir>/scripts/usb_recover.sh <verb>', out)
-        for verb in ('authorized', 'root-cycle', 'pci-rebind', 'pci-bind', 'resolve', 'shield ',
-                     'unshield', 'shield-status'):
+        for verb in ('authorized', 'hub-authorize', 'root-cycle', 'hub-cycle', 'pci-rebind', 'pci-bind', 'resolve',
+                     'shield ', 'unshield', 'shield-status', 'verbs'):
             self.assertIn(f'#   {verb}', out)
         self.assertNotIn('owner <pid>', out)
 
@@ -354,10 +355,17 @@ class Verbs(VerbTree):
         out = self.verb('authorized', '13-1.6')
         self.assertIn('re-authorized 13-1.6', out)
         self.assertEqual(self.writes(auth), '0\n1\n')
-        self.assertIn('bad usb path', self.verb('authorized', '../x', ok=False))
-        self.assertIn('no such usb device: 13-9', self.verb('authorized', '13-9', ok=False))
+        self.assertIn('bad usb path', self.verb('authorized', '../x', code=3))
+        self.assertIn('no such usb device: 13-9', self.verb('authorized', '13-9', code=3))
         (self.dev / '13-1.6' / 'authorized').unlink()
-        self.assertIn('no such usb device: 13-1.6', self.verb('authorized', '13-1.6', ok=False))
+        self.assertIn('no such usb device: 13-1.6', self.verb('authorized', '13-1.6', code=3))
+
+    def test_verbs_lists_every_verb_without_a_target(self):
+        out = self.verb('verbs', code=0)
+        arms = re.findall(r'^  ([a-z-]+)\)$', SCRIPT.read_text(), re.M)
+        self.assertIn('hub-authorize', arms)
+        self.assertEqual(sorted(out.split()), sorted(arms))
+        self.assertEqual(out, ''.join(f'{v}\n' for v in out.split()))
 
     def test_pci_rebind_unbinds_then_binds_the_usb_controller_only(self):
         unbind = self.fifo(self.sys / 'bus/pci/drivers/xhci_hcd/unbind')
@@ -601,6 +609,208 @@ class HubCycle(VerbTree):
         self.assertEqual(p.returncode, 1, out)
         self.assertIn('interrupted); power-on restored', out)
         self.assertEqual(self.written(), ['1', '0'])
+
+
+# `sh -c WRITE sh FILE VALUE` from reauthorize: logs "<value> <its directory>" for every write; the
+# value in HANG_VALUE hangs, FAIL_VALUE fails, SURVIVE_VALUE ignores USR2 (the tests' KILL_SIG);
+# REPLACE re-enumerates the target (a copy, new inode, behind the same link) before the first write
+AUTH_SH = f'''#!/bin/sh
+[ "$1" = -c ] || exec {shutil.which("sh")} "$@"
+if [ -n "$REPLACE" ] && [ ! -e "$REPLACE" ]; then
+  old=$(readlink "$USB_RECOVER_SYSFS/bus/usb/devices/$TARGET"); mv "$old" "$old.gone" && cp -r "$old.gone" "$old"
+  echo new > "$old/authorized"; touch "$REPLACE"
+fi
+echo "$5 $(pwd -P)" >> "$WRITES"
+[ "$5" = "$HANG_VALUE" ] && exec {shutil.which("sleep")} 1000
+[ "$5" = "$FAIL_VALUE" ] && exit 1
+if [ "$5" = "$SURVIVE_VALUE" ]; then echo $$ > "$WRITES.pid"; trap '' USR2; exec {shutil.which("sleep")} 30 >/dev/null 2>&1; fi
+exec {shutil.which("sh")} "$@"
+'''
+# SETTLE_HANG stretches the settle (`sleep 1`) so a test can interrupt it
+AUTH_SLEEP = f'''#!/bin/sh
+[ -n "$SETTLE_HANG" ] && [ "$1" = 1 ] && touch "$SETTLE_HANG" && exec {shutil.which("sleep")} 30
+exec {shutil.which("sleep")} 0.05
+'''
+
+
+def default_signals():
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):    # a worker may start us with SIGINT ignored
+        signal.signal(sig, signal.SIG_DFL)
+
+
+@unittest.skipIf(os.geteuid() == 0, 'the fake-tree seams are ignored under root')
+class HubAuthorize(VerbTree):
+    """hub-authorize writes the hub's `authorized` 0 then 1 in the directory it checked against the
+    caller's token, refuses every mismatch before any write (exit 3), writes 1 after a failed or
+    interrupted 0 unless a writer survived, and never exits 3 once a write was attempted."""
+
+    def setUp(self):
+        super().setUp()
+        (self.dev / '13-1').rename(self.targets / '13-1.gen1')
+        (self.dev / '13-1').symlink_to(self.targets / '13-1.gen1')
+        self.hub = self.targets / '13-1.gen1'
+        for a, v in (('bDeviceClass', '09'), ('idVendor', '05e3'), ('idProduct', '0610'), ('busnum', '13'),
+                     ('devnum', '2'), ('authorized', '1')):
+            (self.hub / a).write_text(v + '\n')
+        self.write_log = Path(self.td.name) / 'writes'
+        for name, text in (('sh', AUTH_SH), ('sleep', AUTH_SLEEP)):
+            (self.stubs / name).write_text(text)
+            (self.stubs / name).chmod(0o755)
+        self.stub_env.update(WRITES=str(self.write_log), TARGET='13-1', USB_RECOVER_PORT_WRITE_TIMEOUT='1',
+                             USB_RECOVER_TEST_KILL_SIG='USR2')
+
+    def token(self, name='13-1', **change):
+        d = (self.dev / name).resolve()
+        st = os.stat(d)
+        f = {'st_dev': st.st_dev, 'st_ino': st.st_ino,
+             **{a: (d / a).read_text().strip() for a in ('idVendor', 'idProduct', 'busnum', 'devnum')}, **change}
+        return ':'.join(str(f[k]) for k in ('st_dev', 'st_ino', 'idVendor', 'idProduct', 'busnum', 'devnum'))
+
+    def written(self):
+        return [line.split() for line in self.write_log.read_text().splitlines()] if self.write_log.exists() else []
+
+    def values(self):
+        return [v for v, _ in self.written()]
+
+    def reap_survivor(self):
+        pid = int(Path(str(self.write_log) + '.pid').read_text())
+        self.addCleanup(lambda: os.path.exists(f'/proc/{pid}') and os.kill(pid, signal.SIGKILL))
+        return pid
+
+    def start(self, *args, **env):
+        e = {**os.environ, 'USB_RECOVER_SYSFS': str(self.sys), 'USB_RECOVER_STATE': str(self.state),
+             **self.stub_env, **env}
+        p = subprocess.Popen(['bash', str(SCRIPT), 'hub-authorize', '13-1', self.token(), *args], env=e,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+                             preexec_fn=default_signals)
+        self.addCleanup(p.wait)
+        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL))
+        return p
+
+    def await_file(self, path):
+        for _ in range(500):
+            if path.exists() and path.read_text():
+                return
+            time.sleep(0.01)
+        self.fail(f'{path} never appeared')
+
+    def test_the_hub_is_deauthorized_then_reauthorized_in_its_own_directory(self):
+        out = self.verb('hub-authorize', '13-1', self.token(), code=0)
+        self.assertIn('hub-authorize: 13-1 is hub 05e3:0610 (bus 13 dev 2)', out)
+        self.assertIn('authorization sequence completed for 13-1; recovery of its children is for the caller', out)
+        self.assertEqual(self.written(), [['0', str(self.hub)], ['1', str(self.hub)]])
+        self.assertEqual((self.hub / 'authorized').read_text(), '1\n')
+
+    def test_a_missing_or_malformed_token_is_refused_before_any_write(self):
+        tok = self.token()
+        for args in (('13-1',), ('13-1', ''), ('13-1', 'x'), ('13-1', tok.rsplit(':', 1)[0]),
+                     ('13-1', tok + ':1'), ('13-1', tok.replace('05e3', '05E3')), ('13-1', tok.replace('05e3', '5e3'))):
+            with self.subTest(args=args):
+                self.assertIn('is not st_dev:st_ino:idVendor:idProduct:busnum:devnum',
+                              self.verb('hub-authorize', *args, code=3))
+        self.assertIn('bad usb path', self.verb('hub-authorize', '../x', tok, code=3))
+        self.assertIn('no such usb device: 13-9', self.verb('hub-authorize', '13-9', tok, code=3))
+        self.assertEqual(self.written(), [])
+
+    def test_every_field_that_differs_from_the_token_is_refused_by_name(self):
+        st = os.stat(self.hub)
+        for field, value in (('st_dev', st.st_dev + 1), ('st_ino', st.st_ino + 1), ('idVendor', '05e4'),
+                             ('idProduct', '0611'), ('busnum', '14'), ('devnum', '3')):
+            with self.subTest(field=field):
+                out = self.verb('hub-authorize', '13-1', self.token(**{field: value}), code=3)
+                self.assertIn(f"13-1's {field} is '", out)
+                self.assertIn(f"the token's is '{value}' — stale busport or a replaced device", out)
+        self.assertEqual(self.written(), [])
+
+    def test_a_re_enumerated_hub_with_the_same_descriptors_and_address_is_refused(self):
+        tok = self.token()
+        # moved aside, not deleted, so the copy cannot be handed the freed inode
+        self.hub.rename(self.targets / '13-1.gone')
+        shutil.copytree(self.targets / '13-1.gone', self.hub)
+        self.assertIn("13-1's st_ino is", self.verb('hub-authorize', '13-1', tok, code=3))
+        self.assertEqual(self.written(), [])
+
+    def test_a_device_that_is_not_a_hub_is_refused(self):
+        (self.dev / '13-1.6' / 'busnum').write_text('13\n')
+        (self.dev / '13-1.6' / 'bDeviceClass').write_text('00\n')
+        leaf = self.token('13-1.6')
+        self.assertIn('13-1.6 is not a hub (class 00)', self.verb('hub-authorize', '13-1.6', leaf, code=3))
+        tok = self.token()
+        (self.hub / 'bDeviceClass').write_text('00\n')
+        self.assertIn('13-1 is not a hub (class 00)', self.verb('hub-authorize', '13-1', tok, code=3))
+        (self.hub / 'bDeviceClass').unlink()
+        self.assertIn("cannot read 13-1's class", self.verb('hub-authorize', '13-1', tok, code=3))
+        self.assertEqual(self.written(), [])
+
+    def test_authorized_must_exist_and_read_1(self):
+        tok = self.token()
+        (self.hub / 'authorized').write_text('0\n')
+        self.assertIn("13-1's authorized reads '0', not 1", self.verb('hub-authorize', '13-1', tok, code=3))
+        (self.hub / 'authorized').unlink()
+        self.assertIn('13-1 has no authorized file', self.verb('hub-authorize', '13-1', tok, code=3))
+        self.assertEqual(self.written(), [])
+
+    def test_a_hub_replaced_after_the_check_is_never_written_through_the_busport(self):
+        out = self.verb('hub-authorize', '13-1', self.token(), code=0, REPLACE=str(Path(self.td.name) / 'replaced'))
+        self.assertIn('authorization sequence completed', out)
+        gone = str(self.targets / '13-1.gen1.gone')
+        self.assertEqual(self.written(), [['0', gone], ['1', gone]])
+        self.assertEqual((self.hub / 'authorized').read_text(), 'new\n')    # the replacement is untouched
+
+    def test_a_failed_or_hung_deauthorization_is_followed_by_one_authorization(self):
+        for env, says in (({'FAIL_VALUE': '0'}, 'failed (off 1, on 0); authorization restored'),
+                          ({'HANG_VALUE': '0'}, 'failed (off 124, on 0); authorization restored')):
+            with self.subTest(env=env):
+                self.write_log.unlink(missing_ok=True)
+                self.assertIn(says, self.verb('hub-authorize', '13-1', self.token(), code=1, **env))
+                self.assertEqual(self.values(), ['0', '1'])
+
+    def test_a_failed_authorization_is_reported_and_never_exit_3(self):
+        out = self.verb('hub-authorize', '13-1', self.token(), code=1, FAIL_VALUE='1')
+        self.assertIn('failed (off 0, on 1); authorization NOT restored (1)', out)
+        self.assertEqual(self.values(), ['0', '1'])
+
+    def test_a_surviving_deauthorization_gets_no_competing_write(self):
+        out = self.verb('hub-authorize', '13-1', self.token(), code=1, SURVIVE_VALUE='0')
+        pid = self.reap_survivor()
+        self.assertIn(f'failed (off 125, on 0); authorization not attempted: pid {pid} survived', out)
+        self.assertEqual(self.values(), ['0'])
+
+    def test_a_surviving_authorization_is_reported(self):
+        out = self.verb('hub-authorize', '13-1', self.token(), code=1, SURVIVE_VALUE='1')
+        pid = self.reap_survivor()
+        self.assertIn(f'(off 0, on 125); authorization NOT restored (125): pid {pid} survived', out)
+
+    def test_a_signal_during_the_deauthorization_still_authorizes(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig.name):
+                self.write_log.unlink(missing_ok=True)
+                p = self.start(HANG_VALUE='0')
+                self.await_file(self.write_log)
+                p.send_signal(sig)
+                out, _ = p.communicate(timeout=10)
+                self.assertEqual(p.returncode, 1, out)
+                self.assertIn('failed (off 124, on 0, interrupted); authorization restored', out)
+                self.assertEqual(self.values(), ['0', '1'])
+
+    def test_a_group_signal_during_the_settle_still_authorizes(self):
+        hang = Path(self.td.name) / 'settling'
+        p = self.start(SETTLE_HANG=str(hang))
+        for _ in range(500):
+            if hang.exists():
+                break
+            time.sleep(0.01)
+        os.killpg(p.pid, signal.SIGTERM)
+        out, _ = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 1, out)
+        self.assertIn('failed (off 0, on 0, interrupted); authorization restored', out)
+        self.assertEqual(self.values(), ['0', '1'])
+        self.assertEqual((self.hub / 'authorized').read_text(), '1\n')
+
+    def test_authorized_shares_the_bounded_sequence_without_a_token(self):
+        out = self.verb('authorized', '13-1.6', code=1, HANG_VALUE='0', TARGET='13-1.6')
+        self.assertIn('authorized: authorization of 13-1.6 failed (off 124, on 0); authorization restored', out)
+        self.assertEqual(self.values(), ['0', '1'])
 
 
 # root_port_cycle.py: logs each run; RPC_<VERB> = ok (default) | fail | refuse | hang (killed at the
