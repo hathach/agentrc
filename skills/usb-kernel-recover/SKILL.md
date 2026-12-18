@@ -436,7 +436,8 @@ its busport with a readable serial, and the kernel log quiet of new enumeration 
   counts the subtree restored only from sysfs reads afterwards, never from that record.
 - `hil_reserve.py run root-cycle` has not been run against a real wedge; its
   hardware trial is agentrc#149.
-- `hil_reserve.py run hub-authorize` has not been run on hardware; section 3a's
+- `hil_reserve.py run hub-authorize` has run once on hardware, on a healthy hub: ci.lan's 11-2,
+  2026-12-18, its four declared probes back within 3 s. It has not met a stuck hub; section 3a's
   recovery was the bare verb under a full hold.
 - `hil_reserve.py run pci-rebind` is measured only as §3b records; the case that
   settles the Common-mistakes entry above stays open in agentrc#236. `pci-bind` has
