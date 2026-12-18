@@ -752,11 +752,12 @@ class Peer:
 
 class Wrapped:
     """A client socket whose sendall calls `on('sendall', n)` before it sends, and whose plain (non-peek)
-    recv calls `on('recv', n)` once it has read, n counting each; the first `eagain` plain recvs find no
-    bytes (EAGAIN) and leave them in the socket."""
+    recv calls `on('recv', n)` once it has read, n counting each; after each sendall numbered in
+    `eagain` the first plain recv finds no bytes (EAGAIN), calls `on('eagain', n)` and leaves them in
+    the socket."""
 
-    def __init__(self, sock, on, eagain=0):
-        self._sock, self._on, self._n, self._eagain = sock, on, {'sendall': 0, 'recv': 0}, eagain
+    def __init__(self, sock, on, eagain=()):
+        self._sock, self._on, self._n, self._eagain = sock, on, {'sendall': 0, 'recv': 0, 'eagain': 0}, set(eagain)
 
     def __getattr__(self, name):
         return getattr(self._sock, name)
@@ -772,8 +773,9 @@ class Wrapped:
     def recv(self, n, flags=0):
         if flags:
             return self._sock.recv(n, flags)
-        if self._eagain:
-            self._eagain -= 1
+        if self._n['sendall'] in self._eagain:
+            self._eagain.remove(self._n['sendall'])
+            self._hook('eagain')
             raise BlockingIOError(11, 'Resource temporarily unavailable')
         data = self._sock.recv(n)
         self._hook('recv')
@@ -789,7 +791,7 @@ class TclKept(unittest.TestCase):
         self.addCleanup(signal.signal, signal.SIGINT, old)
         self.peer = Peer(self)
 
-    def tcl(self, on=None, eagain=0):
+    def tcl(self, on=None, eagain=()):
         tcl = es.Tcl(self.peer.port, 'tok', deadline=time.monotonic() + 5, keep_on_interrupt=True, hold=held)
         self.addCleanup(tcl.close)
         if on is not None:
@@ -902,10 +904,13 @@ class TclKept(unittest.TestCase):
         tcl.ack(3)
 
     def test_readiness_then_eagain_waits_again(self):
-        tcl = self.tcl(lambda name, n: None, eagain=2)      # the token's answer, then the command's
+        events = []
+        tcl = self.tcl(lambda name, n: events.append((name, n)), eagain=(1, 2))   # the token's, the command's
         threading.Timer(0.2, self.peer.send, (b'HIL-OK ok\x1a',)).start()
         self.assertEqual(tcl('cmd', seq=1), 'HIL-OK ok')
         self.assertEqual((tcl.phase, tcl.sock is None), ('answered', False))
+        self.assertEqual(events, [('sendall', 1), ('eagain', 1), ('recv', 1),
+                                  ('sendall', 2), ('eagain', 2), ('recv', 2)])
 
     def test_an_eof_while_finishing_drops_the_connection(self):
         tcl = self.tcl()

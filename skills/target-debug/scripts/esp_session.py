@@ -194,7 +194,8 @@ class Tcl:
     keeps the socket, the bytes read and `seq` for `finish`, and every other command is refused
     until `ack(seq)` releases the answer its owner recorded. Anything else, an interrupt while
     sending, during the token check or in an unnumbered command included, drops the connection as
-    without it; so does an EOF or a frame with bytes after its end."""
+    without it; so does an EOF or a read holding bytes after an answer's end. openocd is relied on
+    for one reply per request: bytes arriving after a complete answer are read as the next one's."""
 
     def __init__(self, port, token, timeout=10, deadline=None, keep_on_interrupt=False, hold=None):
         self.port, self.token, self.timeout, self.deadline, self.sock = port, token, timeout, deadline, None
