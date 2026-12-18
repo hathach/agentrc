@@ -92,7 +92,7 @@ flasher's uid, a registered board's probe serial; the same one in several roster
 expected under it; an unknown lock, one without a probe or with two refuses. The target must read
 class 09 and that VID:PID; it may be serial-less or empty, the one node exempt from those
 refusals, while every descendant is judged as above. Its object (st_dev, st_ino, VID:PID, busnum,
-devnum, class) is part of what the two walks compare. hub-authorize runs on it: before any lock,
+devnum) is part of what the two walks compare. hub-authorize runs on it: before any lock,
 `sudo -n <usb_recover> verbs` must end within VERBS_WAIT s, exit 0 and list `hub-authorize` on a
 line of its own (an older helper, exit 2 or no such line, refuses, naming it for a refresh
 through hil-farm-setup; a sudo that fails, cannot start or hangs refuses, named as such); the
@@ -103,8 +103,8 @@ which the helper checks again inside the hub's directory before it writes 0, the
 same hub object (st_dev:st_ino, VID:PID, class 09) with `authorized` 1; every pre-operation
 descendant back with its sysfs serial (a serial-less hub: its class and VID:PID); every declared
 probe beneath it on exactly one node, by its sysfs serial (J-Link padding as above); everything
-under it covered, a new node included. A hub still empty or a declared probe missing is a gap.
-The rest (exit 3, blockers, survivors, cleanup logs, exit codes) is as for the other port
+under it covered, a new node included. A declared probe missing, as from a hub still empty, is a
+gap. The rest (exit 3, blockers, survivors, cleanup logs, exit codes) is as for the other port
 operations.
 
 Controller (pci-rebind, pci-bind; agentrc#236): the target is a PCI function, refused unless it
@@ -158,7 +158,6 @@ import re
 import secrets
 import select
 import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -224,6 +223,7 @@ INSTALLED_RECOVER = '/usr/local/sbin/usb_recover'
 RECOVER_SCRIPT = INSTALLED_RECOVER if hil_root.present(INSTALLED_RECOVER) else \
     os.path.normpath(os.path.join(HERE, '..', '..', 'usb-kernel-recover', 'scripts', 'usb_recover.sh'))
 VERBS_WAIT = 5.0           # s for the helper's read-only `verbs` listing, asked before any lock
+VERBS_REAP = 1.0           # s to end its group once timed out: a read-only listing has nothing to finish
 HANDLED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 PUBLISH_RETRY = (0.5, 30.0)  # s between a retained keeper's tries at publishing `ended`: first, then at most
 ACK_WAIT = 10.0             # s the keeper, holding everything, waits for the foreground's go before giving it back
@@ -350,10 +350,10 @@ def top(busport, scope):
 
 
 def _read_node(d, name, deadline, cached):
-    """One device directory's {serial, udev, identity, cls, vid, pid, ino}; None when it
-    vanished mid-walk (the second walk reports the difference)."""
+    """One device directory's {serial, udev, identity, cls, vid, pid, dev, ino} (`dev` its st_dev);
+    None when it vanished mid-walk (the second walk reports the difference)."""
     try:
-        ino = os.stat(d + '/').st_ino
+        st = os.stat(d + '/')
     except FileNotFoundError:
         return None
     except OSError as e:
@@ -368,7 +368,7 @@ def _read_node(d, name, deadline, cached):
             udev = uo.udev_serial(int(bus), int(dev))
     ident = identity(serial) if serial else identity(udev) if udev else None
     return {'serial': serial, 'udev': udev, 'identity': ident or None, 'cls': cls, 'vid': vid, 'pid': pid,
-            'ino': ino}
+            'dev': st.st_dev, 'ino': st.st_ino}
 
 
 def walk(busport, rosters, deadline, cached=True, scope='root', hub_id=None):
@@ -397,22 +397,18 @@ def walk(busport, rosters, deadline, cached=True, scope='root', hub_id=None):
 
 def _declared_hub(nodes, busport, hub_id, deadline):
     """The target of a `target` walk as the hub declared `hub_id` (vid:pid): class 09 and that
-    VID:PID, else Refused. Its `object` is what usb_recover.sh hub-authorize's token and class
-    pin (st_dev, st_ino, idVendor, idProduct, busnum, devnum, bDeviceClass), and it is the one
-    node an empty hub or a missing serial does not refuse; its descendants are judged as ever."""
+    VID:PID, else Refused. Its `object` is usb_recover.sh hub-authorize's token (st_dev, st_ino,
+    idVendor, idProduct, busnum, devnum), and it is the one node an empty hub or a missing serial
+    does not refuse; its descendants are judged as ever."""
     n = nodes[busport]
     if n['cls'] != HUB_CLASS:
         raise Refused(f'{busport} is not a hub (class {n["cls"] or "unreadable"})')
     if f'{n["vid"]}:{n["pid"]}' != hub_id:
         raise Refused(f'{busport} is {n["vid"] or "?"}:{n["pid"] or "?"}, not the declared hub {hub_id}')
-    try:
-        st = os.stat(os.path.join(uo.SYS_USB_DEVICES, busport) + '/')
-    except OSError as e:
-        raise Refused(f'{busport}: cannot inspect ({e.strerror})')
     bus, dev = (_bounded(os.path.join(uo.SYS_USB_DEVICES, busport, a), deadline) for a in ('busnum', 'devnum'))
     if not (bus and dev and bus.isdigit() and dev.isdigit()):
         raise Refused(f'{busport}: busnum or devnum unreadable')
-    n['object'] = (str(st.st_dev), str(st.st_ino), n['vid'], n['pid'], bus, dev, n['cls'])
+    n['object'] = (str(n['dev']), str(n['ino']), n['vid'], n['pid'], bus, dev)
     if not n['covered'] and not any(c.startswith(busport + '.') for c in nodes):
         n['covered'], n['why'] = ['declared hub'], ''
 
@@ -466,11 +462,17 @@ def snapshot(nodes):
     return {name: (n['identity'], n['ino'], n.get('object')) for name, n in nodes.items()}
 
 
+def _carries(n, ident, rosters):
+    """Whether node `n`'s identity is `ident`, or, on a SEGGER node, a roster J-Link's number
+    spelled with other zero padding (as _judge covers it)."""
+    match = uo.jlink_serial_match(ident, n['identity']) if n['identity'] else None
+    return match == 'exact' or (match == 'padded' and n['vid'] == JLINK_VID
+                                and uo.jlink_number(ident) in rosters['jlink'])
+
+
 def probe_nodes(probe, nodes, busport, rosters):
-    """The nodes below `busport` that are the probe identity `probe`, J-Link padding as _judge allows it."""
-    number = uo.jlink_number(probe) if probe in rosters['jlink'].values() else None
-    return sorted(name for name, n in nodes.items() if name != busport and n['identity'] is not None
-                  and (n['identity'] == probe or (number and _jlink_number(n) == number)))
+    """Every node below `busport` that carries the probe identity `probe`."""
+    return sorted(name for name, n in nodes.items() if name != busport and _carries(n, probe, rosters))
 
 
 def gaps(nodes):
@@ -537,12 +539,11 @@ def require_helper_verb(verb):
     argv = ['sudo', '-n', RECOVER_SCRIPT, 'verbs']
     shown_argv = ' '.join(argv)
     try:
-        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
-                           timeout=VERBS_WAIT)
-    except subprocess.TimeoutExpired:
-        raise Refused(f'`{shown_argv}` did not end within {VERBS_WAIT:g} s; nothing locked or run') from None
+        r = hil_process.run_cmd(argv, timeout=VERBS_WAIT, split_stderr=True, quiet=True, reap_grace=VERBS_REAP)
     except OSError as e:
         raise Refused(f'cannot start `{shown_argv}`: {e}; nothing locked or run') from None
+    if r.returncode == 124:
+        raise Refused(f'`{shown_argv}` did not end within {VERBS_WAIT:g} s; nothing locked or run')
     if r.returncode == 2 or (r.returncode == 0 and verb not in r.stdout.splitlines()):
         raise Refused(f'{RECOVER_SCRIPT} has no {verb} verb: it needs refreshing through hil-farm-setup; '
                       f'nothing locked or run')
@@ -852,16 +853,15 @@ def restoration_gaps(before, busport, rosters, deadline, scope='root'):
     return problems
 
 
-def hub_gaps(before, busport, hub_id, probes, rosters, deadline, seen):
+def hub_gaps(before, busport, hub_id, probes, rosters, deadline):
     """What keeps the declared hub from counting as back (module docstring, Target hub), from a
-    fresh sysfs-only walk; `probes` is declared_probes'. `seen['after']` keeps the last complete walk."""
+    fresh sysfs-only walk; `probes` is declared_probes'."""
     try:
         after = walk(busport, rosters, deadline, cached=False, scope='target', hub_id=hub_id)
     except OverBudget:
         raise
     except Refused as e:                  # absent, not that hub, or a node uninspectable: a gap, looked at again
         return [str(e)]
-    seen['after'] = after
     problems = []
     was, now = before[busport]['object'], after[busport]['object']
     if now[:2] != was[:2]:
@@ -869,16 +869,13 @@ def hub_gaps(before, busport, hub_id, probes, rosters, deadline, seen):
     authorized = _bounded(os.path.join(uo.SYS_USB_DEVICES, busport, 'authorized'), deadline)
     if authorized != '1':
         problems.append(f'{busport}: authorized reads {authorized or "nothing"}, not 1')
-    if len(after) == 1:
-        problems.append(f'{busport}: hub still empty')
     problems += gaps(after)
     for name, n in sorted(before.items()):
         if name == busport:
             continue
         got = after.get(name)
-        if got and got['serial'] is not None and (number := _jlink_number(n)) in rosters['jlink'] \
-                and _jlink_number(got) == number:
-            continue                      # one J-Link serial, padded or not, as _judge covers it
+        if got and got['serial'] is not None and n['identity'] and _carries(got, n['identity'], rosters):
+            continue
         if p := _not_back(name, n, got):
             problems.append(p)
         elif n['identity'] is None and (got['cls'], got['vid'], got['pid']) != (n['cls'], n['vid'], n['pid']):
@@ -1162,13 +1159,13 @@ def cmd_run_port(args, chan):
             raise Refused('the subtree changed between the check and the hold')
     _hold(res, rosters, recheck)
     target = seen['again'][busport]   # the latest look: a raw sysfs serial over the udev form the script would refuse
-    bind = ':'.join(target['object'][:6]) if hub else target['serial'] or target['udev']
+    bind = ':'.join(target['object']) if hub else target['serial'] or target['udev']
     argv = ['sudo', '-n', RECOVER_SCRIPT, args.verb, busport, bind]
     _holding(res, rosters, argv)
     rc = res.run(argv)
     if hub:
         def look(deadline):
-            return hub_gaps(nodes, busport, args.hub_id, probes, rosters, deadline, seen)
+            return hub_gaps(nodes, busport, args.hub_id, probes, rosters, deadline)
     else:
         def look(deadline):
             return restoration_gaps(nodes, busport, rosters, deadline, scope)
@@ -1176,8 +1173,9 @@ def cmd_run_port(args, chan):
                       lambda: snapshot(check(busport, rosters, args.budget, scope, args.hub_id)) == snapshot(nodes),
                       look)
     if status == 0:
-        print(f'hil_reserve: released {len(res.locks)} lock(s); {len(seen["after"] if hub else nodes)} node(s) '
-              f'back under {SCOPE_NAME[scope]} {top(busport, scope)}')
+        back = f'{len(set(probes.values()))} declared probe(s)' if hub else f'{len(nodes)} node(s)'
+        print(f'hil_reserve: released {len(res.locks)} lock(s); {back} back under {SCOPE_NAME[scope]} '
+              f'{top(busport, scope)}')
     return status
 
 
@@ -1516,7 +1514,7 @@ def main(argv=None):
                                       and args.hub_board):
             ap.error('hub-authorize and the target scope need --hub-id VID:PID (lower-case hex) and at least one '
                      '--hub-board')
-        if scope != 'target' and (getattr(args, 'hub_id', None) or getattr(args, 'hub_board', None)):
+        if scope != 'target' and (args.hub_id or args.hub_board):
             ap.error('--hub-id and --hub-board are for hub-authorize and the target scope only')
         if getattr(args, 'driver', None) is not None:
             if args.verb != 'pci-bind':
@@ -1528,12 +1526,13 @@ def main(argv=None):
             if scope == 'controller':
                 state, nodes = check_controller(args.target, rosters, args.budget)
                 print(describe_controller(args.target, state, rosters, nodes))
-            else:
-                probes = declared_probes(rosters, args.hub_board) if scope == 'target' else {}
+            elif scope == 'target':
+                probes = declared_probes(rosters, args.hub_board)
                 nodes = check(args.target, rosters, args.budget, scope, args.hub_id)
                 print(describe(rosters, nodes))
-                if probes:
-                    print(describe_probes(probes, nodes, args.target, rosters))
+                print(describe_probes(probes, nodes, args.target, rosters))
+            else:
+                print(describe(rosters, check(args.target, rosters, args.budget, scope)))
             return 0
         return cmd_run(args, sys.argv[1:] if argv is None else list(argv))
     except Refused as e:

@@ -49,6 +49,7 @@ if [ "$1" = verbs ]; then
     old) echo "usage: usb_recover.sh <verb> ..." >&2; exit 2 ;;
     missing) printf '%s\\n' authorized root-cycle verbs; exit 0 ;;
     hang) exec sleep 30 ;;
+    fork-hang) sleep 30 </dev/null >/dev/null 2>&1 & echo $! > "$ARGV_OUT.verbs-child"; exec sleep 30 ;;
     *) printf '%s\\n' authorized hub-authorize root-cycle verbs; exit 0 ;;
   esac
 fi
@@ -1628,10 +1629,6 @@ class HubTargetFixture(Fixture):
     def check_hub(self, busport='3-1.4', *boards, hub_id=HUB_ID):
         return main('check', busport, '--scope', 'target', *self.hub_args(*boards, hub_id=hub_id), *self.rosters())
 
-    def empty_hub(self):
-        for name in ('3-1.4.1', '3-1.4.2'):
-            shutil.rmtree(self.sys / name)
-
     def stage(self, *names):
         """Each child moved out of the tree, where the stub's `restock` or the test puts it back."""
         (self.sys / '.staged').mkdir(exist_ok=True)
@@ -1665,7 +1662,7 @@ class HubAdmission(HubTargetFixture):
             self.assertNotIn(outside, out)
 
     def test_a_declared_empty_hub_is_admitted_and_an_undeclared_one_still_refuses(self):
-        self.empty_hub()
+        self.stage()
         rc, out = self.check_hub()
         self.assertEqual(rc, 0, out)
         self.assertIn('3-1.4: serial - -> declared hub', out)
@@ -1687,7 +1684,9 @@ class HubAdmission(HubTargetFixture):
                        for bad in ('1A40:0101', '1a40-0101', '1a40:01011', '1a40:0101\n', '')),
                      (*target, '--hub-id', HUB_ID),
                      ('check', '3-1.4', '--scope', 'hub', *self.hub_args(), *self.rosters()),
-                     ('check', '3-1.4', '--hub-board', 'stm32f303disco', *self.rosters())):
+                     ('check', '3-1.4', '--hub-board', 'stm32f303disco', *self.rosters()),
+                     ('run', 'hub-authorize', '3-1.4', *self.rosters(), '--reason', 'r'),
+                     ('run', 'hub-cycle', '3-1.4.1', *self.hub_args(), *self.rosters(), '--reason', 'r')):
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 main(*argv)
 
@@ -1736,7 +1735,7 @@ class HubAdmission(HubTargetFixture):
         nodes = hr.check('3-1.4', rosters, 5, 'target', HUB_ID)
         st = os.stat(self.sys / '3-1.4')
         self.assertEqual(nodes['3-1.4']['object'],
-                         (str(st.st_dev), str(st.st_ino), '1a40', '0101', '3', str(self.devnum('3-1.4')), '09'))
+                         (str(st.st_dev), str(st.st_ino), '1a40', '0101', '3', str(self.devnum('3-1.4'))))
         (self.sys / '3-1.4' / 'devnum').write_text('99\n')        # re-enumerated at the same port
         self.assertNotEqual(hr.snapshot(hr.check('3-1.4', rosters, 5, 'target', HUB_ID)), hr.snapshot(nodes))
         (self.sys / '3-1.4' / 'devnum').write_text(f'{self.devnum("3-1.4")}\n')
@@ -1766,6 +1765,10 @@ class HubAuthorize(HubTargetFixture):
         super().setUp()
         self.addCleanup(os.environ.pop, 'VERBS', None)
 
+    @staticmethod
+    def quick_looks(m):
+        m.RESTORE_POLL = 0.05
+
     def test_a_clean_run_binds_the_hub_object_and_releases(self):
         p = self.run_hub()
         out = p.output()
@@ -1773,7 +1776,7 @@ class HubAuthorize(HubTargetFixture):
         self.assertEqual(self.argv_out.read_text().split(), ['hub-authorize', '3-1.4', self.token()])
         self.assertIn('holding mimxrt1064_evk raspberry_pi_pico2 stm32f303disco stm32h743eval', out)
         self.assertIn(f'sudo -n {hr.RECOVER_SCRIPT} hub-authorize 3-1.4 {self.token()}', out)
-        self.assertIn('released 4 lock(s); 3 node(s) back under target hub 3-1.4', out)
+        self.assertIn('released 4 lock(s); 2 declared probe(s) back under target hub 3-1.4', out)
         self.assertEqual(self.held(), set())
         self.assertIsNone(hr.hil_lock.fence_state())
 
@@ -1784,35 +1787,35 @@ class HubAuthorize(HubTargetFixture):
         p = self.run_hub('restock')
         out = p.output()
         self.assertEqual(p.returncode, 0, out)
-        self.assertIn('released 4 lock(s); 3 node(s) back under target hub 3-1.4', out)
+        self.assertIn('released 4 lock(s); 2 declared probe(s) back under target hub 3-1.4', out)
 
     def test_a_declared_probe_still_missing_is_a_blocker_logged_on_every_board(self):
         self.stage()
         shutil.rmtree(self.sys / '.staged' / '3-1.4.2')
-        p = self.run_hub('restock')
+        p = self.run_hub('restock', budget='0.5', patch=self.quick_looks)
         line = p.blocker()
         self.assertIn('stm32h743eval: probe shared-probe-serial not under 3-1.4', line)
         self.assertNotIn('stm32f303disco', line.split('; restoration')[0])
-        self.assertIn('not restored within 1 s', line)
+        self.assertIn('not restored within 0.5 s', line)
         self.assert_ended_blocked(p, token_of(line))
         self.assertIn('stm32h743eval: probe shared-probe-serial not under 3-1.4',
                       latest_failure(hr.hil_lock, 'stm32f303disco')['detail'])
         self.stage('3-1.4.1')
-        q = self.run_hub()
+        q = self.run_hub(budget='0.5', patch=self.quick_looks)         # still empty
         line = q.blocker()
-        self.assertIn('3-1.4: hub still empty', line)
         self.assertIn('stm32f303disco: probe stlink-f303 not under 3-1.4', line)
+        self.assertIn('stm32h743eval: probe shared-probe-serial not under 3-1.4', line)
         self.assert_ended_blocked(q, token_of(line))
 
     def test_a_probe_arriving_late_within_the_budget_releases(self):
         self.stage()
-        p = self.run_hub(budget='2')
+        p = self.run_hub(patch=self.quick_looks)
         self.wait_for(self.argv_out.exists, 'the command to run')
-        time.sleep(0.7)
+        time.sleep(0.3)                     # after the first look, which finds the hub empty
         self.unstage()
         out = p.output()
         self.assertEqual(p.returncode, 0, out)
-        self.assertIn('released 4 lock(s); 3 node(s) back', out)
+        self.assertIn('released 4 lock(s); 2 declared probe(s) back', out)
 
     def test_a_refusal_before_writing_releases_only_when_the_hub_is_unchanged(self):
         p = self.run_hub('refuse')
@@ -1851,7 +1854,7 @@ class HubAuthorize(HubTargetFixture):
         self.assertFalse(self.argv_out.exists())
         self.assertEqual(self.held(), set())
 
-    def test_a_helper_without_the_verb_or_a_failing_sudo_refuses_before_any_lock(self):
+    def test_a_helper_without_the_verb_refuses_before_any_lock(self):
         os.environ['VERBS'] = 'old'
         p = self.run_hub()
         out = p.output()
@@ -1859,13 +1862,6 @@ class HubAuthorize(HubTargetFixture):
         self.assertIn(f'{hr.RECOVER_SCRIPT} has no hub-authorize verb: it needs refreshing through hil-farm-setup', out)
         self.assertEqual(self.records(), {})
         self.assertFalse(self.argv_out.exists())
-        os.environ.pop('VERBS')
-        (self.bin / 'sudo').write_text('#!/bin/sh\necho "sudo: a password is required" >&2\nexit 1\n')
-        p = self.run_hub()
-        out = p.output()
-        self.assertEqual(p.returncode, 1, out)
-        self.assertIn('failed (exit 1: sudo: a password is required)', out)
-        self.assertEqual(self.records(), {})
 
     def test_a_bad_declaration_refuses_before_any_lock(self):
         p = self.run_hub('ok', 'raspberry_pi_pico2')
@@ -1873,10 +1869,6 @@ class HubAuthorize(HubTargetFixture):
         self.assertEqual((p.returncode, '--hub-board raspberry_pi_pico2: its entries name 2 probes' in out),
                          (1, True), out)
         self.assertEqual(self.records(), {})
-        for argv in (('run', 'hub-authorize', '3-1.4', *self.rosters(), '--reason', 'r'),
-                     ('run', 'hub-cycle', '3-1.4.1', *self.hub_args(), *self.rosters(), '--reason', 'r')):
-            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                main(*argv)
 
 
 class HubRestoration(HubTargetFixture):
@@ -1889,7 +1881,13 @@ class HubRestoration(HubTargetFixture):
 
     def gaps(self, probes=None, before=None, rosters=None):
         return hr.hub_gaps(before or self.before, '3-1.4', HUB_ID, probes or self.PROBES, rosters or self.rosters_,
-                           time.monotonic() + 5, {})
+                           time.monotonic() + 5)
+
+    def evk(self):
+        """Rosters of one bench J-Link, 987654321, and its declared probe; 3-1.4.2 gone."""
+        shutil.rmtree(self.sys / '3-1.4.2')
+        rosters = self.roster({'name': 'evk', 'uid': 'EVK-DUT', 'flasher': {'name': 'jlink', 'uid': '987654321'}})
+        return rosters, hr.declared_probes(rosters, ['evk'])
 
     def test_an_unchanged_hub_with_its_probes_is_back(self):
         self.assertEqual(self.gaps(), [])
@@ -1939,14 +1937,8 @@ class HubRestoration(HubTargetFixture):
                                                     'was class 09 05e3:0610'])
 
     def test_a_jlink_probe_is_found_by_its_padded_serial(self):
-        roster = Path(self.td.name) / 'evk.json'
-        roster.write_text(json.dumps({'boards': [{'name': 'evk', 'uid': 'EVK-DUT',
-                                                  'flasher': {'name': 'jlink', 'uid': '987654321'}}]}))
-        rosters = hr.load_rosters([str(roster)])
-        shutil.rmtree(self.sys / '3-1.4.2')
-        (self.sys / '3-1.4.1' / 'serial').write_text('000987654321\n')
-        self.dev('3-1.4.1', vid='1366')
-        probes = hr.declared_probes(rosters, ['evk'])
+        rosters, probes = self.evk()
+        self.dev('3-1.4.1', vid='1366', serial='000987654321')
         before = hr.check('3-1.4', rosters, 5, 'target', HUB_ID)
         self.assertEqual(self.gaps(probes, before, rosters), [])
         (self.sys / '3-1.4.1' / 'idVendor').write_text('0483\n')     # not a J-Link: padding is no match
@@ -1954,14 +1946,9 @@ class HubRestoration(HubTargetFixture):
         self.assertIn('evk: probe 987654321 not under 3-1.4', got)
 
     def test_a_jlink_admitted_unpadded_by_udev_is_back_with_its_padded_sysfs_serial(self):
-        roster = Path(self.td.name) / 'evk.json'
-        roster.write_text(json.dumps({'boards': [{'name': 'evk', 'uid': 'EVK-DUT',
-                                                  'flasher': {'name': 'jlink', 'uid': '987654321'}}]}))
-        rosters = hr.load_rosters([str(roster)])
-        shutil.rmtree(self.sys / '3-1.4.2')
+        rosters, probes = self.evk()
         (self.sys / '3-1.4.1' / 'serial').unlink()                  # wedged: udev's record admits it
         self.dev('3-1.4.1', vid='1366', udev='987654321')
-        probes = hr.declared_probes(rosters, ['evk'])
         before = hr.check('3-1.4', rosters, 5, 'target', HUB_ID)
         self.assertEqual(before['3-1.4.1']['identity'], '987654321')
         self.dev('3-1.4.1', vid='1366', serial='000987654321')       # back, as the probe spells it
@@ -1995,7 +1982,6 @@ class HubAuthorizeScript(HubTargetFixture):
         os.environ.update(env)
 
     def test_the_real_helper_reauthorizes_the_hub_under_the_reservation(self):
-        (self.sys / '3-1.4' / 'authorized').write_text('1\n')
         before = os.stat(self.sys / '3-1.4' / 'authorized').st_mtime_ns
         p = self.run_hub()
         out = p.output()
@@ -2004,7 +1990,7 @@ class HubAuthorizeScript(HubTargetFixture):
         self.assertIn('authorization sequence completed for 3-1.4', out)
         self.assertEqual((self.sys / '3-1.4' / 'authorized').read_text().strip(), '1')
         self.assertNotEqual(os.stat(self.sys / '3-1.4' / 'authorized').st_mtime_ns, before)
-        self.assertIn('released 4 lock(s); 3 node(s) back under target hub 3-1.4', out)
+        self.assertIn('released 4 lock(s); 2 declared probe(s) back under target hub 3-1.4', out)
         self.assertEqual(self.held(), set())
 
     def test_a_hub_the_helper_refuses_releases(self):
@@ -2064,6 +2050,14 @@ class HelperVerbs(Fixture):
         empty.mkdir()
         os.environ['PATH'] = str(empty)
         self.assertIn(f'cannot start `sudo -n {hr.RECOVER_SCRIPT} verbs`', self.refusal())
+
+    def test_a_timed_out_listing_ends_with_its_whole_process_group(self):
+        self.addCleanup(setattr, hr, 'VERBS_WAIT', hr.VERBS_WAIT)
+        hr.VERBS_WAIT = 0.3
+        self.assertIn('did not end within 0.3 s', self.refusal('fork-hang'))
+        child = int(Path(str(self.argv_out) + '.verbs-child').read_text())
+        self.addCleanup(lambda: hr.hil_lock.proc_start(child) is not None and os.kill(child, signal.SIGKILL))
+        self.wait_gone(child)
 
 
 class RootCycleScript(Fixture):
