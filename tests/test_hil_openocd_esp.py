@@ -79,8 +79,9 @@ BANNER = f'Open On-Chip Debugger {oe.VERIFIED_OPENOCD} (2026-07-03-13:49)'
 # token query and the wrapped Tcl commands. FAKE_SCRIPT maps a command, its first word, or
 # `<first word>#<n>` for the n-th such command, to "ok:<answer>", "err:<message>", "hang" (never
 # answers), "die" (exits without answering), "gate:<file>" (logs a `gated` event, then runs the
-# command once <file> exists) or "event:<name>" (logs that target event <name> failed, as
-# target_handle_event does, then runs the command and answers success). Started without `noinit`,
+# command once <file> exists; "gate:<file>;<action>" then acts as `die`, `err:` or `event:` would)
+# or "event:<name>" (logs that target event <name> failed, as target_handle_event does, then runs
+# the command and answers success). Started without `noinit`,
 # it runs init itself once it listens and before it serves a connection, as openocd does, by
 # FAKE_SCRIPT's `init`: "err:<message>" logs the error and exits 1, "die" exits without a line,
 # "event:<name>" logs the failed hook and goes on, "hang" never serves, "gate:<file>" waits for
@@ -235,10 +236,15 @@ def run(cmd):
         time.sleep(float(text))
         return model(cmd)
     if kind == 'gate':
+        path, _, action = text.partition(';')
         event(gated=cmd)
-        while not os.path.exists(text):
+        while not os.path.exists(path):
             time.sleep(0.01)
-        return model(cmd)
+        if not action:
+            return model(cmd)
+        if action == 'die':
+            os._exit(3)
+        kind, _, text = action.partition(':')
     if kind == 'err':
         say(f'Error: {text}')
         return f'HIL-ERR {text}'
@@ -1179,6 +1185,20 @@ class TclDeadline(unittest.TestCase):
         self.assertTrue(cm.exception.timed_out)
         self.assertEqual(s.steps[-1]['outcome'], 'outstanding')
         s.tcl.close()
+
+    def test_a_connection_error_waits_for_the_server_no_longer_than_the_deadline(self):
+        """A refused connection during the end: the wait for a dying server stops at the end's deadline."""
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        s = oe.Session([], td.name, oe.esp_session.free_ports(1)[0], 'tok')
+        s.proc = subprocess.Popen(['sleep', '30'])
+        self.addCleanup(s.proc.wait)
+        self.addCleanup(s.proc.kill)
+        s.rec = {'init': 'ok', 'submitted': 0}
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(oe._Stop, "'reset run': .*refused"):
+            s.end(time.monotonic() + 0.05)
+        self.assertLess(time.monotonic() - t0, 0.5)
 
 
 class ProgrammingCase(SessionCase):
@@ -2148,6 +2168,314 @@ class PendingRegistry(SessionCase):
     def test_an_ended_reset_lists_nothing(self):
         self.assertEnded(self.reset())
         self.assertEqual(oe.pending(SERIAL).read(), [])
+
+
+class InterruptedEnd(SessionCase):
+    """A KeyboardInterrupt (a CI cancel's SIGINT or SIGTERM) while a command's answer is awaited: the
+    answer is drained and recorded, then the reviewed end, all within CLEANUP_TIMEOUT of the interrupt,
+    which still propagates carrying the Operation. Anything else is left as before."""
+
+    def setUp(self):
+        super().setUp()
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, old)
+        self.gate = self.root / 'gate'
+
+    def when(self, ready, *acts):
+        """Once an event matches `ready` (a predicate), after the client has settled on its wait, each act
+        in turn: 'int' sends this process SIGINT, 'open' opens the gate, a number sleeps that long."""
+        def watch():
+            deadline = time.monotonic() + 20
+            while not any(ready(e) for e in self.events()):
+                if time.monotonic() > deadline:
+                    return
+                time.sleep(0.02)
+            time.sleep(0.1)
+            for act in acts:
+                if act == 'int':
+                    self.interrupted_at = time.monotonic()
+                    os.kill(os.getpid(), signal.SIGINT)
+                elif act == 'open':
+                    self.gate.touch()
+                else:
+                    time.sleep(act)
+        t = threading.Thread(target=watch, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 30)
+
+    @staticmethod
+    def gated(cmd):
+        return lambda e: e.get('gated') == cmd
+
+    def interrupted(self, work=lambda s: s.check('work'), *, latched=False, script=None, timeout=30, **env):
+        """The KeyboardInterrupt a session (`latched`: through _latched) raised; `work` is gated by default."""
+        script = {'work': f'gate:{self.gate}', **(script or {})}
+        if latched:
+            run = lambda timeout: oe._latched(BOARD, work, workdir=str(self.work), timeout=timeout,  # noqa: E731
+                                              openocd=str(self.exe))
+        else:
+            run = lambda timeout: oe._run(BOARD, work, workdir=str(self.work), timeout=timeout,  # noqa: E731
+                                          openocd=str(self.exe))
+        with self.assertRaises(KeyboardInterrupt) as cm:
+            self.run_op(run, timeout=timeout, script=script, **env)
+        return cm.exception
+
+    def fresh(self):
+        """A clean fake and record for the next subtest."""
+        self.reap()
+        self.events_file.unlink(missing_ok=True)
+        self.gate.unlink(missing_ok=True)
+        fresh_locks(self)
+
+    def step(self, op, cmd):
+        st, = [st for st in op.steps if st['cmd'] == cmd]
+        return st
+
+    def test_an_interrupt_awaiting_an_answer_drains_it_then_ends_the_session(self):
+        for latched in (False, True):
+            with self.subTest(latched=latched):
+                self.fresh()
+                self.when(self.gated('work'), 'int', 0.3, 'open')
+                withdrawn, real = [], oe._withdraw_own
+
+                def withdraw(serial, receipt, deadline=None):
+                    withdrawn.append(deadline)
+                    return real(serial, receipt, deadline)
+                with mock.patch.object(oe, '_withdraw_own', withdraw):
+                    e = self.interrupted(latched=latched)
+                op = e.operation
+                self.assertEqual((op.returncode, op.attempts[0].kind), (None, 'interrupted'))
+                self.assertEnded(op)
+                self.assertEqual(self.tcl(), ['token?', 'done?', 'work', 'reset run', 'shutdown'])
+                st = self.step(op, 'work')
+                self.assertEqual((st['outcome'], st['seq'], st['answer']), ('ok', 1, ''))
+                self.assertIn('Info : work done', st['log'])
+                self.assertEqual([s['outcome'] for s in op.steps], ['ok', 'ok', 'ok', 'sent'])
+                rec = json.loads(Path(op.session['receipt']).read_text())
+                self.assertEqual((rec['closed'], rec['cleanup'], rec['submitted']), (True, 'done', 2))
+                (deadline,) = withdrawn
+                self.assertAlmostEqual(deadline - self.interrupted_at, oe.CLEANUP_TIMEOUT, delta=0.5,
+                                       msg='one deadline from the interrupt bounds the withdrawal too')
+                self.assertEqual(oe.pending(SERIAL).read(), [], 'its entry withdrawn, nothing latched')
+                self.assertEqual(oe.pending_refusal(SERIAL), '')
+                self.assertEqual(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_a_resumed_error_answer_is_recorded_and_the_session_ended(self):
+        self.when(self.gated('work'), 'int', 0.3, 'open')
+        op = self.interrupted(script={'work': f'gate:{self.gate};err:nope'}).operation
+        st = self.step(op, 'work')
+        self.assertEqual((st['outcome'], st['answer']), ('error', 'nope'))
+        self.assertIn('Error: nope', st['log'])
+        self.assertEnded(op)
+
+    def test_an_event_hook_failure_logged_after_the_interrupt_fails_the_step(self):
+        self.when(self.gated('work'), 'int', 0.3, 'open')
+        op = self.interrupted(script={'work': f'gate:{self.gate};event:reset-assert-post'}).operation
+        st = self.step(op, 'work')
+        self.assertEqual((st['outcome'], st['events']), ('error', ['event reset-assert-post failed on esp32p4.hp.cpu0']))
+        self.assertIn('Error: [esp32p4.hp.cpu0] Execution of event reset-assert-post failed:', st['log'])
+        self.assertEnded(op)
+
+    def test_an_answer_lost_to_the_servers_exit_is_not_ended(self):
+        self.when(self.gated('work'), 'int', 0.3, 'open')
+        op = self.interrupted(script={'work': f'gate:{self.gate};die'}).operation
+        self.assertEqual(op.attempts[0].cleanup, 'unknown')
+        self.assertEqual(self.step(op, 'work')['outcome'], 'interrupted')
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'work'])
+        self.assertTrue(json.loads(Path(op.session['receipt']).read_text())['closed'])
+
+    def test_a_drain_past_the_deadline_stays_pending(self):
+        with mock.patch.object(oe, 'CLEANUP_TIMEOUT', 1):
+            self.when(self.gated('work'), 'int')
+            op = self.interrupted().operation
+            self.assertLess(time.monotonic() - self.interrupted_at, 1 + 2)
+        self.assertEqual(self.step(op, 'work')['outcome'], 'interrupted')
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'work'])
+        self.assertPending(op)
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': op.session['receipt'], 'uid': os.geteuid()}])
+
+    def test_the_drain_and_the_end_share_one_deadline(self):
+        """The drain takes 1 s of a 1.5 s CLEANUP_TIMEOUT, so a reset run taking 1 s more runs past it: no
+        second CLEANUP_TIMEOUT starts for the end."""
+        with mock.patch.object(oe, 'CLEANUP_TIMEOUT', 1.5):
+            self.when(self.gated('work'), 'int', 1.0, 'open')
+            op = self.interrupted(script={'reset run': 'slow:1'}).operation
+            self.assertLess(time.monotonic() - self.interrupted_at, 1.5 + 1)
+        self.assertEqual(self.step(op, 'work')['outcome'], 'ok')
+        self.assertIn("'reset run' still outstanding after the timeout", op.session['failure'])
+        self.assertNotIn('shutdown', self.tcl())
+        self.assertPending(op)
+
+    def test_a_second_signal_during_the_end_waits_and_the_first_interrupt_carries_the_operation(self):
+        """Direct: the second signal's handler runs once the Operation is built and its KeyboardInterrupt gives way to
+        the first. Latched: it runs only after the latch, delivered by _latched's release, carrying the Operation."""
+        order = []
+
+        def handler(sig, frame):
+            order.append('signal')
+            raise KeyboardInterrupt(order.count('signal'))
+        signal.signal(signal.SIGINT, handler)
+        real = oe.latch
+
+        def latch(*a):
+            order.append('latch')
+            return real(*a)
+        for latched in (False, True):
+            with self.subTest(latched=latched):
+                self.fresh()
+                order.clear()
+                self.when(self.gated('work'), 'int', 0.2, 'int', 0.2, 'open')
+                with mock.patch.object(oe, 'latch', latch):
+                    e = self.interrupted(latched=latched)
+                self.assertEnded(e.operation)
+                if latched:
+                    self.assertEqual(order, ['signal', 'latch', 'signal'])
+                    self.assertEqual((e.args, e.__context__.args), ((2,), (1,)))
+                    self.assertIs(e.operation, e.__context__.operation)
+                else:
+                    self.assertEqual((order, e.args), (['signal', 'signal'], (1,)))
+                self.assertIs(signal.getsignal(signal.SIGINT), handler)
+
+    def test_a_second_signal_before_eligibility_is_judged_waits_or_carries_the_operation(self):
+        """The boundary between the first interrupt and the cleanup hold: a second signal as interruptible() is
+        entered is held like any later one, and an exception that still escapes there carries the Operation."""
+        order, real = [], oe.Session.interruptible
+
+        def handler(sig, frame):
+            order.append('signal')
+            raise KeyboardInterrupt(order.count('signal'))
+        signal.signal(signal.SIGINT, handler)
+
+        def signalled(s, e):
+            signal.raise_signal(signal.SIGINT)
+            return real(s, e)
+
+        def raised(s, e):
+            raise KeyboardInterrupt('late')
+        for latched in (False, True):
+            with self.subTest(latched=latched, second='signal'):
+                self.fresh()
+                order.clear()
+                self.when(self.gated('work'), 'int', 0.3, 'open')
+                with mock.patch.object(oe.Session, 'interruptible', signalled):
+                    e = self.interrupted(latched=latched)
+                self.assertEnded(e.operation)
+                self.assertEqual(order, ['signal', 'signal'])
+                self.assertEqual(e.args, (2,) if latched else (1,))
+            with self.subTest(latched=latched, second='raised'):
+                self.fresh()
+                self.when(self.gated('work'), 'int')
+                with mock.patch.object(oe.Session, 'interruptible', raised):
+                    e = self.interrupted(latched=latched)
+                self.assertEqual(e.args, ('late',))
+                self.assertIsNotNone(e.operation)
+                self.assertIs(e.operation, e.__context__.operation)
+                self.assertPending(e.operation)
+
+    def test_an_interrupt_during_the_ends_reset_run_is_not_ended_again(self):
+        self.when(self.gated('reset run'), 'int', 0.2, 'open')
+        op = self.interrupted(lambda s: None, script={'reset run': f'gate:{self.gate}'}).operation
+        self.assertEqual(self.step(op, 'reset run')['outcome'], 'interrupted')
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run'])
+        self.assertPending(op)
+
+    def test_an_interrupt_during_shutdown_is_judged_by_its_exit(self):
+        real = oe.esp_session.wait_exit
+
+        def wait_exit(pid, proc, seconds):
+            exited = real(pid, proc, seconds)
+            signal.raise_signal(signal.SIGINT)
+            return exited
+        for ignored in (False, True):
+            with self.subTest(ignored=ignored):
+                self.fresh()
+                env = {'FAKE_IGNORE_SHUTDOWN': '1'} if ignored else {}
+                with mock.patch.object(oe.esp_session, 'wait_exit', wait_exit), \
+                        mock.patch.object(oe, 'CLEANUP_TIMEOUT', 0.5 if ignored else 3):
+                    op = self.interrupted(lambda s: None, script={}, **env).operation
+                self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run', 'shutdown'])
+                if ignored:
+                    self.assertPending(op)
+                else:
+                    self.assertEnded(op)
+
+    def test_an_interrupt_during_the_startup_init_is_not_drained(self):
+        self.when(lambda e: 'startup_init' in e, 'int', 0.2, 'open')
+        op = self.interrupted(lambda s: s.check('never'), script={'init': f'gate:{self.gate}'}).operation
+        self.assertEqual([(st['cmd'], st['outcome']) for st in op.steps], [('init', 'interrupted')])
+        self.assertIn(self.tcl(), ([], ['token?']))
+        self.assertEqual(json.loads(Path(op.session['receipt']).read_text())['init'], 'sent')
+        self.assertPending(op)
+
+    def test_an_interrupt_between_commands_stays_pending(self):
+        def work(s):
+            s.check('a')
+            signal.raise_signal(signal.SIGINT)
+            s.check('b')
+        op = self.interrupted(work).operation
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'a'])
+        self.assertEqual(self.step(op, 'a')['outcome'], 'ok')
+        self.assertPending(op)
+
+    def test_an_interrupt_after_the_answer_before_ask_records_it(self):
+        real, calls = oe._log_since, []
+
+        def log_since(log, mark):
+            calls.append(mark)
+            got = real(log, mark)
+            if len(calls) == 2:         # ask's, after _startup_evidence's
+                signal.raise_signal(signal.SIGINT)
+            return got
+        with mock.patch.object(oe, '_log_since', log_since):
+            op = self.interrupted(script={'work': 'ok:fine'}).operation
+        st = self.step(op, 'work')
+        self.assertEqual((st['outcome'], st['answer']), ('ok', 'fine'))
+        self.assertIn('Info : work done', st['log'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'work', 'reset run', 'shutdown'], 'never sent again')
+        self.assertEnded(op)
+
+    def test_an_interrupt_while_sending_stays_pending(self):
+        real = socket.create_connection
+
+        class Interrupting:
+            def __init__(self, sock):
+                self._sock = sock
+
+            def __getattr__(self, name):
+                return getattr(self._sock, name)
+
+            def sendall(self, data):
+                if b'set hil_done 1;' in data:
+                    signal.raise_signal(signal.SIGINT)
+                return self._sock.sendall(data)
+        with mock.patch.object(oe.esp_session.socket, 'create_connection',
+                               lambda *a, **k: Interrupting(real(*a, **k))):
+            op = self.interrupted().operation
+        self.assertEqual(self.step(op, 'work')['outcome'], 'interrupted')
+        self.assertEqual(self.tcl(), ['token?', 'done?'])
+        self.assertPending(op)
+
+    def test_only_an_interrupt_for_the_last_steps_kept_transaction_qualifies(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        s = oe.Session([], td.name, 1, 'tok')
+        s.receipt_written, s.rec, s.steps = True, {'init': 'ok'}, [{'cmd': 'a', 'seq': 2}]
+        s.tcl.phase, s.tcl.seq = 'sent', 2
+        self.assertTrue(s.interruptible(KeyboardInterrupt()))
+        for name, change in (('a stale answer', lambda: setattr(s.tcl, 'seq', 1)),
+                             ('unnumbered', lambda: setattr(s.tcl, 'seq', None)),
+                             ('nothing kept', lambda: setattr(s.tcl, 'phase', None)),
+                             ('still sending', lambda: setattr(s.tcl, 'phase', 'sending')),
+                             ('init unproven', lambda: s.rec.update(init='sent')),
+                             ('the end begun', lambda: setattr(s, 'ending', True)),
+                             ('the init step last', lambda: s.steps.append({'cmd': 'init'}))):
+            with self.subTest(name):
+                saved = (s.tcl.phase, s.tcl.seq, dict(s.rec), s.ending, list(s.steps))
+                change()
+                self.assertFalse(s.interruptible(KeyboardInterrupt()))
+                s.tcl.phase, s.tcl.seq, s.rec, s.ending, s.steps = saved
+        self.assertFalse(s.interruptible(RuntimeError()))
+        self.assertTrue(s.interruptible(type('Cancel', (KeyboardInterrupt,), {})()), 'subclasses too')
 
 
 class PendingRecord(unittest.TestCase):

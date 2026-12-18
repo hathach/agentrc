@@ -488,7 +488,16 @@ recovery stay the contract's. Linux only.
   so neither a CI job's end nor a terminal's cleanup ends it): it ends with `reset run` and a confirmed shutdown, or leaves
   cleanup `pending` with the session's receipt, which the caller logs as
   retained in the board's cleanup log, and no retry, restore or test of that
-  task may overlap it.
+  task may overlap it. An interrupt (a CI cancel's SIGINT or SIGTERM raised as
+  `KeyboardInterrupt`) while a command's answer is awaited, after init and
+  before the end, still ends the session: the answer is read and recorded,
+  then `reset run` and the confirmed shutdown, all within `CLEANUP_TIMEOUT` of
+  the interrupt, which then propagates with cleanup `done` (its entry withdrawn
+  in that time too, else kept and named in `withdrawError`); a second signal
+  waits until the operation is listed. An interrupt anywhere else, or a drain
+  or end that fails or runs out of that time, leaves cleanup `pending` as
+  before, or `unknown` once the server exited on its own, and listing a
+  pending one has no deadline.
   `session_state(receipt)` is a session's state for lock retention, by pid
   and start time alone, from `hil_openocd_esp_receipt.py`, which loads alone
   for a lock keeper. The module and function docstrings have the

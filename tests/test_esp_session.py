@@ -691,6 +691,264 @@ class TclBounds(unittest.TestCase):
         self.assertEqual(tcl('x'), 'hello')
 
 
+@contextlib.contextmanager
+def held():
+    """SIGINT deferred across the body, then raised: the shape of the hold hil_openocd_esp injects."""
+    pending = []
+    old = signal.signal(signal.SIGINT, lambda sig, frame: pending.append(sig))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, old)
+        if pending:
+            signal.raise_signal(signal.SIGINT)
+
+
+class Peer:
+    """The server end of one Tcl connection: it answers the token query itself, records every other
+    frame in `got`, and writes only what the test sends."""
+
+    def __init__(self, test, token='tok'):
+        srv = self.srv = socket.create_server(('127.0.0.1', 0))
+        test.addCleanup(srv.close)
+        self.port, self.got, self.conn, self.ready = srv.getsockname()[1], [], None, threading.Event()
+
+        def run():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return      # hung up before any client came
+            self.conn = conn
+            self.ready.set()
+            buf = b''
+            with conn, contextlib.suppress(OSError):
+                while chunk := conn.recv(4096):
+                    buf += chunk
+                    while b'\x1a' in buf:
+                        frame, buf = buf.split(b'\x1a', 1)
+                        if b'ESPS_SESSION' in frame:
+                            conn.sendall(token.encode() + b'\x1a')
+                        else:
+                            self.got.append(frame.decode())
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        test.addCleanup(t.join, 5)
+        test.addCleanup(self.hang_up)
+
+    def send(self, data):
+        self.ready.wait(5)
+        self.conn.sendall(data)
+
+    def hang_up(self):
+        with contextlib.suppress(OSError):
+            (self.srv if self.conn is None else self.conn).shutdown(socket.SHUT_RDWR)
+
+    def wait_for(self, n):
+        deadline = time.monotonic() + 5
+        while len(self.got) < n:
+            assert time.monotonic() < deadline, f'the peer got {self.got}'
+            time.sleep(0.01)
+
+
+class Wrapped:
+    """A client socket whose sendall calls `on('sendall', n)` before it sends, and whose plain (non-peek)
+    recv calls `on('recv', n)` once it has read, n counting each; the first `eagain` plain recvs find no
+    bytes (EAGAIN) and leave them in the socket."""
+
+    def __init__(self, sock, on, eagain=0):
+        self._sock, self._on, self._n, self._eagain = sock, on, {'sendall': 0, 'recv': 0}, eagain
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+    def _hook(self, name):
+        self._n[name] += 1
+        self._on(name, self._n[name])
+
+    def sendall(self, data):
+        self._hook('sendall')
+        return self._sock.sendall(data)
+
+    def recv(self, n, flags=0):
+        if flags:
+            return self._sock.recv(n, flags)
+        if self._eagain:
+            self._eagain -= 1
+            raise BlockingIOError(11, 'Resource temporarily unavailable')
+        data = self._sock.recv(n)
+        self._hook('recv')
+        return data
+
+
+class TclKept(unittest.TestCase):
+    """keep_on_interrupt: a numbered command an interrupt cut short after it was sent keeps its
+    connection, bytes and number for finish(); anything else drops the connection as before."""
+
+    def setUp(self):
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, old)
+        self.peer = Peer(self)
+
+    def tcl(self, on=None, eagain=0):
+        tcl = es.Tcl(self.peer.port, 'tok', deadline=time.monotonic() + 5, keep_on_interrupt=True, hold=held)
+        self.addCleanup(tcl.close)
+        if on is not None:
+            real = socket.create_connection
+            patch = mock.patch.object(es.socket, 'create_connection',
+                                      lambda *a, **k: Wrapped(real(*a, **k), on, eagain))
+            patch.start()
+            self.addCleanup(patch.stop)
+        return tcl
+
+    @staticmethod
+    def interrupt_at(name, n):
+        def on(at, count):
+            if (at, count) == (name, n):
+                signal.raise_signal(signal.SIGINT)
+        return on
+
+    def interrupted(self, tcl, cmd='cmd', seq=1):
+        with self.assertRaises(KeyboardInterrupt):
+            tcl(cmd, seq=seq)
+
+    def assertDropped(self, tcl):
+        self.assertEqual((tcl.sock, tcl.phase, tcl.seq), (None, None, None))
+
+    def test_an_answered_command_is_kept_until_its_owner_acks_it(self):
+        tcl = self.tcl()
+        threading.Timer(0.2, self.peer.send, (b'HIL-OK one\x1a',)).start()
+        self.assertEqual(tcl('cmd', seq=1), 'HIL-OK one')
+        self.assertEqual((tcl.phase, tcl.seq), ('answered', 1))
+        with self.assertRaisesRegex(es.ToolError, 'unresolved'):
+            tcl('next', seq=2)
+        tcl.ack(1)
+        threading.Timer(0.2, self.peer.send, (b'HIL-OK two\x1a',)).start()
+        self.assertEqual(tcl('next', seq=2), 'HIL-OK two')
+        self.peer.wait_for(2)
+        self.assertEqual(self.peer.got, ['cmd', 'next'])
+
+    def test_an_unnumbered_command_is_released_at_once(self):
+        tcl = self.tcl()
+        threading.Timer(0.2, self.peer.send, (b'x\x1a',)).start()
+        self.assertEqual(tcl('q'), 'x')
+        self.assertEqual((tcl.phase, tcl.seq), (None, None))
+        self.assertIsNotNone(tcl.sock)
+
+    def test_an_interrupt_while_sending_drops_the_connection(self):
+        tcl = self.tcl(self.interrupt_at('sendall', 2))     # the first is the token check's
+        self.interrupted(tcl)
+        self.assertDropped(tcl)
+        self.assertEqual(self.peer.got, [])
+
+    def test_an_interrupt_during_the_token_check_drops_the_connection(self):
+        for name in ('sendall', 'recv'):
+            with self.subTest(name):
+                self.peer = Peer(self)
+                tcl = self.tcl(self.interrupt_at(name, 1))
+                self.interrupted(tcl)
+                self.assertDropped(tcl)
+                self.assertEqual(self.peer.got, [])
+
+    def test_an_interrupt_in_an_unnumbered_command_drops_the_connection(self):
+        tcl = self.tcl()
+        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        with self.assertRaises(KeyboardInterrupt):
+            tcl('q')
+        self.assertDropped(tcl)
+
+    def test_an_interrupt_awaiting_the_answer_keeps_it_for_finish(self):
+        tcl = self.tcl()
+        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        self.interrupted(tcl, seq=7)
+        self.assertEqual((tcl.phase, tcl.seq), ('sent', 7))
+        self.assertIsNotNone(tcl.sock)
+        with self.assertRaisesRegex(es.ToolError, '#7 is unresolved'):
+            tcl('other', seq=8)
+        self.peer.wait_for(1)
+        self.assertEqual(self.peer.got, ['cmd'], 'nothing else sent')
+        self.peer.send(b'HIL-OK late\x1a')
+        self.assertEqual(tcl.finish(time.monotonic() + 5), (7, 'HIL-OK late'))
+        self.assertEqual(tcl.phase, 'answered', 'held until its owner records it')
+        tcl.ack(7)
+        self.assertEqual(tcl.phase, None)
+
+    def test_bytes_read_as_an_interrupt_lands_are_kept(self):
+        """A partial answer read as the interrupt arrives is appended before the deferred interrupt acts."""
+        tcl = self.tcl(self.interrupt_at('recv', 2))    # the first is the token's answer
+        threading.Timer(0.2, self.peer.send, (b'HIL-OK pa',)).start()
+        self.interrupted(tcl)
+        self.assertEqual(tcl.phase, 'sent')
+        self.peer.send(b'rt\x1a')
+        self.assertEqual(tcl.finish(time.monotonic() + 5), (1, 'HIL-OK part'))
+
+    def test_a_complete_answer_read_as_an_interrupt_lands_is_answered(self):
+        tcl = self.tcl(self.interrupt_at('recv', 2))
+        threading.Timer(0.2, self.peer.send, (b'HIL-OK all\x1a',)).start()
+        self.interrupted(tcl, seq=3)
+        self.assertEqual((tcl.phase, tcl.seq), ('answered', 3))
+        self.assertEqual(tcl.finish(time.monotonic() + 0.5), (3, 'HIL-OK all'), 'nothing more read')
+        with self.assertRaisesRegex(es.ToolError, '#4 is not the answered transaction'):
+            tcl.ack(4)
+        tcl.ack(3)
+
+    def test_readiness_then_eagain_waits_again(self):
+        tcl = self.tcl(lambda name, n: None, eagain=2)      # the token's answer, then the command's
+        threading.Timer(0.2, self.peer.send, (b'HIL-OK ok\x1a',)).start()
+        self.assertEqual(tcl('cmd', seq=1), 'HIL-OK ok')
+        self.assertEqual((tcl.phase, tcl.sock is None), ('answered', False))
+
+    def test_an_eof_while_finishing_drops_the_connection(self):
+        tcl = self.tcl()
+        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        self.interrupted(tcl)
+        self.peer.send(b'HIL-OK pa')
+        self.peer.hang_up()
+        with self.assertRaisesRegex(es.ToolError, 'closed before answering'):
+            tcl.finish(time.monotonic() + 5)
+        self.assertDropped(tcl)
+
+    def test_bytes_after_the_end_of_an_answer_drop_the_connection(self):
+        for frame in (b'HIL-OK a\x1aextra', b'HIL-OK a\x1aextra\x1a'):
+            with self.subTest(frame=frame):
+                self.peer = Peer(self)
+                tcl = self.tcl()
+                threading.Timer(0.2, self.peer.send, (frame,)).start()
+                with self.assertRaisesRegex(es.ToolError, 'bytes after the end'):
+                    tcl('cmd', seq=1)
+                self.assertDropped(tcl)
+
+    def test_a_bad_frame_read_as_an_interrupt_lands_is_still_rejected(self):
+        tcl = self.tcl(self.interrupt_at('recv', 2))
+        threading.Timer(0.2, self.peer.send, (b'HIL-OK a\x1aextra',)).start()
+        self.interrupted(tcl)
+        self.assertDropped(tcl)
+        with self.assertRaisesRegex(es.ToolError, 'no transaction to finish'):
+            tcl.finish(time.monotonic() + 1)
+
+    def test_finish_is_bounded_by_its_deadline(self):
+        tcl = self.tcl()
+        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        self.interrupted(tcl)
+        t0 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            tcl.finish(time.monotonic() + 0.3)
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertDropped(tcl)
+
+    def test_finish_without_a_kept_transaction_is_refused(self):
+        tcl = self.tcl()
+        with self.assertRaisesRegex(es.ToolError, 'no transaction to finish'):
+            tcl.finish(time.monotonic() + 1)
+
+    def test_without_keep_on_interrupt_an_interrupt_drops_the_connection(self):
+        tcl = es.Tcl(self.peer.port, 'tok', deadline=time.monotonic() + 5)
+        self.addCleanup(tcl.close)
+        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        with self.assertRaises(KeyboardInterrupt):
+            tcl('cmd')
+        self.assertDropped(tcl)
+
+
 class Receipts(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -734,6 +992,19 @@ class Receipts(unittest.TestCase):
         self.assertTrue(es.wait_exit(proc.pid, None, 5))
         self.assertFalse(es.same_process(rec))
         self.assertIsNone(es.start_time(proc.pid))
+
+    def test_wait_exit_sleeps_no_further_than_its_deadline_and_checks_once_more(self):
+        now, slept, polls = [100.0], [], []
+
+        def sleep(s):
+            slept.append(s)
+            now[0] += s
+        proc = mock.Mock(poll=lambda: polls.append(now[0]))     # never exits: returns None
+        with mock.patch.object(es.time, 'monotonic', lambda: now[0]), mock.patch.object(es.time, 'sleep', sleep):
+            self.assertFalse(es.wait_exit(1, proc, 0.25))
+        self.assertEqual([round(x, 6) for x in slept], [0.1, 0.1, 0.05])
+        self.assertEqual(round(now[0], 6), 100.25)
+        self.assertEqual(round(polls[-1], 6), 100.25)
 
     @unittest.skipIf(os.name == 'nt', 'Windows reads no /proc')
     def test_a_comm_cut_mid_character_still_gives_the_start_time(self):

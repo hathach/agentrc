@@ -41,11 +41,22 @@ command still answers success. Its pid, start time, argv, port, token and log ar
 <dir>/receipt.json, in esp_session.py's receipt format, before an interrupt can be acted on. It
 is never signalled or killed. The reviewed end is `reset run`, then `shutdown` and its exit
 confirmed within CLEANUP_TIMEOUT; it follows success and a command that failed and returned. An
-init that failed, a command still outstanding (timed out, interrupted, its connection lost or
-answered by a foreign server) or a reset run that failed gets no reset and no shutdown: the
-operation's cleanup is `pending` and its receipt names the server left running, for the
-caller's cleanup log. The one exception is an initialised FTDI session whose reset run failed
-and returned while its adapter is proven disconnected (adapter_gone): nothing it sends can
+interrupt (a KeyboardInterrupt, as a CI cancel's SIGINT or SIGTERM raises) while a command's
+answer is awaited or just read, after a successful init and before the end began, gets it too:
+the connection kept (esp_session's Tcl keep_on_interrupt), the answer read and recorded as any
+command's, from its log mark, then the reviewed end, all by one deadline CLEANUP_TIMEOUT after
+the interrupt, which then propagates carrying the operation, cleanup `done` and its entry
+withdrawn by that deadline too (a record that cannot change by then keeps it, named in
+`withdrawError`, as after any end); a second SIGINT/SIGTERM meanwhile waits until the
+operation is built and listed. Only that end is bounded: a session left pending is still
+listed (latch) with no deadline on the record. An interrupt anywhere else, or a drain or end
+that fails or runs out of that deadline, is judged as below: `pending` while the server runs,
+`unknown` once it exited on its own. An init that failed, a command still outstanding (timed
+out, interrupted, its connection lost or answered by a foreign server) or a reset run that
+failed gets no reset and no shutdown: the operation's cleanup is `pending` and its receipt
+names the server left running, for the caller's cleanup log. The one exception is an
+initialised FTDI session whose reset run failed and returned while its adapter is proven
+disconnected (adapter_gone): nothing it sends can
 reach the target, so it gets `shutdown` alone and its confirmed exit, the receipt closes with
 `targetReset: false`, and the operation still fails (a lost adapter otherwise leaves the server
 re-examining a dead handle for good). A server that exited on its own leaves cleanup `unknown`,
@@ -795,6 +806,16 @@ def _lock(receipt):
         raise
 
 
+@contextlib.contextmanager
+def _interrupts_held():
+    """SIGINT/SIGTERM deferred across the body, then delivered (Tcl's `hold`)."""
+    hold = hil_process.InterruptHold()
+    try:
+        yield
+    finally:
+        hold.release()
+
+
 def _shutdown(tcl):
     try:
         tcl('shutdown')
@@ -882,6 +903,23 @@ def adapter_gone(pid, pidfd) -> dict:
         hold.release()
 
 
+def _record(step, answer, events) -> tuple:
+    """(ok, reason) of a step from its answer and the `events` of its log lines, recorded in it."""
+    answered_ok = answer.startswith('HIL-OK')
+    step['answer'] = answer.removeprefix('HIL-OK' if answered_ok else 'HIL-ERR').removeprefix(' ')
+    ok = answered_ok and not events
+    step['outcome'] = 'ok' if ok else 'error'
+    if events:
+        step['events'] = events
+        reason = '; '.join(events)
+    elif ok or step['answer']:
+        reason = step['answer']
+    else:
+        # an empty error answer's reason is only in the log
+        reason = '; '.join(ln for ln in step['log'] if ln.startswith('Error'))
+    return ok, reason
+
+
 class Session:
     """One managed openocd-esp32 server (module docstring). `ask` and `check` send one command
     and record it in `steps` with its outcome, answer and the log lines it produced."""
@@ -890,9 +928,10 @@ class Session:
         self.argv, self.out, self.serial = argv, out, serial
         self.log, self.receipt = os.path.join(out, 'openocd.log'), os.path.join(out, 'receipt.json')
         self.lock_fd = None
-        self.tcl = esp_session.Tcl(tcl_port, token)
+        self.tcl = esp_session.Tcl(tcl_port, token, keep_on_interrupt=True, hold=_interrupts_held)
         self.proc = self.rec = self.exit = self.failure = self.receipt_error = self.withdraw_error = None
-        self.receipt_written = self.closed = self.timed_out = self.listed = False
+        self.receipt_written = self.closed = self.timed_out = self.listed = self.ending = False
+        self.withdraw_deadline = None   # bounds cleanup's withdrawal after an interrupted end
         self.steps, self.deadline, self.seq = [], None, 0
         self.adapter_loss = None        # {'gone', 'evidence'} once a failed reset run asked (adapter_gone)
 
@@ -985,31 +1024,55 @@ class Session:
         self.seq += 1
         self.rec['submitted'] = self.seq
         esp_session.write_receipt(self.receipt, self.rec)
-        mark, step = esp_session.size_of(self.log) or 0, {'cmd': cmd, 'outcome': 'outstanding'}
+        # seq and mark let an interrupted end record this step from its kept answer (end_interrupted)
+        step = {'cmd': cmd, 'outcome': 'outstanding', 'seq': self.seq, 'mark': esp_session.size_of(self.log) or 0}
         self.steps.append(step)
         self.tcl.deadline = self.deadline
         try:
-            answer = self.tcl(_wrap(cmd, self.seq))
+            answer = self.tcl(_wrap(cmd, self.seq), seq=self.seq)
         except TimeoutError:
             raise _Stop(f'{cmd!r} still outstanding after the timeout', timed_out=True) from None
         except (OSError, esp_session.ToolError) as e:
-            esp_session.wait_exit(self.proc.pid, self.proc, 1)    # a dying server's port closes before it is reaped
+            # a dying server's port closes before it is reaped
+            esp_session.wait_exit(self.proc.pid, self.proc, min(1, max(self.deadline - time.monotonic(), 0)))
             raise _Stop(f'{cmd!r}: {e}') from None
         finally:
-            step['log'], events = _log_since(self.log, mark)    # never raises over an interrupt
-        answered_ok = answer.startswith('HIL-OK')
-        step['answer'] = answer.removeprefix('HIL-OK' if answered_ok else 'HIL-ERR').removeprefix(' ')
-        ok = answered_ok and not events
-        step['outcome'] = 'ok' if ok else 'error'
-        if events:
-            step['events'] = events
-            reason = '; '.join(events)
-        elif ok or step['answer']:
-            reason = step['answer']
-        else:
-            # an empty error answer's reason is only in the log
-            reason = '; '.join(ln for ln in step['log'] if ln.startswith('Error'))
-        return ok, reason
+            step['log'], events = _log_since(self.log, step['mark'])    # never raises over an interrupt
+        result = _record(step, answer, events)
+        self.tcl.ack(step['seq'])
+        return result
+
+    def interruptible(self, e) -> bool:
+        """Whether interrupt `e` may still get the reviewed end (end_interrupted): a KeyboardInterrupt
+        after a successful init and before the end began, the Tcl transaction it left kept for the
+        last step."""
+        return (isinstance(e, KeyboardInterrupt) and self.receipt_written and self.rec['init'] == 'ok'
+                and not self.ending and bool(self.steps) and self.tcl.phase in ('sent', 'answered')
+                and self.tcl.seq is not None and self.tcl.seq == self.steps[-1].get('seq'))
+
+    def end_interrupted(self, deadline):
+        """After an interruptible() interrupt: the last step's answer read (Tcl.finish) and recorded
+        as ask records it, over its log from its mark, then the reviewed end, all by `deadline`, which
+        also bounds cleanup's withdrawal. A drain or end that fails leaves the session as the
+        interrupt did: pending, unless the end's own evidence says otherwise."""
+        step = self.steps[-1]
+        try:
+            seq, answer = self.tcl.finish(deadline)
+        except TimeoutError:
+            return
+        except (OSError, esp_session.ToolError):    # the answer is lost; a dying server is reaped as ask's is
+            esp_session.wait_exit(self.proc.pid, self.proc, min(1, max(deadline - time.monotonic(), 0)))
+            return
+        if seq != step['seq']:
+            return
+        step['log'], events = _log_since(self.log, step['mark'])
+        _record(step, answer, events)
+        self.tcl.ack(seq)
+        self.withdraw_deadline = deadline
+        try:
+            self.end(deadline)
+        except _Stop as stop:
+            self.fail(stop)
 
     def check(self, cmd) -> str:
         """The answer of a command that must succeed; its failure ends the work, then the reviewed end."""
@@ -1018,8 +1081,10 @@ class Session:
             raise _Stop(f'{cmd!r} failed: {answer}', end=True)
         return answer
 
-    def end(self):
-        self.deadline = time.monotonic() + CLEANUP_TIMEOUT
+    def end(self, deadline):
+        """The reviewed end by the monotonic `deadline`."""
+        self.ending = True      # no interrupted end once reset run may be asked
+        self.deadline = deadline
         ok, answer = self.ask('reset run')
         failed = None if ok else _Stop(f"'reset run' failed: {answer}")
         if failed and not self._lost_adapter():
@@ -1076,7 +1141,7 @@ class Session:
                     self.receipt_error = e     # raised by _finish once the operation is built
                 else:
                     if self.listed and cleanup == 'done':   # its receipt now proves the end (#620)
-                        self.withdraw_error = _withdraw_own(self.serial, self.receipt)
+                        self.withdraw_error = _withdraw_own(self.serial, self.receipt, self.withdraw_deadline)
         return cleanup
 
     def _relist(self, record):
@@ -1149,7 +1214,7 @@ def _workdir(workdir) -> str:
     return path
 
 
-def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, box=None):
+def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, box=None, hold=None):
     """Admit, resolve and start a session in a new directory under `workdir`, init it, run
     `work(session)` within `timeout` seconds, then end it as the module docstring says; `record`
     joins the operation's `session`. Refusals raise before anything starts; an exception after
@@ -1158,7 +1223,12 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
     `box`, a caller's empty list, gets the Session before it starts: its `finished` is the
     Operation once built (_finish), for a caller whose interrupt landed after that. With `box`
     the receipt lock stays held for the caller to release once it has listed the Operation,
-    so no `end` retires the session before its latch."""
+    so no `end` retires the session before its latch. An interrupt Session.interruptible
+    admits still gets the reviewed end (end_interrupted) within CLEANUP_TIMEOUT, then
+    propagates. From any exception after the spawn until the Operation is built, a second
+    SIGINT/SIGTERM is deferred to `hold`, the caller's InterruptHold (_held_run), when given,
+    else delivered once the Operation is built, a KeyboardInterrupt it raises giving way to
+    a first one; an exception that escapes meanwhile carries the Operation too."""
     t0 = time.monotonic()
     chip, cfgs = admit(flasher)
     workdir = _workdir(workdir)
@@ -1187,19 +1257,51 @@ def _run(flasher: dict, work, *, workdir, timeout, openocd=None, record=None, bo
             if not stop.end:
                 raise
             s.fail(stop)
-        s.end()
+        s.end(time.monotonic() + CLEANUP_TIMEOUT)
     except _Stop as stop:
         s.fail(stop)
     except BaseException as e:
+        # no call, so no signal check, before the try below: a second signal either waits for the
+        # caller's latch (`hold`) or for the Operation (`held`), or escapes carrying it
+        if hold is not None:
+            hold.deferring = True
         if s.proc is None:
             s.release()
             raise
-        for step in s.steps:
-            if step['outcome'] == 'outstanding':
-                step['outcome'] = 'interrupted'
-        e.operation = _finish(s, e, keep_lock=box is not None, **info)
+        held = None
+        try:
+            try:
+                held = hil_process.InterruptHold()
+                if s.interruptible(e):
+                    try:
+                        s.end_interrupted(time.monotonic() + CLEANUP_TIMEOUT)
+                    except Exception as err:        # the end failed: left as the interrupt left it
+                        s.fail(_Stop(f'the end after the interrupt: {err}'))
+            finally:
+                for step in s.steps:
+                    if step['outcome'] == 'outstanding':
+                        step['outcome'] = 'interrupted'
+                try:
+                    e.operation = _finish(s, e, keep_lock=box is not None, **info)
+                finally:
+                    if held is not None:
+                        _deliver_after(held, e)
+        except BaseException as late:
+            if getattr(late, 'operation', None) is None:
+                late.operation = getattr(e, 'operation', None)
+            raise
         raise
     return _finish(s, keep_lock=box is not None, **info)
+
+
+def _deliver_after(held, e):
+    """held.release() once `e` carries its Operation: a KeyboardInterrupt a second signal raises
+    gives way to `e` when `e` is one too."""
+    try:
+        held.release()
+    except KeyboardInterrupt:
+        if not isinstance(e, KeyboardInterrupt):
+            raise
 
 
 # -------------------------------------------------------------
@@ -1874,7 +1976,8 @@ def _latched(flasher, work, *, segments=None, **kw):
     _refuse_pending(serial)
     hold, box, op = hil_process.InterruptHold(), [], None
     try:
-        op = _held_run(hold, serial, f'openocd_esp on probe {serial}', lambda: _run(flasher, work, box=box, **kw),
+        op = _held_run(hold, serial, f'openocd_esp on probe {serial}',
+                       lambda: _run(flasher, work, box=box, hold=hold, **kw),
                        lambda: getattr(box[0], 'finished', None) if box else None, segments)
         return op
     except BaseException as e:
