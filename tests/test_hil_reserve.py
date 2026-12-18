@@ -42,8 +42,16 @@ spec.loader.exec_module(hr)
 
 # a fake `sudo -n CMD...` that just runs CMD, so the built command line stays the real one
 SUDO = '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n'
-# a fake recovery script: records its argv, then does what ACTION says
+# a fake recovery script: answers `verbs` as VERBS says, else records its argv, then does what ACTION says
 RECOVER = '''#!/bin/sh
+if [ "$1" = verbs ]; then
+  case "$VERBS" in
+    old) echo "usage: usb_recover.sh <verb> ..." >&2; exit 2 ;;
+    missing) printf '%s\\n' authorized root-cycle verbs; exit 0 ;;
+    hang) exec sleep 30 ;;
+    *) printf '%s\\n' authorized hub-authorize root-cycle verbs; exit 0 ;;
+  esac
+fi
 printf '%s\\n' "$@" > "$ARGV_OUT"
 case "$ACTION" in
   ok) exit 0 ;;
@@ -462,7 +470,8 @@ class Rosters(Fixture):
         lock = {entry['name']}
         jlink = {probe.lstrip('0'): probe} if entry['flasher']['name'] == 'jlink' and probe.isdigit() else {}
         self.assertEqual(got, {'locks': [entry['name']],
-                               'identities': {'fw-a': lock, 'fw-b': lock, probe.lower(): lock}, 'jlink': jlink})
+                               'identities': {'fw-a': lock, 'fw-b': lock, probe.lower(): lock}, 'jlink': jlink,
+                               'probes': {entry['name']: {probe.lower()}}})
 
     def test_a_jlink_probe_covers_its_zero_padded_serial(self):
         got = self.roster({'name': 'nrf', 'uid': 'FW', 'flasher': {'name': 'jlink', 'uid': '123456789'}})
@@ -1591,6 +1600,191 @@ class HubScope(Fixture):
         line = p.blocker()
         self.assertIn('command exited 3', line)
         self.assert_ended_blocked(p, token_of(line))
+
+
+HUB_ID = '1a40:0101'
+
+
+class HubTargetFixture(Fixture):
+    """Hub 3-1.4 (1a40:0101, serial-less) holding tinyuf2's stm32f303disco ST-LINK and the probe tinyusb's
+    stm32h743eval shares with its parked pico2; 3-1.5 and 3-1.40, strangers, are outside its scope."""
+    PROBES = {'stm32f303disco': 'stlink-f303', 'stm32h743eval': 'shared-probe-serial'}
+
+    def setUp(self):
+        super().setUp()
+        self.dev('3-1.4', cls='09', vid='1a40', pid='0101')
+        (self.sys / '3-1.4' / 'authorized').write_text('1\n')
+        self.dev('3-1.4.1', serial='stlink-f303')
+        self.dev('3-1.4.2', serial='shared-probe-serial')
+        self.dev('3-1.5', serial='stranger')
+        self.dev('3-1.40', serial='stranger-too')
+
+    @staticmethod
+    def hub_args(*boards, hub_id=HUB_ID):
+        boards = boards or ('stm32f303disco', 'stm32h743eval')
+        return ('--hub-id', hub_id, *[a for b in boards for a in ('--hub-board', b)])
+
+    def check_hub(self, busport='3-1.4', *boards, hub_id=HUB_ID):
+        return main('check', busport, '--scope', 'target', *self.hub_args(*boards, hub_id=hub_id), *self.rosters())
+
+    def empty_hub(self):
+        for name in ('3-1.4.1', '3-1.4.2'):
+            shutil.rmtree(self.sys / name)
+
+
+class HubAdmission(HubTargetFixture):
+    """`--scope target`: the declared hub's admission, which hub-authorize runs."""
+
+    def test_the_declared_hub_and_its_descendants_pass_and_list_the_declared_probes(self):
+        rc, out = self.check_hub()
+        self.assertEqual(rc, 0, out)
+        self.assertIn('3-1.4: serial - -> hub', out)
+        self.assertIn('3-1.4.1: serial stlink-f303 -> stm32f303disco', out)
+        self.assertIn('declared stm32f303disco: probe stlink-f303 at 3-1.4.1', out)
+        self.assertIn('declared stm32h743eval: probe shared-probe-serial at 3-1.4.2', out)
+        for outside in ('3-1.5', '3-1.40', '3-1.1', '3-1:'):
+            self.assertNotIn(outside, out)
+
+    def test_a_declared_empty_hub_is_admitted_and_an_undeclared_one_still_refuses(self):
+        self.empty_hub()
+        rc, out = self.check_hub()
+        self.assertEqual(rc, 0, out)
+        self.assertIn('3-1.4: serial - -> declared hub', out)
+        self.assertIn('declared stm32f303disco: probe stlink-f303 at none', out)
+        shutil.rmtree(self.sys / '3-1.5')
+        shutil.rmtree(self.sys / '3-1.40')
+        for argv in (('check', '3-1.1'), ('check', '3-1.4', '--scope', 'hub')):
+            rc, out = main(*argv, *self.rosters())
+            self.assertEqual((rc, '3-1.4: empty hub, nothing identifies it' in out), (1, True), out)
+        self.dev('3-1.4.1', serial='stlink-f303')
+        self.dev('3-1.4.3', cls='09')                    # an empty hub below the declared one is no declared hub
+        rc, out = self.check_hub()
+        self.assertEqual((rc, '3-1.4.3: empty hub, nothing identifies it' in out), (1, True), out)
+
+    def test_a_missing_or_malformed_declaration_is_a_usage_error(self):
+        target = ('check', '3-1.4', '--scope', 'target', *self.rosters())
+        for argv in ((*target, '--hub-board', 'stm32f303disco'),
+                     *((*target, '--hub-id', bad, '--hub-board', 'stm32f303disco')
+                       for bad in ('1A40:0101', '1a40-0101', '1a40:01011', '1a40:0101\n', '')),
+                     (*target, '--hub-id', HUB_ID),
+                     ('check', '3-1.4', '--scope', 'hub', *self.hub_args(), *self.rosters()),
+                     ('check', '3-1.4', '--hub-board', 'stm32f303disco', *self.rosters())):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(*argv)
+
+    def test_an_unknown_board_or_one_without_exactly_one_probe_refuses(self):
+        rc, out = self.check_hub('3-1.4', 'stm32f303disco', 'nosuch')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('--hub-board nosuch: no board of the rosters given locks as nosuch', out)
+        # tinyusb's pico2 entries name its registered probe and, parked, the shared one
+        rc, out = self.check_hub('3-1.4', 'raspberry_pi_pico2')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('--hub-board raspberry_pi_pico2: its entries name 2 probes (e6633861a3978538, '
+                      'shared-probe-serial)', out)
+        with self.assertRaisesRegex(hr.Refused, '--hub-board bare: no probe identity'):
+            hr.declared_probes({'locks': ['bare'], 'probes': {}}, ['bare'])
+
+    def test_one_board_in_several_rosters_or_declared_twice_is_one_probe(self):
+        bench = {'name': 'bench', 'uid': 'BENCH-DUT', 'flasher': {'name': 'stlink', 'uid': 'Bench-Probe'}}
+        paths = []
+        for fn in ('a.json', 'b.json'):
+            path = Path(self.td.name) / fn
+            path.write_text(json.dumps({'boards': [bench]}))
+            paths.append(str(path))
+        self.assertEqual(hr.declared_probes(hr.load_rosters(paths), ['bench', 'bench']), {'bench': 'bench-probe'})
+
+    def test_the_target_must_be_the_declared_hub(self):
+        for busport, hub_id, says in (('3-1.4', '1a40:0102', '3-1.4 is 1a40:0101, not the declared hub 1a40:0102'),
+                                      ('3-1.4.1', HUB_ID, '3-1.4.1 is not a hub (class 00)'),
+                                      ('3-1.9', HUB_ID, 'no device at 3-1.9')):
+            with self.subTest(busport=busport):
+                rc, out = self.check_hub(busport, hub_id=hub_id)
+                self.assertEqual((rc, says in out), (1, True), out)
+        (self.sys / '3-1.4' / 'bDeviceClass').unlink()
+        rc, out = self.check_hub()
+        self.assertEqual((rc, '3-1.4 is not a hub (class unreadable)' in out), (1, True), out)
+
+    def test_an_unknown_descendant_refuses(self):
+        self.dev('3-1.4.3', serial='stranger')
+        rc, out = self.check_hub()
+        self.assertEqual(rc, 1, out)
+        self.assertIn('uncovered under target hub 3-1.4', out)
+        self.assertIn('3-1.4.3: serial stranger matches no roster identity', out)
+        self.assertIn('3-1.4: hub with an uncovered child', out)
+
+    def test_the_hubs_object_is_part_of_what_the_walks_compare(self):
+        rosters = hr.load_rosters([str(TINYUSB), str(TINYUF2)])
+        nodes = hr.check('3-1.4', rosters, 5, 'target', HUB_ID)
+        st = os.stat(self.sys / '3-1.4')
+        self.assertEqual(nodes['3-1.4']['object'],
+                         (str(st.st_dev), str(st.st_ino), '1a40', '0101', '3', str(self.devnum('3-1.4')), '09'))
+        (self.sys / '3-1.4' / 'devnum').write_text('99\n')        # re-enumerated at the same port
+        self.assertNotEqual(hr.snapshot(hr.check('3-1.4', rosters, 5, 'target', HUB_ID)), hr.snapshot(nodes))
+        (self.sys / '3-1.4' / 'devnum').write_text(f'{self.devnum("3-1.4")}\n')
+        self.assertEqual(hr.snapshot(hr.check('3-1.4', rosters, 5, 'target', HUB_ID)), hr.snapshot(nodes))
+        shutil.copytree(self.sys / '3-1.4', self.sys / 'replacement')
+        shutil.rmtree(self.sys / '3-1.4')
+        (self.sys / 'replacement').rename(self.sys / '3-1.4')        # a new directory: a new inode
+        self.assertNotEqual(hr.snapshot(hr.check('3-1.4', rosters, 5, 'target', HUB_ID)), hr.snapshot(nodes))
+        real_walk, calls = hr.walk, []
+
+        def walk(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:
+                (self.sys / '3-1.4' / 'devnum').write_text('98\n')
+            return real_walk(*a, **k)
+        hr.walk = walk
+        self.addCleanup(setattr, hr, 'walk', real_walk)
+        rc, out = self.check_hub()
+        self.assertEqual((rc, 'changed during the check' in out), (1, True), out)
+
+
+class HelperVerbs(Fixture):
+    """Before any lock, hub-authorize asks the helper `run` would start for its verbs: only one listing
+    hub-authorize is used, and a sudo that fails or hangs is named as such, not as an old helper."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.environ.pop, 'VERBS', None)
+
+    def refusal(self, verbs=None):
+        if verbs:
+            os.environ['VERBS'] = verbs
+        with self.assertRaises(hr.Refused) as cm:
+            hr.require_helper_verb('hub-authorize')
+        self.assertFalse(self.argv_out.exists())
+        self.assertEqual(self.records(), {})
+        return str(cm.exception)
+
+    def test_a_helper_listing_the_verb_passes_the_real_one_included(self):
+        hr.require_helper_verb('hub-authorize')
+        hr.RECOVER_SCRIPT = str(USB_RECOVER)
+        hr.require_helper_verb('hub-authorize')
+        self.assertFalse(self.argv_out.exists())
+
+    def test_an_old_helper_or_one_without_the_verb_needs_refreshing(self):
+        for verbs in ('old', 'missing'):
+            with self.subTest(verbs=verbs):
+                self.assertEqual(self.refusal(verbs), f'{hr.RECOVER_SCRIPT} has no hub-authorize verb: it needs '
+                                                      f'refreshing through hil-farm-setup; nothing locked or run')
+
+    def test_a_failing_sudo_a_timeout_or_no_sudo_is_named_as_such(self):
+        (self.bin / 'sudo').write_text('#!/bin/sh\necho "sudo: a password is required" >&2\nexit 1\n')
+        why = self.refusal()
+        self.assertIn(f'`sudo -n {hr.RECOVER_SCRIPT} verbs` failed (exit 1: sudo: a password is required)', why)
+        self.assertNotIn('hil-farm-setup', why)
+        (self.bin / 'sudo').write_text(SUDO)
+        self.addCleanup(setattr, hr, 'VERBS_WAIT', hr.VERBS_WAIT)
+        hr.VERBS_WAIT = 0.3
+        start = time.monotonic()
+        why = self.refusal('hang')
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertIn('did not end within 0.3 s', why)
+        self.assertNotIn('hil-farm-setup', why)
+        empty = Path(self.td.name) / 'empty'
+        empty.mkdir()
+        os.environ['PATH'] = str(empty)
+        self.assertIn(f'cannot start `sudo -n {hr.RECOVER_SCRIPT} verbs`', self.refusal())
 
 
 class RootCycleScript(Fixture):
