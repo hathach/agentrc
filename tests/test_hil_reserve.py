@@ -49,6 +49,7 @@ if [ "$1" = verbs ]; then
     old) echo "usage: usb_recover.sh <verb> ..." >&2; exit 2 ;;
     missing) printf '%s\\n' authorized root-cycle verbs; exit 0 ;;
     hang) exec sleep 30 ;;
+    hang-pid) echo $$ > "$ARGV_OUT.verbs.tmp" && mv "$ARGV_OUT.verbs.tmp" "$ARGV_OUT.verbs"; exec sleep 30 ;;
     fork-hang) sleep 30 </dev/null >/dev/null 2>&1 & echo $! > "$ARGV_OUT.verbs-child"; exec sleep 30 ;;
     *) printf '%s\\n' authorized hub-authorize root-cycle verbs; exit 0 ;;
   esac
@@ -1882,6 +1883,24 @@ class HubAuthorize(HubTargetFixture):
         self.assertIn(f'{hr.RECOVER_SCRIPT} has no hub-authorize verb: it needs refreshing through hil-farm-setup', out)
         self.assertEqual(self.records(), {})
         self.assertFalse(self.argv_out.exists())
+
+    def test_an_interrupt_during_the_verbs_listing_ends_it_and_exits_130(self):
+        os.environ['VERBS'] = 'hang-pid'
+        listing = Path(f'{self.argv_out}.verbs')
+        for sig in (signal.SIGINT, signal.SIGHUP):
+            with self.subTest(sig=sig.name):
+                listing.unlink(missing_ok=True)
+                p = self.run_hub()
+                self.wait_for(listing.exists, 'the verbs listing to start')
+                helper = self.track(int(listing.read_text()))
+                p.send_signal(sig)
+                out = p.output()
+                self.assertEqual(p.returncode, 130, out)
+                self.assertNotIn('Traceback', out)
+                self.wait_gone(helper)
+                self.assertEqual(self.records(), {})
+                self.assertIsNone(hr.hil_lock.fence_state())
+                self.assertFalse(self.argv_out.exists())
 
     def test_a_bad_declaration_refuses_before_any_lock(self):
         p = self.run_hub('ok', 'raspberry_pi_pico2')

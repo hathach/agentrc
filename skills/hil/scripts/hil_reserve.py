@@ -139,7 +139,8 @@ rig's root-owned /usr/local/sbin/usb_recover, which wins over the checkout's, mu
 refusal before the unbind, which ends as a blocker on every board, naming that helper.
 
 Signals, as the foreground forwards them to the keeper: SIGINT/SIGTERM/SIGHUP before the
-command release the untouched reservation and exit 130; during a port command SIGINT/SIGTERM
+command release the untouched reservation and exit 130, a `verbs` listing still running ended
+with its group first (within VERBS_REAP); during a port command SIGINT/SIGTERM
 are forwarded to its process group (a controller command's never are, above), while SIGHUP (a
 lost terminal or SSH session, not a request to abort) is noted and ignored so the mutation
 completes; afterwards all three are noted and ignored, so the reconciliation completes and its
@@ -232,6 +233,10 @@ SPAWN_SIGDEF = (signal.SIGPIPE, signal.SIGXFSZ)     # what Python ignores and Po
 
 class Refused(Exception):
     pass
+
+
+class Interrupted(BaseException):
+    """SIGINT, SIGTERM or SIGHUP in the keeper before its hold, unwound to exit 130."""
 
 
 class OverBudget(Refused):
@@ -1326,20 +1331,30 @@ def _keep(args, chan, unblock):
     sys.stdout = open(1, 'w', buffering=1, errors='backslashreplace', closefd=False)
     sys.stderr = open(2, 'w', buffering=1, errors='backslashreplace', closefd=False)
 
-    def before_hold(*_):                 # nothing taken yet
-        chan.exit(130)
-        os._exit(130)
+    stopping = False
+
+    def before_hold(signum, frame):      # nothing taken yet: unwind, so run_cmd ends the `verbs` listing's group
+        if stopping:
+            return
+        # SIGHUP as SIGINT: run_cmd's InterruptHold defers only SIGINT/SIGTERM across its fork
+        if signum == signal.SIGHUP and callable(held := signal.getsignal(signal.SIGINT)):
+            return held(signal.SIGINT, frame)
+        raise Interrupted
     for s in HANDLED_SIGNALS:
         signal.signal(s, before_hold)
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, unblock)
-    # before any thread starts (a stranded read_sysfs reader would take release_token's process-directed SIGUSR1,
-    # whose default kills); nothing waits for it before retain, and the command starts with an empty mask
-    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
     try:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, unblock)
+        # before any thread starts (a stranded read_sysfs reader would take release_token's process-directed SIGUSR1,
+        # whose default kills); nothing waits for it before retain, and the command starts with an empty mask
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
         code = (cmd_run_controller if VERB_SCOPE[args.verb] == 'controller' else cmd_run_port)(args, chan)
     except Refused as e:
+        stopping = True                  # a store, no interrupt check: a later signal cannot cut the report short
         print(f'hil_reserve: refused: {e}', file=sys.stderr)
         code = 1
+    except Interrupted:
+        stopping = True
+        code = 130
     chan.exit(code)
     if chan.res is not None and chan.res.retained:
         code = chan.res.keep_until_released()
