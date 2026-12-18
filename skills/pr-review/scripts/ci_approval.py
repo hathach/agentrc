@@ -9,11 +9,13 @@ Both run from a checkout of the repository once prepare.py pinned SHA, whose fac
 inspect reads the head's held runs (lib/check_runs.py's gated_runs); with none it prints `held: []`, status `none`, and
 writes nothing. It refuses a PR not open on SHA, one not from a fork, a changed path under .github/ (in any case), and a
 base branch whose tip is not the one prepare fetched (refs/pr-review/<N>/base) and its facts pin, whose workflows the
-unit reads. A fork run names no PR, so it also refuses another open PR on SHA, and a held run triggered from another
-head repository or branch, naming another PR or created before the PR opened. A held run runs the workflows of the base
-tip GitHub merged the head into before creating it, so inspect also refuses a base whose .github/ read otherwise at any
-tip since the PR opened, the tips read from GitHub's record of each update of the branch (repository activity, not
-commit dates), and a record it cannot chain back from the base to before the PR opened. Else it writes the inspection,
+unit reads. A fork run names no PR, so it also refuses another PR on SHA, open or closed (a closed PR's runs stay held),
+and a held run triggered from another head repository or branch, naming another PR or created before the PR opened. A
+held run runs the workflows of the base tip GitHub merged the head into before creating it, so inspect also refuses a PR
+whose base branch ever changed (its base_ref_changed events), a base whose .github/ read otherwise at any tip since the
+PR opened, the tips read from GitHub's record of each update of the branch (repository activity, not commit dates; an
+exact repeat of an update is one), and a record it cannot chain back from the base to before the PR opened. Else it
+writes the inspection,
 ci-approval-<SHA>.json beside prepare's facts: each held run {id, attempt (its run_attempt), path, name, event,
 headSha, headBranch, headRepo, pullRequests, createdAt, referencedWorkflows}, the head, base, mergeBase and every
 changed path, and the fingerprints an approval rests on: the base and default branch tips (the default branch supplies
@@ -26,10 +28,10 @@ approve needs both inputs:
   "safe", reasons, sources: each OWNER/REPO@REF it relied on, which the inspection must fingerprint};
 - --grant: {words: the human's request verbatim, repo, pr, head, restrictions: [each later restriction, verbatim]}.
 --withhold is the launcher's reason to approve nothing (a conflict, a restriction ruling a run out). It, a verdict not
-"safe", or an assessment or inspection not of this head's runs as they still read (the PR open on SHA, no other open PR
+"safe", or an assessment or inspection not of this head's runs as they still read (the PR open on SHA, no other PR
 on it, the fingerprints unchanged, every held run of the head an inspected one at its attempt) refuses: the receipts
 record the refusal, as `refused`, and every run withheld for it, and nothing is sent. Otherwise, run by run, it reads the
-PR, the other open PRs on SHA, the fingerprints and the run (id, attempt, path, event, head, head repository and branch,
+PR, the other PRs on SHA, the fingerprints and the run (id, attempt, path, event, head, head repository and branch,
 PRs, still held) again just before POST repos/<repo>/actions/runs/<id>/approve. Each run ends:
 - approved: the POST answered 2xx;
 - failed: GitHub answered 4xx (but 408), or the POST never started (`sent` false), so nothing was approved, and a later
@@ -159,16 +161,27 @@ def held_runs(repo, pr, info, head):
     return rows
 
 
+def pages_of(path, what):
+    """Every item a paginated list path names, refusing an answer that is no list of pages."""
+    pages = gh_json('api', '--paginate', '--slurp', path)[1]
+    if not isinstance(pages, list) or not all(isinstance(p, list) and all(isinstance(x, dict) for x in p) for p in pages):
+        raise Unusable(f'{what} read in a shape ci_approval.py does not')
+    return [x for p in pages for x in p]
+
+
 def shared_head(repo, pr, head, info):
-    """Why another open PR may own the head's held runs, or None: one fork branch opened against two bases runs the same
-    workflows on the same head, and its runs name neither PR."""
-    got = gh_json('pr', 'list', '--repo', repo, '--state', 'open', '--head', info['headRefName'], '--limit', '1000',
-                  '--json', 'number,headRefOid')[1]
-    if not isinstance(got, list) or not all(isinstance(p, dict) for p in got):
-        raise Unusable(f'gh pr list --head {info["headRefName"]} read in a shape ci_approval.py does not')
-    others = sorted(p.get('number') for p in got if p.get('headRefOid') == head and p.get('number') != pr)
+    """Why another PR may own the head's held runs, or None: one fork branch opened against two bases runs the same
+    workflows on the same head, its runs name neither PR, and GitHub keeps a closed PR's runs held."""
+    owner = (info.get('headRepositoryOwner') or {}).get('login')
+    if not owner:
+        raise Unusable("the PR's head repository names no owner, so the other PRs on its head cannot be read")
+    label = f"{owner}:{info['headRefName']}"
+    prs = pages_of(f"repos/{repo}/pulls?state=all&head={quote(label, safe='')}&per_page=100", f'the PRs from {label}')
+    if not all(isinstance(p.get('number'), int) and isinstance(p.get('head'), dict) for p in prs):
+        raise Unusable(f'a PR from {label} reads without a number or head')
+    others = sorted((p['number'], p.get('state')) for p in prs if p['head'].get('sha') == head and p['number'] != pr)
     if others:
-        return (f"open PR {', '.join(f'#{n}' for n in others)} shares head {head}: its held runs cannot be told from "
+        return (f"PR {', '.join(f'#{n} ({s})' for n, s in others)} shares head {head}: its held runs cannot be told from "
                 f"#{pr}'s, approve by hand or not at all")
     return None
 
@@ -192,29 +205,37 @@ def workflows_at(sha):
                        'approve by hand or not at all')
 
 
-def base_workflows_moved(repo, info, base, held):
+def base_workflows_moved(repo, pr, info, base, held):
     """Why a held run may run other workflows than base's .github/, or None. A pull_request run runs the workflows of the
     merge GitHub made of the head and the base tip of then, at or after the PR opened and before the run was created,
-    so a run created before the PR opened refuses, and so does a .github/ other than base's at any tip of the base
-    branch since the PR opened. Those tips are the repository activity's before and after of each update of the branch,
-    chained back from base; activity that does not chain or stops short of the PR's opening refuses."""
+    so a run created before the PR opened refuses, as does a PR whose base branch ever changed, and a .github/ other
+    than base's at any tip of the base branch since the PR opened. Those tips are the repository activity's before and
+    after of each update of the branch, chained back from base; activity that does not chain or stops short of the PR's
+    opening refuses."""
     opened = instant(info.get('createdAt'), 'the PR')
     early = [f"{r['id']} ({r['createdAt']})" for r in held if instant(r['createdAt'], f"held run {r['id']}") < opened]
     if early:
         return f"held runs {', '.join(early)} were created before the PR opened ({info['createdAt']}): approve by hand or not at all"
+    # Any retarget refuses, not only one after the first held run: a run created after it may come of an event before it.
+    retargets = [str(e.get('created_at')) for e in pages_of(f'repos/{repo}/issues/{pr}/events?per_page=100', f'the events of #{pr}')
+                 if e.get('event') == 'base_ref_changed']
+    if retargets:
+        return (f"the PR's base branch changed at {', '.join(retargets)}, and a held run may run the workflows of the branch "
+                'it targeted then: approve by hand or not at all')
     branch = info['baseRefName']
-    pages = gh_json('api', '--paginate', '--slurp', f"repos/{repo}/activity?ref={quote('refs/heads/' + branch)}&per_page=100")[1] or []
-    if not isinstance(pages, list) or not all(isinstance(p, list) and all(isinstance(x, dict) for x in p) for p in pages):
-        raise Unusable(f'the activity of {repo} {branch} read in a shape ci_approval.py does not')
-    judged, tip, moved = workflows_at(base), base, []
-    for act in (x for p in pages for x in p):
+    acts = pages_of(f"repos/{repo}/activity?ref={quote('refs/heads/' + branch)}&per_page=100", f'the activity of {repo} {branch}')
+    judged, tip, moved, last = workflows_at(base), base, [], None
+    for act in acts:
         what = f"{branch}'s {act.get('activity_type')} at {act.get('timestamp')}"
+        step = (act.get('before'), act.get('after'))
+        if step == last:
+            continue  # GitHub records some updates twice, under distinct ids: no tip of its own
         if act.get('after') != tip:
             raise Unusable(f"{what} left {act.get('after')}, not {tip}: its activity does not chain back from {base}, "
                            'approve by hand or not at all')
         if instant(act.get('timestamp'), what) < opened:
             break
-        tip = act.get('before')
+        tip, last = act.get('before'), step
         if not FULL_SHA.match(str(tip)) or tip == '0' * 40:
             raise Unusable(f'{what} names no earlier tip ({tip}), yet the PR opened {info["createdAt"]}: approve by hand or not at all')
         if workflows_at(tip) != judged:
@@ -271,7 +292,7 @@ def inspect(a, repo):
     if not base == pinned['base'] == fp['base']['sha'] or pinned.get('baseBranch') != fp['base']['branch']:
         raise Unusable(f"the base branch {fp['base']['branch']} is at {fp['base']['sha']}, prepare fetched {base or 'nothing'} "
                        f"and its facts pin {pinned.get('baseBranch')} at {pinned['base']}: run prepare.py again")
-    why = base_workflows_moved(repo, info, base, held)
+    why = base_workflows_moved(repo, a.pr, info, base, held)
     if why:
         raise Unusable(why)
     record = {'repo': repo, 'pr': a.pr, 'head': head, 'base': base, 'mergeBase': pinned['mergeBase'], 'headRepo': head_repo(info),

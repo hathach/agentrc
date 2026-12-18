@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -4282,16 +4283,14 @@ class ApprovalGitHub(FakeGitHub):
         # 'not-installed' and 'not-started' (gh never ran)
         self.approve_fails = {}
         self.on_approve = None
-        self.other_prs = []  # other open PRs from the PR's head branch: {number, headRefOid}
+        self.other_prs = []  # other PRs from the PR's head repository and branch: {number, headRefOid[, state]}
+        self.events = []  # the PR's issue events
         self.opened = '2026-01-01T00:00:00Z'
         # the base branch's updates, newest first: {before, after, timestamp, activity_type}; None reads one creation
         # of the branch, long before the PR opened, at its tip
         self.activity = None
 
     def gh(self, argv, stdin=None):
-        if argv[:2] == ['pr', 'list']:
-            assert argv[argv.index('--head') + 1] == 'feature' and argv[argv.index('--state') + 1] == 'open', argv
-            return 0, json.dumps([{'number': PR, 'headRefOid': self.head}, *self.other_prs])
         target = next((a for a in argv[1:] if a.startswith('repos/')), '')
         path, _, query = target.partition('?')
         if argv[:2] == ['pr', 'view'] and argv[argv.index('--json') + 1].startswith('number,'):
@@ -4319,6 +4318,14 @@ class ApprovalGitHub(FakeGitHub):
             return (1, '', 'gh: Bad Gateway (HTTP 502)') if fail else (0, '')
         if '--method' in argv:
             return super().gh(argv, stdin)
+        if path == f'repos/{REPO}/pulls':
+            q = {k: urllib.parse.unquote(v) for k, v in (q.split('=', 1) for q in query.split('&'))}
+            assert '--paginate' in argv and (q['head'], q['state']) == ('contrib:feature', 'all'), argv
+            rest = lambda p: {'number': p['number'], 'state': p.get('state', 'open'), 'head': {'sha': p['headRefOid']}}  # noqa: E731
+            return 0, json.dumps([[rest({'number': PR, 'headRefOid': self.head})], [rest(p) for p in self.other_prs]])
+        if path == f'repos/{REPO}/issues/{PR}/events':
+            assert '--paginate' in argv, argv
+            return 0, json.dumps([self.events])
         if path == f'repos/{REPO}/activity':
             assert '--paginate' in argv and dict(q.split('=', 1) for q in query.split('&'))['ref'] == 'refs/heads/main', argv
             return 0, json.dumps([self.activity if self.activity is not None else [
@@ -4451,7 +4458,18 @@ class CiApproval(Case):
             ('base moved', lambda: self.gh.tips.update(main='e' * 40), 'prepare fetched'),
             ('no default tip', lambda: setattr(self.gh, 'default', 'gone'), 'HTTP 404'),
             ('another PR on the head', lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': self.head}),
-             f'open PR #{PR + 1} shares head {self.head}'),
+             rf'PR #{PR + 1} \(open\) shares head {self.head}'),
+            ('a closed PR on the head, whose runs stay held',
+             lambda: self.gh.other_prs.extend([{'number': PR - 1, 'headRefOid': 'f' * 40, 'state': 'closed'},
+                                               {'number': PR + 1, 'headRefOid': self.head, 'state': 'closed'}]),
+             rf'PR #{PR + 1} \(closed\) shares head'),
+            ('the PRs on the head unreadable', lambda: self.gh.other_prs.append({'number': None, 'headRefOid': self.head}),
+             'reads without a number or head'),
+            ('a retargeted PR', lambda: self.gh.events.extend([{'event': 'labeled', 'created_at': '2026-01-02T00:00:00Z'},
+                                                               {'event': 'base_ref_changed', 'created_at': '2026-01-03T00:00:00Z'}]),
+             "base branch changed at 2026-01-03T00:00:00Z"),
+            ('other events of the PR', lambda: self.gh.events.append({'event': 'labeled', 'created_at': '2026-01-02T00:00:00Z'}), None),
+            ('the PR events unreadable', lambda: setattr(self.gh, 'events', {'message': 'x'}), 'events of #'),
             ('another PR from the branch at another head', lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': 'f' * 40}), None),
             ('a run naming another PR', lambda: self.gh.runs[A].update(pull_requests=[{'number': PR + 1}]), rf'names PRs \[{PR + 1}\]'),
             ('a run of another branch', lambda: self.gh.runs[B].update(head_branch='other'), 'triggered from contrib/r:other'),
@@ -4523,7 +4541,9 @@ class CiApproval(Case):
             ('base moved', lambda: self.gh.tips.update(main='e' * 40), 'base .* now reads'),
             ('default moved', lambda: (self.gh.tips.update(release='d' * 40), setattr(self.gh, 'default', 'release')), 'default .* now reads'),
             ('a run of another head', lambda: self.gh.runs[B].update(head_sha='d' * 40), f'run {B} belongs to head {"d" * 40}'),
-            ('another PR on the head', lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': self.head}), f'open PR #{PR + 1}'),
+            ('another PR on the head', lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': self.head}), rf'PR #{PR + 1} \(open\)'),
+            ('a closed PR on the head', lambda: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': self.head, 'state': 'closed'}),
+             rf'PR #{PR + 1} \(closed\)'),
             ('a run of another branch', lambda: self.gh.runs[A].update(head_branch='other'), 'triggered from contrib/r:other'),
         ):
             with self.subTest(what):
@@ -4565,7 +4585,7 @@ class CiApproval(Case):
         self.gh.on_approve = lambda rid: self.gh.other_prs.append({'number': PR + 1, 'headRefOid': self.head})
         got = self.approve(self.inputs(insp))
         self.assertEqual(self.outcomes(got), [(A, 'approved', True), (B, 'withheld', False)])
-        self.assertRegex(got['runs'][1]['why'], f'open PR #{PR + 1} shares head')
+        self.assertRegex(got['runs'][1]['why'], rf'PR #{PR + 1} \(open\) shares head')
         self.assertEqual(self.gh.approves, [A])
 
     def test_a_base_ref_moved_without_new_facts_refuses_inspect(self):
@@ -4642,11 +4662,16 @@ class CiApproval(Case):
         tip = self.commit('src/core/c.c', 'int c;\n', 'c')
         self.update_base(tip, '2026-02-01T00:00:00Z')
         self.assertEqual(self.inspect()['status'], 'held', 'a tip whose .github/ reads as the judged one is no change')
+        self.gh.activity.insert(1, {**self.gh.activity[0], 'id': 2})
+        self.assertEqual(self.inspect()['status'], 'held', 'GitHub records some updates twice: an exact repeat is no gap')
+        self.gh.activity.pop(1)
         creation = self.gh.activity.pop()
         for what, activity, want in (
             ('stops after the PR opened', [*self.gh.activity], "reaches back to .* only, not to the PR's opening at 2026-01-01"),
             ('misses the newest update', [creation], f'left {self.base}, not {tip}: its activity does not chain back'),
             ('a gap', [self.gh.activity[0], {**creation, 'after': 'e' * 40}], f'left {"e" * 40}, not {self.base}'),
+            ('a repeat of an update that is not exact', [self.gh.activity[0], {**self.gh.activity[0], 'before': 'e' * 40}, creation],
+             f'left {tip}, not {self.base}'),
             ('the branch created after the PR', [self.gh.activity[0], {**creation, 'timestamp': '2026-01-02T00:00:00Z'}],
              'names no earlier tip'),
             ('a tip this checkout lacks', [{**self.gh.activity[0], 'before': 'e' * 40}], f'base tip {"e" * 40} cannot be read'),
