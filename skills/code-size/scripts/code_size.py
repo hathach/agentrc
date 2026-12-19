@@ -506,9 +506,8 @@ def sections_sizes(elf, _filters):
 # not comparable); install: how to get its tool when `sizes` raises FileNotFoundError, None
 # for no tool; hook: the profile hook it needs to be offered; filtered: whether -f applies
 Engine = collections.namedtuple('Engine', 'sizes all_label install hook filtered')
-MEMBROWSE_CI_VERSION = '1.2.12'  # every CI install pins this; attribution can differ across versions
 ENGINES = {
-    'membrowse': Engine(membrowse_sizes, 'all symbols', f'`pip install membrowse=={MEMBROWSE_CI_VERSION}`',
+    'membrowse': Engine(membrowse_sizes, 'all symbols', "`pip install membrowse` at the version the project's CI pins",
                         'link_inputs', True),
     'linkermap': Engine(linkermap_sizes, 'all input sections', 'the linkermap the project names',
                         'linkermap_path', True),
