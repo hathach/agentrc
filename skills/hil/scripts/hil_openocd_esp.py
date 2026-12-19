@@ -913,6 +913,20 @@ def _record(step, answer, events) -> tuple:
     return ok, reason
 
 
+def _withdraw_unsent(receipt, rec, previous):
+    """Put rec['submitted'] back to `previous` for a command never sent, rewriting the receipt when it
+    had advanced; the advanced count is kept when the receipt cannot be written, which a later end
+    refuses as before, and the error that stopped the command still propagates."""
+    advanced = rec['submitted']
+    if advanced == previous:
+        return
+    rec['submitted'] = previous
+    try:
+        esp_session.write_receipt(receipt, rec)
+    except OSError:
+        rec['submitted'] = advanced
+
+
 class Session:
     """One managed openocd-esp32 server (module docstring). `ask` and `check` send one command
     and record it in `steps` with its outcome, answer and the log lines it produced."""
@@ -1043,19 +1057,11 @@ class Session:
         return result
 
     def _unsubmit(self, step, previous):
-        """Put `submitted` back to `previous` for `step` (None when not yet built), whose command was
-        never sent; kept advanced when the receipt cannot be written, which a later end refuses as before."""
+        """_withdraw_unsent for `step` (None when not yet built), whose command was never sent."""
         if step is not None:
             step['outcome'] = 'unsent'
-        advanced = self.rec['submitted']
-        if advanced != previous:
-            self.rec['submitted'] = previous
-            try:
-                esp_session.write_receipt(self.receipt, self.rec)
-            except OSError:
-                self.rec['submitted'] = self.seq = advanced
-                return
-        self.seq = previous
+        _withdraw_unsent(self.receipt, self.rec, previous)
+        self.seq = self.rec['submitted']
 
     def interruptible(self, e) -> bool:
         """Whether interrupt `e` may still get the reviewed end (end_interrupted): a KeyboardInterrupt
@@ -2179,8 +2185,7 @@ def _end_owned(receipt, deadline) -> tuple:
             answer = tcl(_wrap('reset run', rec['submitted']))
         except BaseException:
             if tcl.unsent:      # never sent: a rerun must not wait for it to run
-                rec['submitted'] = previous
-                esp_session.write_receipt(receipt, rec)
+                _withdraw_unsent(receipt, rec, previous)
             raise
         result['resetRun'] = answer
         _, events = _log_since(rec['log'], mark)

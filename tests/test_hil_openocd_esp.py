@@ -701,6 +701,28 @@ class ServerArgv(unittest.TestCase):
         self.assertFalse({'init', 'noinit'} & set(argv))
 
 
+def no_time_left_for(text):
+    """A patch under which Tcl finds no time left to send a command containing `text`: it is never sent."""
+    real = oe.esp_session.Tcl._bound
+
+    def bound(tcl, cmd):
+        if text in cmd:
+            raise TimeoutError('no time left')
+        return real(tcl, cmd)
+    return mock.patch.object(oe.esp_session.Tcl, '_bound', bound)
+
+
+def interrupt_wrapping(name):
+    """A patch under which a KeyboardInterrupt lands as command `name` is wrapped, before any of it is sent."""
+    real = oe._wrap
+
+    def wrap(cmd, seq):
+        if cmd == name:
+            raise KeyboardInterrupt('SIGTERM')
+        return real(cmd, seq)
+    return mock.patch.object(oe, '_wrap', wrap)
+
+
 class SessionCase(unittest.TestCase):
     """A fake openocd-esp32 install, a temp sysfs with the board's USJ, and a work directory.
     Every fake server still running after a test is SIGKILLed: these are stand-ins, never openocd."""
@@ -2380,14 +2402,8 @@ class InterruptedEnd(SessionCase):
         self.assertPending(op)
 
     def test_a_reset_run_the_deadline_stopped_before_its_send_is_not_left_submitted(self):
-        real = oe.esp_session.Tcl._bound
-
-        def bound(tcl, cmd):
-            if 'reset run' in cmd:
-                raise TimeoutError('no time left')
-            return real(tcl, cmd)
         self.when(self.gated('work'), 'int', 0.3, 'open')
-        with mock.patch.object(oe.esp_session.Tcl, '_bound', bound):
+        with no_time_left_for('reset run'):
             op = self.interrupted().operation
         self.assertEqual(self.step(op, 'reset run')['outcome'], 'unsent')
         self.assertEqual(self.tcl(), ['token?', 'done?', 'work'])
@@ -2399,17 +2415,10 @@ class InterruptedEnd(SessionCase):
         self.assertEqual(self.tcl()[-2:], ['reset run', 'shutdown'])
 
     def test_an_interrupt_before_a_command_is_sent_withdraws_it(self):
-        real = oe._wrap
-
-        def wrap(cmd, seq):
-            if cmd == 'b':
-                raise KeyboardInterrupt('SIGTERM')
-            return real(cmd, seq)
-
         def work(s):
             s.check('a')
             s.check('b')
-        with mock.patch.object(oe, '_wrap', wrap):
+        with interrupt_wrapping('b'):
             op = self.interrupted(work, script={}).operation
         self.assertEqual(self.step(op, 'b')['outcome'], 'unsent')
         self.assertEqual(self.tcl(), ['token?', 'done?', 'a'])
@@ -2776,13 +2785,7 @@ class End(SessionCase):
     def test_a_reset_run_never_sent_is_withdrawn_so_a_rerun_can_end_it(self):
         path = self.pending()
         before, n = self.receipt(path)['submitted'], len(self.tcl())
-        real = oe.esp_session.Tcl._bound
-
-        def bound(tcl, cmd):
-            if 'reset run' in cmd:
-                raise TimeoutError('no time left')
-            return real(tcl, cmd)
-        with mock.patch.object(oe.esp_session.Tcl, '_bound', bound):
+        with no_time_left_for('reset run'):
             rc, result = self.end(path)
         self.assertEqual((rc, result['outcome']), (1, 'failed'))
         self.assertEqual(self.receipt(path)['submitted'], before)
@@ -2793,17 +2796,25 @@ class End(SessionCase):
 
     def test_an_interrupt_before_the_reset_run_is_sent_withdraws_it(self):
         path = self.pending()
-        before, n, real = self.receipt(path)['submitted'], len(self.tcl()), oe._wrap
-
-        def wrap(cmd, seq):
-            if cmd == 'reset run':
-                raise KeyboardInterrupt('SIGTERM')
-            return real(cmd, seq)
-        with mock.patch.object(oe, '_wrap', wrap), self.assertRaises(KeyboardInterrupt):
+        before, n = self.receipt(path)['submitted'], len(self.tcl())
+        with interrupt_wrapping('reset run'), self.assertRaises(KeyboardInterrupt):
             self.end(path)
         self.assertEqual(self.receipt(path)['submitted'], before)
         self.assertNotIn('reset run', self.after(n))
         self.assertEqual(self.end(path)[1]['outcome'], 'ended')
+
+    def test_a_withdrawal_that_cannot_be_written_keeps_the_count_and_the_interrupt(self):
+        path = self.pending()
+        before, real = self.receipt(path)['submitted'], oe.esp_session.write_receipt
+
+        def write_receipt(receipt, rec):
+            if rec['submitted'] == before:
+                raise OSError(28, 'No space left on device')
+            return real(receipt, rec)
+        with interrupt_wrapping('reset run'), mock.patch.object(oe.esp_session, 'write_receipt', write_receipt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.end(path)
+        self.assertEqual(self.receipt(path)['submitted'], before + 1, 'a later end refuses it as before')
 
     def test_end_withdraws_its_entry_from_the_probes_record_and_says_when_it_could_not(self):
         """#620: the owner's `end` retires the write-ahead entry its receipt proves ended, so another user (a CI runner,

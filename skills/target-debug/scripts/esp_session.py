@@ -200,7 +200,8 @@ class Tcl:
     def __init__(self, port, token, timeout=10, deadline=None, keep_on_interrupt=False, hold=None):
         self.port, self.token, self.timeout, self.deadline, self.sock = port, token, timeout, deadline, None
         self.keep_on_interrupt, self.hold = keep_on_interrupt, hold or contextlib.nullcontext
-        # True from a call until its own command's send begins: a call that failed leaving it True sent nothing
+        # True from a call (or a caller's earlier set, made before work that precedes the call) until the
+        # call's own command's send begins: a call that failed leaving it True sent nothing
         self.unsent = False
         self._reset()
 
