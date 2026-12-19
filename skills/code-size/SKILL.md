@@ -37,7 +37,7 @@ run of its own left (owner marker plus git registration), and refuses any other 
 ## Engines
 
 - `membrowse`: symbols of `membrowse report`, attributed to source files; needs the profile's link
-  inputs and the membrowse version CI pins (the engine's `MEMBROWSE_CI_VERSION`).
+  inputs and the membrowse version the project's CI pins.
 - `linkermap`: the GNU ld map's input sections, when the profile names linkermap.
 - `bloaty`: DWARF compile units, with `bloaty` on PATH. An LTO build (`<artificial>` unit) has no
   per-file attribution: the filter check fails, reported, never zero.
