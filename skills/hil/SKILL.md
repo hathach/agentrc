@@ -488,7 +488,22 @@ recovery stay the contract's. Linux only.
   so neither a CI job's end nor a terminal's cleanup ends it): it ends with `reset run` and a confirmed shutdown, or leaves
   cleanup `pending` with the session's receipt, which the caller logs as
   retained in the board's cleanup log, and no retry, restore or test of that
-  task may overlap it.
+  task may overlap it. An interrupt (a CI cancel's SIGINT or SIGTERM raised as
+  `KeyboardInterrupt`) while a command's answer is awaited, after init and
+  before the end, still ends the session: the answer is read and recorded,
+  then `reset run` and the confirmed shutdown, all within `CLEANUP_TIMEOUT` of
+  the interrupt, which then propagates with cleanup `done` (its entry withdrawn
+  in that time too, else kept and named in `withdrawError`); a second signal
+  waits until the operation is listed. An interrupt once the end has sent
+  `shutdown` (its exit wait) leaves cleanup `done` if openocd has exited by
+  then, else `pending`. An end that fails once `shutdown` ran and openocd's
+  exit is confirmed (a nonzero exit, or an FTDI session's failed `reset run`
+  ended by `shutdown` alone with its adapter proven gone) still fails the
+  operation, with cleanup `done`. An interrupt anywhere else before the end
+  completed, or a drain or end that fails before that or runs out of that
+  time, leaves cleanup
+  `pending` as before, or `unknown` once the server exited on its own, and
+  listing a pending one has no deadline.
   `session_state(receipt)` is a session's state for lock retention, by pid
   and start time alone, from `hil_openocd_esp_receipt.py`, which loads alone
   for a lock keeper. The module and function docstrings have the
@@ -505,16 +520,24 @@ recovery stay the contract's. Linux only.
   another `end`) still holds the receipt's lock, the process is not the
   receipt's, no pidfd is available, init failed or is unproven (that board
   needs a separately reviewed recovery), or the last command sent is not known
-  to have run. A server whose owner left before init (init never sent, nothing
-  submitted) gets `shutdown` alone, once it proves no command ran. An
+  to have run. The server runs init itself at startup (receipt `startupInit:
+  true`), so `end`'s own connection may reset it. A receipt still at init `sent`
+  with nothing submitted (its owner gone before the startup init answered) is
+  proven first: the token answered, no command ran and the startup log shows
+  no failed event hook; init ok is recorded before `reset run` is sent. An
   initialised FTDI session whose adapter is proven disconnected (every usbfs
-  file the server holds polls POLLHUP: `adapter_gone`) gets `shutdown` alone
-  too, the target left as the session left it (`targetReset: false`); the
-  session itself does the same after a failed `reset run`. Any other
-  initialised orphan gets `reset run`, which openocd refuses before 'init' on
-  `end`'s own connection, so it fails with the receipt open: a server that may
-  still reach its target is never shut down without the reviewed reset, and
-  that board needs a separately reviewed recovery. Exit 0 closes the receipt
+  file the server holds polls POLLHUP: `adapter_gone`) gets `shutdown` alone,
+  the target left as the session left it (`targetReset: false`); the session
+  itself does the same after a failed `reset run`. A receipt from before
+  startup init (started `noinit`, no `startupInit`) keeps its old end: a server
+  whose owner left before init (init never sent, nothing submitted) gets
+  `shutdown` alone, once it proves no command ran, as does an FTDI one whose
+  adapter is proven gone; any other initialised one gets `reset run`, which
+  openocd refuses before 'init' on `end`'s own connection, so it fails with the
+  receipt open: a server that may still reach its target is never shut down
+  without the reviewed reset, and that board needs a separately reviewed
+  recovery. A receipt whose `startupInit` contradicts its argv is refused.
+  Exit 0 closes the receipt
   with the results and keeps it, and a rerun on it exits 0 again; either
   withdraws its entry from the probe's pending
   record (`withdrawn`, with `withdrawError` when it could not: a receipt from
