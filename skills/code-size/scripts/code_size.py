@@ -507,7 +507,8 @@ def sections_sizes(elf, _filters):
 # for no tool; hook: the profile hook it needs to be offered; filtered: whether -f applies
 Engine = collections.namedtuple('Engine', 'sizes all_label install hook filtered')
 ENGINES = {
-    'membrowse': Engine(membrowse_sizes, 'all symbols', "`pip install membrowse` at the version the project's CI pins",
+    'membrowse': Engine(membrowse_sizes, 'all symbols',
+                        "membrowse at the version the project's CI pins (`pip install membrowse==<pin>`)",
                         'link_inputs', True),
     'linkermap': Engine(linkermap_sizes, 'all input sections', 'the linkermap the project names',
                         'linkermap_path', True),
