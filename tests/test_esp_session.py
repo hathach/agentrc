@@ -869,6 +869,31 @@ class TclKept(unittest.TestCase):
                 self.assertDropped(tcl)
                 self.assertEqual(self.peer.got, [])
 
+    def test_unsent_holds_until_the_calls_own_command_starts_sending(self):
+        real = es.Tcl._bound
+
+        def bound(t, cmd):
+            if cmd == 'q':
+                raise TimeoutError('no time left')
+            return real(t, cmd)
+        for keep in (False, True):
+            with self.subTest(keep=keep):
+                peer = Peer(self)
+                tcl = es.Tcl(peer.port, 'tok', deadline=time.monotonic() + 5, keep_on_interrupt=keep, hold=held)
+                self.addCleanup(tcl.close)
+                threading.Timer(0.1, peer.send, (b'HIL-OK\x1a',)).start()
+                tcl('cmd')
+                self.assertFalse(tcl.unsent)
+                with mock.patch.object(es.Tcl, '_bound', bound), self.assertRaises(TimeoutError):
+                    tcl('q')
+                self.assertTrue(tcl.unsent)
+                self.assertEqual(peer.got, ['cmd'])
+                stranger = Peer(self, token='other')
+                tcl = es.Tcl(stranger.port, 'tok', deadline=time.monotonic() + 5, keep_on_interrupt=keep, hold=held)
+                with self.assertRaisesRegex(es.ToolError, 'another server'):
+                    tcl('x')
+                self.assertTrue(tcl.unsent, 'a failed token check sent no command')
+
     def test_an_interrupt_in_an_unnumbered_command_drops_the_connection(self):
         tcl = self.tcl()
         self.interrupt_in(0.3)

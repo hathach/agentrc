@@ -1013,26 +1013,49 @@ class Session:
         or a log it could not read (`events`); _Stop when it is left outstanding or was never sent."""
         if self.deadline <= time.monotonic():
             raise _Stop(f'timed out before {cmd!r}', end=True, timed_out=True)
-        self.seq += 1
-        self.rec['submitted'] = self.seq
-        esp_session.write_receipt(self.receipt, self.rec)
-        # seq and mark let an interrupted end record this step from its kept answer (end_interrupted)
-        step = {'cmd': cmd, 'outcome': 'outstanding', 'seq': self.seq, 'mark': esp_session.size_of(self.log) or 0}
-        self.steps.append(step)
-        self.tcl.deadline = self.deadline
+        # set before submitted advances, so a command cut short anywhere before its send is withdrawn
+        self.tcl.unsent, previous, step = True, self.seq, None
         try:
+            self.seq += 1
+            self.rec['submitted'] = self.seq
+            esp_session.write_receipt(self.receipt, self.rec)
+            # seq and mark let an interrupted end record this step from its kept answer (end_interrupted)
+            step = {'cmd': cmd, 'outcome': 'outstanding', 'seq': self.seq,
+                    'mark': esp_session.size_of(self.log) or 0}
+            self.steps.append(step)
+            self.tcl.deadline = self.deadline
             answer = self.tcl(_wrap(cmd, self.seq), seq=self.seq)
         except TimeoutError:
             raise _Stop(f'{cmd!r} still outstanding after the timeout', timed_out=True) from None
         except (OSError, esp_session.ToolError) as e:
+            if step is None:        # the receipt could not be written
+                raise
             # a dying server's port closes before it is reaped
             esp_session.wait_exit(self.proc.pid, self.proc, min(1, self.deadline - time.monotonic()))
             raise _Stop(f'{cmd!r}: {e}') from None
         finally:
-            step['log'], events = _log_since(self.log, step['mark'])    # never raises over an interrupt
+            if self.tcl.unsent:     # never sent: a later end must not wait for it to run
+                self._unsubmit(step, previous)
+            if step is not None:
+                step['log'], events = _log_since(self.log, step['mark'])    # never raises over an interrupt
         result = _record(step, answer, events)
         self.tcl.ack(step['seq'])
         return result
+
+    def _unsubmit(self, step, previous):
+        """Put `submitted` back to `previous` for `step` (None when not yet built), whose command was
+        never sent; kept advanced when the receipt cannot be written, which a later end refuses as before."""
+        if step is not None:
+            step['outcome'] = 'unsent'
+        advanced = self.rec['submitted']
+        if advanced != previous:
+            self.rec['submitted'] = previous
+            try:
+                esp_session.write_receipt(self.receipt, self.rec)
+            except OSError:
+                self.rec['submitted'] = self.seq = advanced
+                return
+        self.seq = previous
 
     def interruptible(self, e) -> bool:
         """Whether interrupt `e` may still get the reviewed end (end_interrupted): a KeyboardInterrupt
@@ -2147,10 +2170,18 @@ def _end_owned(receipt, deadline) -> tuple:
                                                             'at': time.strftime('%Y-%m-%dT%H:%M:%S%z')}})
                 result['outcome'] = 'ended'
                 return 0, result
-        rec['submitted'] += 1
-        esp_session.write_receipt(receipt, rec)
-        mark = esp_session.size_of(rec['log']) or 0
-        answer = tcl(_wrap('reset run', rec['submitted']))
+        # set before submitted advances, so a reset cut short anywhere before its send is withdrawn
+        tcl.unsent, previous = True, rec['submitted']
+        try:
+            rec['submitted'] = previous + 1
+            esp_session.write_receipt(receipt, rec)
+            mark = esp_session.size_of(rec['log']) or 0
+            answer = tcl(_wrap('reset run', rec['submitted']))
+        except BaseException:
+            if tcl.unsent:      # never sent: a rerun must not wait for it to run
+                rec['submitted'] = previous
+                esp_session.write_receipt(receipt, rec)
+            raise
         result['resetRun'] = answer
         _, events = _log_since(rec['log'], mark)
         if events:

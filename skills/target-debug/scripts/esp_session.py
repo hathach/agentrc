@@ -200,6 +200,8 @@ class Tcl:
     def __init__(self, port, token, timeout=10, deadline=None, keep_on_interrupt=False, hold=None):
         self.port, self.token, self.timeout, self.deadline, self.sock = port, token, timeout, deadline, None
         self.keep_on_interrupt, self.hold = keep_on_interrupt, hold or contextlib.nullcontext
+        # True from a call until its own command's send begins: a call that failed leaving it True sent nothing
+        self.unsent = False
         self._reset()
 
     def _reset(self):
@@ -230,6 +232,7 @@ class Tcl:
     def _send(self, cmd, seq):
         self.sock.settimeout(self._bound(cmd))
         self.phase, self.seq, self._cmd, self._buf, self._answer = 'sending', seq, cmd, b'', None
+        self.unsent = False
         self.sock.sendall(cmd.encode() + TCL_END)
         self.phase = 'sent'
         self._receive()
@@ -286,6 +289,7 @@ class Tcl:
             return self._transact(cmd, seq)
         try:
             self.sock.settimeout(self._bound(cmd))
+            self.unsent = False
             self.sock.sendall(cmd.encode() + TCL_END)
             buf = b''
             while not buf.endswith(TCL_END):
@@ -300,11 +304,15 @@ class Tcl:
         return buf[:-1].decode(errors='replace')
 
     def __call__(self, cmd, seq=None):
+        self.unsent = True
         if self.phase is not None:
             raise ToolError(f'Tcl port {self.port}: #{self.seq} is unresolved ({self.phase}): {cmd!r} not sent')
         if self.sock is None:
             self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=self._bound(cmd))
-            got = self._ask('if {[info exists ESPS_SESSION]} {set ESPS_SESSION}')
+            try:
+                got = self._ask('if {[info exists ESPS_SESSION]} {set ESPS_SESSION}')
+            finally:
+                self.unsent = True      # the token check's send was not this command's
             if got != self.token:
                 self.close()
                 raise ToolError(f'Tcl port {self.port} answers for another server (session {got!r}): nothing sent')
