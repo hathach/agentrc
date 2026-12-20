@@ -111,17 +111,24 @@ A key not listed here throws before anything runs.
   paths are ignored; any other pre-existing edit refuses the start. A resume
   that leaves it out continues in the state's `checkoutDir` when that is the
   session directory's worktree; one that names another refuses.
-- `protected`: regex over repo-relative paths kept out of every fix scope (a
-  review fix needing one is withheld, a CI fix's guess at one dropped) and
-  never committed or published; an adopted chain may carry one only in commits
-  the PR already has, in a merge from the base that takes either parent's
-  version of it, or as `adoptProtected` or `adoptReviewedProtected` permits.
+- `protected`: regex over repo-relative paths that adds to a baseline applied
+  with or without it, the checks that gate the PR: everything under
+  `.github/workflows/`, `.claude/` and its `.agents/` alias, `CLAUDE.md`,
+  `AGENTS.md` and `REVIEW.md` in any directory, and the top-level
+  `.pre-commit-config.yaml`. A path in either is protected: kept out of every
+  fix scope (a review fix needing one is withheld, a CI fix's guess at one
+  dropped) and never committed or published; an adopted chain may carry one
+  only in commits the PR already has, in a merge from the base that takes
+  either parent's version of it, or as `adoptProtected` or
+  `adoptReviewedProtected` permits.
   A withheld fix, like one with no file scope, holds back none beside it: the
   verified rest is built, checked, pushed and answered, except a comment that
   also holds a withheld finding, which gets no fix note, and the launch stops
   `fixes-withheld`, the push in that cycle's `history` entry (`reviewPush` or
   `ciPush`). Any stop of that cycle names the withheld fixes in `withheld`;
-  they are never fixed, answered or held for the caller.
+  they are never fixed, answered or held for the caller. A state records only
+  the regex passed (`null` without one), never the baseline, so a state from
+  before the baseline resumes with the same argument.
 - `reserved`: `[{ area, paths?, symbols? }]`, design areas the caller keeps
   for its own decision, one entry per `area` (what it covers, in words), with
   any plain repo-relative `paths` and `symbols` in them that help place it. A
@@ -253,12 +260,12 @@ A key not listed here throws before anything runs.
   An `adoptHead` naming a repair reconciled as published has nothing left to
   adopt; a reconciled adoption retried is audited from its own base and read
   `already-published`.
-- `adoptProtected`: exact repository-relative paths matching `protected` that a
-  base merge in the `adoptHead` chain may change, such as a conflict resolved
-  in a protected roster; only with `adoptHead`, per launch. A path an
-  unpublished ordinary commit of the chain also touches stays refused unless
-  `adoptReviewedProtected` names every unpublished commit changing it, and
-  writers and hooks stay bound by `protected`.
+- `adoptProtected`: exact repository-relative protected paths that a base
+  merge in the `adoptHead` chain may change, such as a conflict resolved in a
+  protected roster or a CI workflow; only with `adoptHead`, per launch. A path
+  an unpublished ordinary commit of the chain also touches stays refused
+  unless `adoptReviewedProtected` names every unpublished commit changing it,
+  and writers and hooks stay bound by every protected path.
 - `adoptReviewedProtected`: `[{ sha, paths }]`, `sha` a full 40-hex commit of
   the `adoptHead` chain and `paths` the exact protected paths it changes: the
   caller's word that those changes passed the review the paths require (such
@@ -266,7 +273,7 @@ A key not listed here throws before anything runs.
   commit changing a protected path needs its own entry naming that path, a
   rename both its names, a base merge included; approving one commit approves
   no other. Only with `adoptHead`, per launch; writers and hooks stay bound by
-  `protected`.
+  every protected path.
 - `rebasedHead`: full SHA of the PR head after a history rewrite (rebase,
   force-push) the user authorized: with the checkout at it and no unpublished
   candidate (one it names is reconciled as published, leaving nothing to
