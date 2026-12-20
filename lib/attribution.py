@@ -1,0 +1,92 @@
+"""AI-agent attribution in outgoing text: a line that credits an agent, model or tool, names its session or links one.
+The human is the sole author. attribution_in() finds such a line anywhere and counts any co-author; offending() finds
+it only in the footer (the last paragraph, and earlier ones while every later one holds only `Key: value` or refused
+lines; never a commit's title), outside code and quotes, and lets a human co-author pass. Stdlib only.
+
+A script reaches it through its resolved path, as it reaches lib/windows.py:
+`sys.path.insert(0, str(Path(__file__).resolve().parents[N] / 'lib'))`, then `import attribution`."""
+import re
+from itertools import groupby
+
+RULE = 'never add AI-agent attribution or session trailers; the user is the sole author'
+
+# ASCII on purpose: \b ends at a non-ASCII letter, and Unicode case folds (ſession) are not recognized spellings.
+FLAGS = re.I | re.ASCII
+SESSION_LINK = r'claude\.ai/code/session_|chatgpt\.com/(c|codex|share)/'
+CO_AUTHOR = re.compile(r'^[ \t]*co-authored-by[ \t]*:[ \t]*(.*)', FLAGS)
+LINES = (
+    CO_AUTHOR,
+    re.compile(r'^[ \t]*(([a-z]+-)+session(-[a-z]+)*|session-(url|id|link))[ \t]*:', FLAGS),
+    re.compile(r'^[ \t]*(🤖[ \t]*generated\b|(🤖[ \t]*)?(generated|authored|written|created|made)[ \t-]*(with|by|using)'
+               r'[ \t]*:?[ \t]*\[?(claude|codex|chatgpt|gpt|copilot|openai|anthropic|an? (ai|llm|agent))\b)', FLAGS),
+    re.compile(SESSION_LINK, FLAGS),
+)
+# Co-authors offending() refuses: an agent's own address or product name, never a person's name or employer's domain.
+AGENT_ADDRESS = re.compile(r'<(noreply@(anthropic|openai)\.com|[^>]*(\b(claude|codex|chatgpt|copilot|openai|anthropic)\b|\[bot\])'
+                           r'[^>]*@users\.noreply\.github\.com)>', FLAGS)
+AGENT_NAME = re.compile(r'(claude code|claude ([\d.]+ )?(opus|sonnet|haiku|fable)\b.*|(openai )?codex|(github )?copilot|chatgpt|'
+                        r'gpt-?\d.*)', FLAGS)
+# offending() counts a session link only alone on its line: bare, in <>, or as a bare Markdown link
+ALONE = re.compile(rf'<?(https?://)?({SESSION_LINK})[^\s<>]*>?|\[[^\]]*\]\((https?://)?({SESSION_LINK})[^\s)]*\)', FLAGS)
+KEY = re.compile(r'[A-Za-z0-9-]+[ \t]*:')
+FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
+
+
+def attribution_in(text):
+    """The first line of text that credits an agent or links a session, stripped; None when there is none."""
+    return next((line.strip() for line in text.split('\n') if any(p.search(line) for p in LINES)), None)
+
+
+def credits(line):
+    m = CO_AUTHOR.match(line)
+    if m:
+        name = m[1].split('<')[0].strip()
+        return bool(AGENT_ADDRESS.search(m[1]) or AGENT_NAME.fullmatch(name))
+    return any(p.search(line) for p in LINES[1:3]) or bool(ALONE.fullmatch(line.strip()))
+
+
+def lines_of(text):
+    """(text's lines, whether each is code or a quote), judged on the raw lines before a line that starts with a blank,
+    outside code, is joined to the prose line before it, as git prints a folded trailer. An indented line is code only
+    after a blank line or more code, as in Markdown."""
+    lines, code, fence, quote = [], [], None, False
+    for line in text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        m = FENCE.match(line)
+        after_text = bool(lines) and bool(lines[-1].strip()) and not code[-1]
+        if fence:
+            if m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not line[m.end():].strip():
+                fence = None
+            quoted = True
+        elif m and not (m[1][0] == '`' and '`' in line[m.end():]):
+            fence, quoted = m[1], True
+        elif line.lstrip().startswith('>') or (line.strip() and lines and lines[-1].strip() and quote):
+            quoted = quote = True   # a quote runs on through its paragraph: Markdown's lazy continuation
+        elif line[:1] in (' ', '\t') and line.strip() and after_text:
+            lines[-1] += ' ' + line.strip()
+            continue
+        else:
+            quoted = line.startswith(('    ', '\t')) and bool(line.strip())
+        quote = quote and quoted and bool(line.strip())
+        lines.append(line)
+        code.append(quoted)
+    return lines, code
+
+
+def offending(text, commit=False):
+    """The footer lines of text, a body or (commit) a commit message, that credit an agent or link its session,
+    stripped, in order; empty when it is clean."""
+    lines, code = lines_of(text)
+    paras = [list(p) for blank, p in groupby(range(len(lines)), lambda i: not lines[i].strip()) if not blank]
+    found = []
+    for para in reversed(paras[1:] if commit else paras):  # a commit's title paragraph is never the footer
+        seen = [i for i in para if not code[i]]
+        found[:0] = [lines[i].strip() for i in seen if credits(lines[i])]
+        if len(seen) < len(para) or not all(KEY.match(lines[i]) or credits(lines[i]) for i in seen):
+            break
+    return found
+
+
+def refusal(what, text, commit=False):
+    """`<what> carries <line>: RULE` for the first offending line of text, None when it is clean."""
+    found = offending(text, commit)
+    return f'{what} carries {found[0]!r}: {RULE}' if found else None
