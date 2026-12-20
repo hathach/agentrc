@@ -309,7 +309,7 @@ def settings():
 
 def replace_text(path, text):
     """Write text to path through a sibling replaced whole, so a write cut short leaves the previous file; a
-    symlinked path keeps its link and the file it points at gets the text, with that file's mode."""
+    symlinked path keeps its link and the file it points at gets the text, with that file's access (copy_access)."""
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.agentrc-', dir=path.parent)
@@ -319,11 +319,32 @@ def replace_text(path, text):
             out.flush()
             os.fsync(out.fileno())
         if path.exists():
-            os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+            copy_access(path, tmp)
         windows.replace(tmp, path)   # Windows: retried while another process holds the settings open
     except BaseException:
-        os.unlink(tmp)
+        with contextlib.suppress(OSError):  # Windows refuses deleting a read-only file, as copy_access may leave it
+            os.chmod(tmp, stat.S_IREAD | stat.S_IWRITE)
+        with contextlib.suppress(OSError):  # the error that brought us here is the one to raise
+            os.unlink(tmp)
         raise
+
+
+def copy_access(src, dst):
+    """src's extended attributes (its POSIX ACL among them), group and mode onto dst; unlike shutil.copystat it keeps
+    dst's times, so a watcher sees the change. Attributes and group are best effort, those this process may not set
+    left as dst has them."""
+    info = os.stat(src)
+    names = []
+    if hasattr(os, 'listxattr'):
+        with contextlib.suppress(OSError):
+            names = os.listxattr(src)
+    for name in names:
+        with contextlib.suppress(OSError):
+            os.setxattr(dst, name, os.getxattr(src, name))
+    if hasattr(os, 'chown'):
+        with contextlib.suppress(OSError):
+            os.chown(dst, -1, info.st_gid)
+    os.chmod(dst, stat.S_IMODE(info.st_mode))  # after the chown, which may clear setgid
 
 
 def read_owned():
@@ -433,7 +454,10 @@ def write_settings(before, after):
         return
     backup = path.with_name(path.name + '.before-agentrc')
     if before and not backup.exists() and not PROJECT:  # in a work tree it would be one more untracked file
-        backup.write_text(before, encoding='utf-8')
+        mode = stat.S_IMODE(path.stat().st_mode)  # never readable by more users than the settings are
+        with open(backup, 'x', encoding='utf-8', opener=lambda name, flags: os.open(name, flags, mode)) as out:
+            copy_access(path, backup)
+            out.write(before)
     replace_text(path, after)
     print(f'updated {path}')
 
@@ -699,11 +723,11 @@ def main(argv=None):
         except BaseException:
             if pending:  # a rule left unwritten must not stay ours, or remove takes the user's identical one
                 try:
-                    text, data = read_settings()
-                    deny = data.get('permissions', {}).get('deny', []) if text or not settings().exists() else None
+                    _, data = read_settings()
+                    deny = data.get('permissions', {}).get('deny', [])
                 except (OSError, ValueError, AttributeError):
                     deny = None
-                # a non-list deny is unreadable or emptied by the failed write: any of them may be there
+                # a non-list deny is unreadable: any of them may be there
                 if isinstance(deny, list) and (held := [rule for rule in pending if rule in deny]) != pending:
                     with contextlib.suppress(OSError):  # the record stays pending; the settings error is the one to raise
                         write_owned(held)
