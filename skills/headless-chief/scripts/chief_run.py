@@ -674,6 +674,7 @@ def launch(a, task):
             err.write(f'chief_run: could not start claude: {e}\n'.encode())
             exit_line(a, progress, 127, f'could not start claude: {e}', spend=unknown('claude did not start'))
             return 127
+        a.accounting.rec.update(denied=None, denials=denials.kept)   # a launcher failure from here leaves it unverified
         unwatch = threading.Event()
         watcher = threading.Thread(target=watch_guard, args=(progress, tag, unwatch), daemon=True)
         try:
@@ -723,6 +724,8 @@ def launch(a, task):
                     denials.unread = True
                     unusable(e, raw)
             rc = child.wait()
+            count = len(denials.seen) if denials.verified() else None
+            a.accounting.rec.update(denied=count)   # run.json only: the ledger's end keeps its shape
         except BaseException:   # the exit line must not come while chief still runs in the worktree
             stop(child)
             try:
@@ -745,10 +748,8 @@ def launch(a, task):
     if body.strip():
         report.write_text(body.rstrip('\n') + '\n', encoding='utf-8', newline='\n')   # Markdown: keep its indentation
     spend = cost(a.out, sid, report)
-    count = len(denials.seen) if denials.verified() else None
     if count is None:
         warn('decisions', 'permission decisions missing or unreadable in the stream; denial count unverified')
-    a.accounting.rec.update(denied=count, denials=denials.kept)   # run.json only: the ledger's end keeps its shape
     denied = '?' if count is None else count
     tail = f'report {report if body.strip() else "none"} · denied {denied} · {cost_field(spend)}'
     exit_line(a, progress, code, reason, tail, sid, spend)

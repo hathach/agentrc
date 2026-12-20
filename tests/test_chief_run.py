@@ -860,6 +860,29 @@ class ChiefRun(unittest.TestCase):
         self.wait_until('the exit line', lambda: self.logged('launcher: exit 1 (launcher failed: OSError: disk full)'))
         self.assertFalse(pid_alive(int((self.fake / 'pid').read_text())), 'chief stopped before the exit line')
 
+    def test_a_launcher_that_fails_after_claude_started_still_records_its_denials(self):
+        for name, events, fault, denied in (
+                ('mid-stream', (init(), 'not json\n', result()),
+                 'line = chief_run.Progress.line\n'
+                 'def broken(self, text):\n    if text.startswith("launcher: warning"): raise OSError("disk full")\n    line(self, text)\n'
+                 'chief_run.Progress.line = broken\n', None),
+                ('after the stream', (init(), DENIALS.read_text(encoding='utf-8'), result()),
+                 'def broken(*_):\n    raise OSError("disk full")\nchief_run.cost = broken\n', 6)):
+            with self.subTest(name):
+                if self.out.exists():
+                    shutil.rmtree(self.out)
+                self.stream(*events)
+                failing = (f'import sys; sys.path.insert(0, {str(SCRIPT.parent)!r}); import chief_run\n{fault}'
+                           'sys.exit(chief_run.main(sys.argv[1:]))')
+                r = self.detach(subprocess.run([sys.executable, '-c', failing, *self.argv(detached=True)[2:]], env=self.env,
+                                               capture_output=True, text=True, timeout=30))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.wait_until('the exit line', lambda: self.logged('launcher: exit 1 (launcher failed: OSError: disk full)'))
+                pid = int(r.stdout.split('launcher pid ')[1].split(',')[0])
+                self.wait_until('the launcher to exit', lambda: not pid_alive(pid))
+                rec = json.loads((self.out / 'run.json').read_text(encoding='utf-8'))
+                self.assertEqual((rec['exit'], rec['denied'], len(rec['denials'])), (1, denied, 6 if denied else 0))
+
     def test_a_claude_that_cannot_start_is_recorded(self):
         empty = self.root / 'empty'
         empty.mkdir()
