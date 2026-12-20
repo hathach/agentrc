@@ -150,7 +150,11 @@ const pathRe = (name) => {
     throw new Error(`${name} is not a valid regex: ${e.message}`)
   }
 }
-const protectedRe = pathRe('protected')
+const protectedArg = pathRe('protected')
+// The checks that gate a PR, so no repair answering a bot can loosen them.
+// A nested .claude/ or .agents/ steers Claude Code and Codex (their skills) as a nested CLAUDE.md does; git lists a symlinked one bare.
+const PROTECTED_BASELINE = /^(?:\.github\/workflows\/|\.pre-commit-config\.yaml$)|(?:^|\/)(?:\.(?:claude|agents)(?:\/|$)|(?:CLAUDE|AGENTS|REVIEW)\.md$)/
+const protectedRe = protectedArg ? new RegExp(`(?:${PROTECTED_BASELINE.source})|(?:${protectedArg.source})`) : PROTECTED_BASELINE
 const generatedRe = pathRe('generated')
 const buildCmd = typeof args.build === 'string' && args.build.trim() ? args.build.trim() : null
 
@@ -496,8 +500,8 @@ const ciCacheShaped = (c) => c && typeof c === 'object' &&
     (e.head === undefined || typeof e.head === 'string') && (e.placedWith === undefined || typeof e.placedWith === 'string') &&
     (e.refreshed === undefined || e.refreshed === true))
 // shell only when not bash's default: a state from before it, or of a bash launch, is unchanged; a powershell launch's
-// continuation passes it again, as launch_result.py's `pinned` shows.
-const config = { pr: args.pr, reviewers, autoRun, checkoutDir, ciWait, protected: protectedRe ? protectedRe.source : null, generated: generatedRe ? generatedRe.source : null,
+// continuation passes it again, as launch_result.py's `pinned` shows. protected likewise records only the caller's regex.
+const config = { pr: args.pr, reviewers, autoRun, checkoutDir, ciWait, protected: protectedArg ? protectedArg.source : null, generated: generatedRe ? generatedRe.source : null,
   ...(PWSH ? { shell: SHELL } : {}) }
 let restored = null
 if (args.state !== undefined && args.state !== null) {
@@ -1806,7 +1810,7 @@ const fixAndVerify = async (workIn, tag, rejectable = false, held = () => null) 
   // so no normalization hides a `..` or a link. A protected path is the caller's (a HIL rig roster, say), IDE metadata nobody's.
   const candidates = [...new Set(workIn.flatMap(w => [...w.paths, ...(proposed.get(w) || [])]))]
   const refusal = new Map(candidates.flatMap(f => {
-    const why = canon(f) !== f ? 'not a plain repository-relative path' : protectedRe && protectedRe.test(f) ? "protected, the caller's to change"
+    const why = canon(f) !== f ? 'not a plain repository-relative path' : protectedRe.test(f) ? "protected, the caller's to change"
       : ideDrift(f) ? 'IDE metadata' : null
     return why ? [[f, why]] : []
   }))
@@ -1864,7 +1868,7 @@ const fixAndVerify = async (workIn, tag, rejectable = false, held = () => null) 
   for (const w of work) {
     const fix = await agent(
       `Fix the following issues on the PR branch. ${IN_CHECKOUT}\n` +
-      (protectedRe ? `Constraint: never modify a path matching ${protectedRe.source} — it is the caller's, and a failure that needs it changed stays red for the user.\n` : '') +
+      `Constraint: never modify a path matching ${protectedRe.source} — it is the caller's, and a failure that needs it changed stays red for the user.\n` +
       (buildCmd
         ? `Verify with: ${buildCmd} (a \`<BUILD>\` placeholder becomes a fresh ${PWSH ? 'empty directory under $env:TEMP, run in Windows PowerShell' : '`mktemp -d`'}` +
           `${buildCmd.includes('<BASE>') ? `, \`<BASE>\` the output of \`git merge-base ${pinnedBase} HEAD\`` : ''}).\n`
@@ -2029,7 +2033,7 @@ const cycleSummary = (entry) => {
 // beforePush runs at once before the push, the first step that can restart CI; held() is the CI judge's hold of the people's comments.
 const commitAndPush = async (cycle, what, owned = [], brief, beforePush = () => {}, held = () => null) => {
   // Commit by explicit path: a stray edit on an unowned path must not ride along (one on an owned path is indistinguishable from ours). A protected path here means the scope filter broke.
-  const sneaked = protectedRe ? owned.filter(f => protectedRe.test(f)) : []
+  const sneaked = owned.filter(f => protectedRe.test(f))
   if (sneaked.length) {
     log(`push#${cycle}-${what}: refusing to publish — protected path in scope: ${sneaked.join(', ')}`)
     return { pass: false, committed: false, detail: `protected path in scope: ${sneaked.join(', ')}`, sha: '' }
@@ -2055,7 +2059,7 @@ const commitAndPush = async (cycle, what, owned = [], brief, beforePush = () => 
   // Build output the caller declared `generated` is admitted on its word that the hooks validate it; only a plain unstaged modification qualifies.
   const ownedSet = new Set(owned.map(canon))
   const regenerated = generatedRe ? [...modified(now.status)].filter(f => f && !ownedSet.has(f) && !ideDrift(f) && generatedRe.test(f)) : []
-  const regeneratedProtected = protectedRe ? regenerated.filter(f => protectedRe.test(f)) : []
+  const regeneratedProtected = regenerated.filter(f => protectedRe.test(f))
   if (regeneratedProtected.length) {
     log(`push#${cycle}-${what}: refusing to publish — the build regenerated a protected path: ${regeneratedProtected.join(', ')}`)
     return { pass: false, committed: false, detail: `the build regenerated a protected path: ${regeneratedProtected.join(', ')}`, sha: '' }
@@ -2082,7 +2086,7 @@ const commitAndPush = async (cycle, what, owned = [], brief, beforePush = () => 
   const generated = withoutIdeDrift(hooks.after).filter(l => !beforePaths.includes(pathOf(l)))
   const created = generated.filter(l => (statusOf(l) || { x: '?' }).x !== ' ')
   const hookPaths = generated.map(pathOf)
-  const generatedProtected = protectedRe ? hookPaths.filter(f => protectedRe.test(f)) : []
+  const generatedProtected = hookPaths.filter(f => protectedRe.test(f))
   // Two empty snapshot lists are equal and prove nothing: every checked path needs both sides.
   const snapBefore = snapshotOf(hooks.snapshotBefore)
   const snapAfter = snapshotOf(hooks.snapshotAfter)
@@ -4114,7 +4118,7 @@ if (adopting) {
   // names every unpublished commit that changes it (#186).
   const mergeOnly = audit && !audit.error ? audit.mergeOnly.map(canon) : []
   const guarded = [], waived = [], reviewed = []
-  if (protectedRe && audit && !audit.error) {
+  if (audit && !audit.error) {
     for (const f of new Set(audit.unpublished.map(canon))) {
       if (!f || !protectedRe.test(f)) continue
       const by = audit.changes.filter(c => c.paths.some(p => canon(p) === f))
