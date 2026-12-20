@@ -312,48 +312,73 @@ def replace_text(path, text):
     symlinked path keeps its link and the file it points at gets the text, with that file's access (copy_access)."""
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix='.agentrc-', dir=path.parent)
+    like = path if path.exists() else None
+    tmp = path.with_name(f'.agentrc-{os.urandom(6).hex()}')
+    fd = create(tmp, 0o600, like)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            if like:  # before the text, which may need the group or an ACL to stay private
+                copy_access(path, tmp)
             out.write(text)
             out.flush()
             os.fsync(out.fileno())
-        if path.exists():
-            copy_access(path, tmp)
         windows.replace(tmp, path)   # Windows: retried while another process holds the settings open
     except BaseException:
-        with contextlib.suppress(OSError):  # Windows refuses deleting a read-only file, as copy_access may leave it
-            os.chmod(tmp, stat.S_IREAD | stat.S_IWRITE)
-        with contextlib.suppress(OSError):  # the error that brought us here is the one to raise
-            os.unlink(tmp)
+        discard(tmp)
         raise
+
+
+def create(path, mode, like=None):
+    """A new file at path, its descriptor: on Windows opened by this process alone and born with like's DACL
+    (windows.create), elsewhere with mode."""
+    return windows.create(path, like) if os.name == 'nt' else os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode)
+
+
+def discard(path):
+    """Delete a file this run created, best effort: the error that brought us here is the one to raise."""
+    with contextlib.suppress(OSError):  # Windows refuses deleting a read-only file, as copy_access may leave it
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+    with contextlib.suppress(OSError):
+        os.unlink(path)
 
 
 ACCESS_ACL = 'system.posix_acl_access'
 
 
 def copy_access(src, dst):
-    """src's group, extended attributes (its POSIX ACL among them) and mode onto dst, and on Windows its DACL; unlike
-    shutil.copystat it keeps dst's times, so a watcher sees the change. Group and attributes are best effort, those
-    this process may not set left as dst has them, but an access ACL dst inherited from its directory goes when src
-    has none, and a dst left in another group than src's gets neither src's access ACL nor its group bits."""
+    """src's group, extended attributes (its POSIX ACL among them) and mode onto dst, whose DACL on Windows create
+    gave it; unlike shutil.copystat it keeps dst's times, so a watcher sees the change. Group and attributes are best
+    effort, those this process may not set left as dst has them, but an access ACL dst inherited from its directory
+    goes when src has none, a dst left in another group than src's gets neither src's access ACL nor its group bits,
+    an inherited ACL that stays costs dst its group bits (its mask), and src's access ACL not set on dst leaves dst
+    owner-only, as the mode alone would grant what that ACL denies a named user or group."""
     info = os.stat(src)
     if hasattr(os, 'chown'):
         with contextlib.suppress(OSError):  # first: what an ACL or the mode grants the group is for src's group
             os.chown(dst, -1, info.st_gid)
     same_group = os.stat(dst).st_gid == info.st_gid
+    acl_lost = acl_kept = False  # src's access ACL not on dst; one dst inherited still on it
     if hasattr(os, 'listxattr'):
-        names = [name for name in xattr_names(src) if same_group or name != ACCESS_ACL]
+        names = xattr_names(src)
+        acl_lost = ACCESS_ACL in names and not same_group
+        names = [name for name in names if same_group or name != ACCESS_ACL]
         if ACCESS_ACL not in names and ACCESS_ACL in xattr_names(dst):
-            with contextlib.suppress(OSError):
+            try:
                 os.removexattr(dst, ACCESS_ACL)
+            except OSError:
+                acl_kept = True
         for name in names:
-            with contextlib.suppress(OSError):
+            try:
                 os.setxattr(dst, name, os.getxattr(src, name))
+            except OSError:
+                acl_lost = acl_lost or name == ACCESS_ACL
     mode = stat.S_IMODE(info.st_mode)
-    os.chmod(dst, mode if same_group else mode & ~stat.S_IRWXG)  # after the chown, which may clear setgid
-    if os.name == 'nt':
-        windows.copy_dacl(src, dst)
+    if acl_lost:
+        mode &= ~(stat.S_IRWXG | stat.S_IRWXO)
+    elif acl_kept or not same_group:
+        mode &= ~stat.S_IRWXG
+    if stat.S_IMODE(os.stat(dst).st_mode) != mode:  # Windows: a DACL create gave dst may deny its owner the chmod
+        os.chmod(dst, mode)  # after the chown, which may clear setgid
 
 
 def xattr_names(path):
@@ -469,11 +494,16 @@ def write_settings(before, after):
         return
     backup = path.with_name(path.name + '.before-agentrc')
     if before and not backup.exists() and not PROJECT:  # in a work tree it would be one more untracked file
-        # never readable by more users than the settings are; the group's bits wait for copy_access to set the group
-        mode = stat.S_IMODE(path.stat().st_mode) & ~stat.S_IRWXG
-        with open(backup, 'x', encoding='utf-8', opener=lambda name, flags: os.open(name, flags, mode)) as out:
-            copy_access(path, backup)
-            out.write(before)
+        # owner-only until copy_access: the group's bits wait for the group, and other's for src's ACL, if any
+        mode = stat.S_IMODE(path.stat().st_mode) & stat.S_IRWXU
+        fd = create(backup, mode, path)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                copy_access(path, backup)
+                out.write(before)
+        except BaseException:  # an empty or partial backup would stand for the settings in every later run
+            discard(backup)
+            raise
     replace_text(path, after)
     print(f'updated {path}')
 

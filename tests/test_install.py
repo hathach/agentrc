@@ -555,8 +555,12 @@ class InstallTest(unittest.TestCase):
         self.claude.mkdir()
         path, before, real_fdopen = self.claude / 'settings.json', json.dumps({'model': 'mine'}), os.fdopen
         path.write_text(before)
+        opened = []
 
-        def cut_short(fd, *args, **kwargs):
+        def cut_short(fd, *args, **kwargs):  # the backup, opened first, is written whole
+            opened.append(fd)
+            if len(opened) == 1:
+                return real_fdopen(fd, *args, **kwargs)
             with real_fdopen(fd, *args, **kwargs) as out:
                 out.write('{\n ')
                 raise OSError('disk full')
@@ -631,20 +635,20 @@ class InstallTest(unittest.TestCase):
         self.claude.mkdir()
         path, created, real = self.claude / 'settings.json', [], install.copy_access
         path.write_text('{}')
-        os.chmod(path, 0o600)
+        os.chmod(path, 0o644)
 
         def copy_access(src, dst):  # a reader opening the backup before it is narrowed keeps reading it
             created.append(stat.S_IMODE(os.stat(dst).st_mode))
             real(src, dst)
-        umask = os.umask(0o022)
+        umask = os.umask(0)
         try:
             with mock.patch.object(Path, 'home', return_value=self.home), \
                     mock.patch.object(install, 'copy_access', copy_access), contextlib.redirect_stdout(io.StringIO()):
                 install.write_settings('{}', '{"permissions": {}}\n')
         finally:
             os.umask(umask)
-        self.assertEqual(created[0], 0o600, 'the backup, as created')
-        self.assertEqual(stat.S_IMODE((self.claude / 'settings.json.before-agentrc').stat().st_mode), 0o600)
+        self.assertEqual(created, [0o600, 0o600], 'the backup and the sibling, as created: owner-only')
+        self.assertEqual(stat.S_IMODE((self.claude / 'settings.json.before-agentrc').stat().st_mode), 0o644)
 
     @unittest.skipUnless(hasattr(os, 'getgroups') and set(os.getgroups()) - {os.getgid()}, 'needs a second group')
     def test_a_settings_write_keeps_the_group(self):
@@ -723,6 +727,127 @@ class InstallTest(unittest.TestCase):
             info = (self.claude / name).stat()
             self.assertNotEqual(info.st_gid, group, name)
             self.assertEqual(stat.S_IMODE(info.st_mode), 0o600, name)
+
+    @unittest.skipUnless(hasattr(os, 'getgroups') and set(os.getgroups()) - {os.getegid()}, 'needs a second group')
+    @unittest.skipUnless(shutil.which('setfacl') and shutil.which('getfacl'), 'needs setfacl and getfacl')
+    def test_a_settings_write_refused_the_group_and_its_acl_is_owner_only(self):
+        self.claude.mkdir()
+        path, group = self.claude / 'settings.json', min(set(os.getgroups()) - {os.getegid()})
+        before, after = json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        os.chown(path, -1, group)
+        os.chmod(path, 0o644)
+        if subprocess.run(['setfacl', '-m', 'u:root:-', str(path)], capture_output=True).returncode:
+            self.skipTest('the test filesystem takes no POSIX ACL')
+        refused = mock.Mock(side_effect=PermissionError(1, 'not permitted'))
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install.os, 'chown', refused), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual(path.read_text(), after)
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            mode = stat.S_IMODE((self.claude / name).stat().st_mode)
+            self.assertEqual(mode, 0o600, f'{name}: other reads past the ACL')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX modes')
+    def test_an_access_acl_refused_leaves_the_settings_owner_only(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        os.chmod(path, 0o644)
+        refused = mock.Mock(side_effect=PermissionError(1, 'not permitted'))
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install.os, 'listxattr', return_value=[install.ACCESS_ACL], create=True), \
+                mock.patch.object(install.os, 'getxattr', return_value=b'x', create=True), \
+                mock.patch.object(install.os, 'setxattr', refused, create=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual(path.read_text(), after)
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            self.assertEqual(stat.S_IMODE((self.claude / name).stat().st_mode), 0o600, name)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX modes')
+    def test_an_inherited_acl_that_stays_costs_the_settings_their_group_bits(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        os.chmod(path, 0o640)
+
+        def listed(name):  # the settings carry no ACL; the siblings written beside them inherit one
+            return [] if Path(name) == path else [install.ACCESS_ACL]
+        refused = mock.Mock(side_effect=PermissionError(1, 'not permitted'))
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'xattr_names', listed), \
+                mock.patch.object(install.os, 'listxattr', create=True), \
+                mock.patch.object(install.os, 'removexattr', refused, create=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual(path.read_text(), after)
+        self.assertEqual(refused.call_count, 2, 'the backup\'s and the sibling\'s inherited ACL')
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            mode = stat.S_IMODE((self.claude / name).stat().st_mode)
+            self.assertEqual(mode, 0o600, f'{name}: the mask grants nothing')
+
+    def test_the_settings_access_is_copied_before_any_text_is_written(self):
+        self.claude.mkdir()
+        path, sizes, real = self.claude / 'settings.json', [], install.copy_access
+        before, after = json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+
+        def copy_access(src, dst):  # a reader the copied access excludes must find nothing yet
+            sizes.append(os.stat(dst).st_size)
+            real(src, dst)
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'copy_access', copy_access), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), sizes), (after, [0, 0]), 'the backup and the sibling, both empty')
+
+    def test_a_backup_whose_access_copy_failed_is_not_left_behind(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        backup, real = self.claude / 'settings.json.before-agentrc', install.copy_access
+        path.write_text(before)
+
+        def copy_access(src, dst):
+            if Path(dst) == backup:
+                os.chmod(dst, stat.S_IREAD)  # as copy_access leaves a read-only settings file's copy on Windows
+                raise OSError('access refused')
+            real(src, dst)
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'copy_access', copy_access), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(OSError, 'access refused'):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), sorted(p.name for p in self.claude.iterdir())), (before, ['settings.json']))
+        with mock.patch.object(Path, 'home', return_value=self.home), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), backup.read_text()), (after, before))
+
+    def test_on_windows_the_backup_and_the_sibling_are_born_with_the_settings_dacl(self):
+        self.claude.mkdir()
+        path, created = self.claude / 'settings.json', []
+        before, after = json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+
+        def create(name, like=None):  # windows.create stood in for: its DACL is CreateFileW's, tested beside it
+            created.append((name.name if name.name.endswith('agentrc') else name.name[:9], like))
+            return os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        with mock.patch.object(Path, 'home', return_value=self.home), mock.patch.object(install.os, 'name', 'nt'), \
+                mock.patch.object(install.windows, 'create', create), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+            install.write_owned(['Bash(rm:*)'])
+        self.assertEqual(path.read_text(), after)
+        self.assertEqual(created, [('settings.json.before-agentrc', path), ('.agentrc-', path),
+                                   ('.agentrc-', None)], 'a first ownership record has no DACL to take')
+
+    def test_a_sibling_already_in_the_settings_mode_is_not_chmodded(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        os.chmod(path, 0o600)
+        refused = mock.Mock(side_effect=PermissionError(13, 'the DACL denies FILE_WRITE_ATTRIBUTES'))
+        with mock.patch.object(Path, 'home', return_value=self.home), mock.patch.object(install.os, 'chmod', refused), \
+                contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), refused.call_count), (after, 0))
 
     @unittest.skipUnless(os.name == 'nt', 'icacls and a DACL are Windows\'')
     def test_a_settings_write_keeps_a_protected_dacl(self):

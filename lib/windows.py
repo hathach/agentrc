@@ -1,7 +1,7 @@
 """Windows runtime helpers the skills, hooks and statusline share: a program lookup that never takes the working
 directory, Git Bash found that way, Windows PowerShell from System32, a bounded process-tree kill, process liveness, a file step, os.replace among them,
-retried while another process holds the file open, a file's DACL copied onto another, and the drive that mounts a
-volume.
+retried while another process holds the file open, a new file only this process opens, born with another's DACL,
+and the drive that mounts a volume.
 
 A script reaches it through its resolved path, as chief_guard.py reaches shadows.py:
 `sys.path.insert(0, str(Path(__file__).resolve().parents[N] / 'lib'))`, then `import windows`.
@@ -139,43 +139,51 @@ def replace(src, dst, tries=50):
     return retry(lambda: os.replace(src, dst), tries)
 
 
-def copy_dacl(src, dst):
-    """src's DACL onto dst by Get/SetNamedSecurityInfoW, protected from inheritance when src's is; a file os.replace
-    moves keeps its own descriptor, so a sibling replacing src would otherwise publish the DACL its directory gives it.
-    A src with no DACL (a NULL one, or a volume without ACLs) leaves dst as it is; a failure raises OSError. Windows
-    only."""
+def create(path, like=None):
+    """A new file at path, open for reading and writing by this process alone (share mode 0), as a CRT descriptor;
+    with like, it carries like's DACL from its creation (CreateFileW's security attributes), protected from the
+    directory's inheritance when like's is, as that descriptor's control says. Windows checks access only at open, so a
+    reader the directory admits but like's DACL denies could otherwise open it first and keep reading. A like with no
+    DACL (a NULL one, or a volume without ACLs) leaves path the DACL its directory gives; a failure raises OSError.
+    Windows only."""
     import ctypes
+    import msvcrt
     from ctypes import wintypes
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [('nLength', wintypes.DWORD), ('lpSecurityDescriptor', ctypes.c_void_p),
+                    ('bInheritHandle', wintypes.BOOL)]
     advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
     out = ctypes.POINTER(ctypes.c_void_p)
     advapi32.GetNamedSecurityInfoW.argtypes = (wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, out, out, out, out, out)
     advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
-    advapi32.GetSecurityDescriptorControl.argtypes = (ctypes.c_void_p, ctypes.POINTER(wintypes.WORD),
-                                                      ctypes.POINTER(wintypes.DWORD))
-    advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
-    advapi32.SetNamedSecurityInfoW.argtypes = (wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
-                                               ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
-    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                     ctypes.POINTER(SecurityAttributes), wintypes.DWORD, wintypes.DWORD,
+                                     wintypes.HANDLE)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
     kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
     kernel32.LocalFree.restype = ctypes.c_void_p
-    file_object, dacl_information = 1, 0x4   # SE_FILE_OBJECT, DACL_SECURITY_INFORMATION
-    dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
-    error = advapi32.GetNamedSecurityInfoW(str(src), file_object, dacl_information, None, None, ctypes.byref(dacl),
-                                           None, ctypes.byref(descriptor))
-    if error:
-        raise ctypes.WinError(error)
-    try:
-        if not dacl.value:
-            return
-        control, revision = wintypes.WORD(), wintypes.DWORD()
-        if not advapi32.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        # SE_DACL_PROTECTED: PROTECTED_DACL_SECURITY_INFORMATION, else UNPROTECTED_, taking the directory's inheritance
-        protection = 0x80000000 if control.value & 0x1000 else 0x20000000
-        error = advapi32.SetNamedSecurityInfoW(str(dst), file_object, dacl_information | protection, None, None, dacl,
-                                               None)
+    dacl, descriptor, attributes = ctypes.c_void_p(), ctypes.c_void_p(), None
+    if like is not None:
+        error = advapi32.GetNamedSecurityInfoW(str(like), 1, 0x4, None, None, ctypes.byref(dacl), None,
+                                               ctypes.byref(descriptor))   # SE_FILE_OBJECT, DACL_SECURITY_INFORMATION
         if error:
             raise ctypes.WinError(error)
+    try:
+        if dacl.value:
+            attributes = ctypes.pointer(SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False))
+        # GENERIC_READ | GENERIC_WRITE, no sharing, CREATE_NEW, FILE_ATTRIBUTE_NORMAL
+        handle = kernel32.CreateFileW(str(path), 0xC0000000, 0, attributes, 1, 0x80, None)
+        if handle in (None, wintypes.HANDLE(-1).value):   # INVALID_HANDLE_VALUE
+            raise ctypes.WinError(ctypes.get_last_error())
     finally:
-        kernel32.LocalFree(descriptor)
+        if descriptor.value:
+            kernel32.LocalFree(descriptor)
+    try:
+        return msvcrt.open_osfhandle(handle, 0)
+    except BaseException:
+        kernel32.CloseHandle(handle)
+        raise

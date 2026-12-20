@@ -1,5 +1,6 @@
 """Tests for lib/windows.py: the PATH-only program lookup, Git Bash, the bounded tree kill, liveness, the retry and
-the replace.
+the replace, the
+exclusive create.
 The Windows branches run here with os.name and the system calls stood in for; the real ones run on Windows CI."""
 import os
 import subprocess
@@ -335,6 +336,105 @@ class ReplaceTest(unittest.TestCase):
         with open(self.dst, 'rb'), self.assertRaises(PermissionError):
             windows.replace(self.src, self.dst, tries=3)
         self.assertEqual((self.dst.read_text(), self.src.read_text()), ('old', 'new'))
+
+
+class CreateTest(unittest.TestCase):
+    """windows.create with advapi32, kernel32 and msvcrt stood in for: the file is born exclusive, with like's DACL."""
+    DESCRIPTOR, HANDLE = 0x99, 0x44
+
+    def create(self, like, dacl=0x50, error=0, handle=HANDLE, last_error=80, wrap=None):
+        import ctypes
+        advapi32, kernel32, msvcrt = mock.Mock(), mock.Mock(), mock.Mock()
+
+        def security(name, kind, info, owner, group, dacl_out, sacl, descriptor_out):
+            dacl_out._obj.value, descriptor_out._obj.value = dacl, self.DESCRIPTOR
+            return error
+        advapi32.GetNamedSecurityInfoW.side_effect = security
+        kernel32.CreateFileW.return_value = handle
+        msvcrt.open_osfhandle.side_effect = wrap or (lambda h, flags: 7)
+        self.advapi32, self.kernel32, self.msvcrt = advapi32, kernel32, msvcrt
+        with mock.patch.object(ctypes, 'WinDLL', lambda name, **_: {'advapi32': advapi32, 'kernel32': kernel32}[name],
+                               create=True), \
+                mock.patch.object(ctypes, 'WinError', lambda code=None: OSError(code, 'windows'), create=True), \
+                mock.patch.object(ctypes, 'get_last_error', return_value=last_error, create=True), \
+                mock.patch.dict(sys.modules, {'msvcrt': msvcrt}):
+            return windows.create('C:\\new', like)
+
+    def created(self):
+        """CreateFileW's arguments, its security attributes as their fields (None for none)."""
+        name, access, share, attributes, disposition, flags, template = self.kernel32.CreateFileW.call_args.args
+        if attributes is not None:
+            a = attributes.contents
+            attributes = (a.nLength, a.lpSecurityDescriptor, a.bInheritHandle)
+        return name, access, share, attributes, disposition, flags, template
+
+    def freed(self):
+        return [c.args[0].value for c in self.kernel32.LocalFree.call_args_list]
+
+    def test_a_like_with_a_dacl_gives_it_to_the_file_at_its_creation(self):
+        import ctypes
+        self.assertEqual(self.create('C:\\settings.json'), 7)
+        self.assertEqual(self.advapi32.GetNamedSecurityInfoW.call_args.args[:3], ('C:\\settings.json', 1, 0x4))
+        name, access, share, attributes, disposition, flags, template = self.created()
+        self.assertEqual((name, access, disposition, flags, template), ('C:\\new', 0xC0000000, 1, 0x80, None))
+        self.assertEqual(share, 0, 'no other open may read it before its DACL holds')
+        self.assertEqual(attributes[1:], (self.DESCRIPTOR, False), "like's descriptor, a handle no child inherits")
+        self.assertGreater(attributes[0], 0)
+        self.assertEqual(self.msvcrt.open_osfhandle.call_args.args, (self.HANDLE, 0))
+        self.assertEqual(self.freed(), [self.DESCRIPTOR])
+        self.assertEqual(len(self.kernel32.CreateFileW.argtypes), 7)
+        self.assertIs(self.kernel32.CreateFileW.restype, ctypes.wintypes.HANDLE)
+
+    def test_a_like_with_no_dacl_leaves_the_directorys(self):
+        self.assertEqual(self.create('C:\\fat\\settings.json', dacl=0), 7)
+        self.assertEqual(self.created()[2:4], (0, None))
+        self.assertEqual(self.freed(), [self.DESCRIPTOR])
+
+    def test_without_a_like_the_file_is_still_exclusive(self):
+        self.assertEqual(self.create(None), 7)
+        self.advapi32.GetNamedSecurityInfoW.assert_not_called()
+        self.assertEqual(self.created()[2:4], (0, None))
+        self.assertEqual(self.freed(), [])
+
+    def test_a_dacl_that_cannot_be_read_creates_nothing(self):
+        with self.assertRaises(OSError) as raised:
+            self.create('C:\\settings.json', error=5)
+        self.assertEqual(raised.exception.errno, 5)
+        self.kernel32.CreateFileW.assert_not_called()
+
+    def test_a_refused_creation_raises_and_frees_the_descriptor(self):
+        import ctypes.wintypes
+        with self.assertRaises(OSError) as raised:
+            self.create('C:\\settings.json', handle=ctypes.wintypes.HANDLE(-1).value)   # INVALID_HANDLE_VALUE
+        self.assertEqual(raised.exception.errno, 80)   # ERROR_FILE_EXISTS
+        self.assertEqual(self.freed(), [self.DESCRIPTOR])
+        self.msvcrt.open_osfhandle.assert_not_called()
+
+    def test_a_handle_the_crt_cannot_wrap_is_closed(self):
+        def refused(handle, flags):
+            raise OSError(24, 'too many open files')
+        with self.assertRaises(OSError):
+            self.create('C:\\settings.json', wrap=refused)
+        self.kernel32.CloseHandle.assert_called_once_with(self.HANDLE)
+
+    @unittest.skipUnless(NT, 'CreateFileW, icacls and share modes are Windows\'')
+    def test_windows_creates_the_file_exclusive_with_likes_protected_dacl(self):
+        base = tmpdir(self)
+        like, new = base / 'settings.json', base / 'new'
+        like.write_text('{}')
+        subprocess.run(['icacls', str(like), '/inheritance:r', '/grant:r', f'{os.environ["USERNAME"]}:(F)'],
+                       capture_output=True, check=True)
+
+        def dacl(name):  # icacls: the name, then its ACEs one per line, a blank line and a summary
+            listed = subprocess.run(['icacls', str(name)], capture_output=True, text=True, check=True).stdout
+            return [ace.strip() for ace in listed.replace(str(name), '', 1).split('\n\n')[0].splitlines()]
+        with os.fdopen(windows.create(new, like), 'w', encoding='utf-8') as out:
+            with self.assertRaises(PermissionError):   # ERROR_SHARING_VIOLATION
+                open(new, 'rb').close()
+            out.write('text')
+        self.assertEqual((dacl(new), new.read_text()), (dacl(like), 'text'))
+        with self.assertRaises(FileExistsError):
+            windows.create(new)
 
 
 if __name__ == '__main__':
