@@ -435,7 +435,11 @@ def review_policy(base):
     mode, _, obj = entry.partition('\t')[0].split()
     if mode not in REGULAR:
         raise Unusable(f'{where} is not a regular file (git mode {mode}): make it one on the base branch')
-    return {'source': f'{base}:{REVIEW_FILE}', **parse_review(git('cat-file', 'blob', obj), where)}
+    try:
+        text = git('cat-file', 'blob', obj)
+    except Unusable as e:
+        raise Unusable(f'{where}: {e}') from None
+    return {'source': f'{base}:{REVIEW_FILE}', **parse_review(text, where)}
 
 
 def beside(top):

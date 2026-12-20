@@ -816,6 +816,13 @@ class ReviewPolicy(Case):
         with self.assertRaisesRegex(facts.Unusable, 'git ls-tree -z 0{40} -- REVIEW.md: '):
             prepare.review_policy('0' * 40)
         sh(self.work, 'git', 'rm', '--quiet', '-r', 'REVIEW.md')
+        (self.work / 'REVIEW.md').write_bytes(b'## Dimensions\n- \xff\n')
+        sh(self.work, 'git', 'add', 'REVIEW.md')
+        sh(self.work, 'git', 'commit', '--quiet', '-m', 'not UTF-8')
+        binary = sh(self.work, 'git', 'rev-parse', 'HEAD')
+        with self.assertRaisesRegex(facts.Unusable, rf'^REVIEW\.md at base commit {binary}: .*not UTF-8'):
+            prepare.review_policy(binary)
+        sh(self.work, 'git', 'rm', '--quiet', 'REVIEW.md')
         sh(self.work, 'git', 'commit', '--quiet', '-m', 'none')
         self.assertIsNone(prepare.review_policy(sh(self.work, 'git', 'rev-parse', 'HEAD')))
 
