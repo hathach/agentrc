@@ -56,7 +56,8 @@ every session's instructions:
   interactive Claude Code session on a checkout in a new hc terminal
   (below).
 - `--claude-md`: `instructions/user.md` as `~/.claude/CLAUDE.md`, and
-  `~/.codex/AGENTS.md` to it.
+  `~/.codex/AGENTS.md` to it, with the attribution guard (below) that
+  enforces its authorship rule, registered as a skill's hook is.
 - `--statusline`: the `statusline/` files into `~/.claude`, and `statusLine`
   in `~/.claude/settings.json`; `install` refuses if another one is set. The
   command names `$HOME/.claude`, so another `CLAUDE_CONFIG_DIR` can reuse it.
@@ -97,9 +98,9 @@ those:
   session. A Codex coworker needs no `CLAUDE.local.md`: `cowork` sends it its rules.
 - Since the exclude block is shared, a project's own untracked file at the path of our link in another worktree is
   hidden from `git status` too.
-- `--skip-clashes` also takes out a skipped skill's hook link and registration left by an earlier install; when every
-  selected entry is skipped, `install` changes nothing. A directory left with only `__pycache__` from a skill the
-  project has since moved out is named as such; delete it.
+- `--skip-clashes` also takes out a skipped skill's or `CLAUDE.local.md`'s hook link and registration left by an
+  earlier install; when every selected entry is skipped, `install` changes nothing. A directory left with only
+  `__pycache__` from a skill the project has since moved out is named as such; delete it.
 - A user-wide install on the same host is not supported beside a project
   install: the hooks are registered twice and race, and the `headless-chief`
   shadow check misjudges links into a different checkout. A project install
@@ -299,6 +300,25 @@ jq --arg c "$d/hooks/credit-guard/credit_guard.py" --slurpfile h ~/code/agentrc/
   '.hooks = reduce ($h[0] | to_entries[]) as $e (.hooks // {} | with_entries(.value |= map(if .hooks then
       .hooks |= map(select((.command // "") | contains("credit_guard.py") | not)) | select(.hooks != []) else . end));
     .[$e.key] += [$e.value[] | .hooks |= map(.command = "\($c) --timeout \(.timeout)")])' \
+  $d/settings.json > $d/settings.json.new && chmod --reference=$d/settings.json $d/settings.json.new &&
+mv $d/settings.json.new $d/settings.json
+```
+
+## Attribution guard
+
+`hooks/attribution-guard` denies a Bash `git commit`, or `gh pr|issue create|edit|comment|review`, whose message or body
+ends in AI-agent attribution: an agent co-author, a session trailer or link, a generated-by line (`lib/attribution.py`
+has the rule). `install.py --claude-md` links and registers it with the instructions whose rule it enforces. A mistake
+guard: it judges only literal text it can read; the scripted publishers refuse attribution on their own, and Codex's
+direct commands are not covered.
+
+For a further config dir (`~/.claude-ada` here; the recipe replaces an earlier registration):
+
+```sh
+d=~/.claude-ada; mkdir -p $d/hooks && ln -sfn ~/code/agentrc/hooks/attribution-guard $d/hooks/attribution-guard &&
+jq --arg c "$d/hooks/attribution-guard/attribution_guard.py" --slurpfile h ~/code/agentrc/hooks/attribution-guard/hooks.json \
+  '.hooks.PreToolUse = [(.hooks.PreToolUse // [])[] | .hooks |= map(select((.command // "") | contains("attribution_guard.py") | not))
+    | select(.hooks != [])] + [$h[0].PreToolUse[] | .hooks |= map(.command = $c)]' \
   $d/settings.json > $d/settings.json.new && chmod --reference=$d/settings.json $d/settings.json.new &&
 mv $d/settings.json.new $d/settings.json
 ```
