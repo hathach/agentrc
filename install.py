@@ -318,7 +318,17 @@ def write_owned(owned):
     path = settings().with_name(OWNED)
     if owned:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(owned, indent=2) + '\n', encoding='utf-8')
+        # a sibling replaced whole: a write cut short must not leave a record read_owned() refuses
+        fd, tmp = tempfile.mkstemp(prefix='.agentrc-', dir=path.parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                out.write(json.dumps(owned, indent=2) + '\n')
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            os.unlink(tmp)
+            raise
         print(f'updated {path}')
     elif path.exists():
         path.unlink()

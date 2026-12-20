@@ -466,6 +466,23 @@ class InstallTest(unittest.TestCase):
         self.ok('remove', '--permissions')
         self.assertEqual(self.settings(), {})
 
+    def test_a_record_write_cut_short_keeps_the_previous_record(self):
+        self.claude.mkdir()
+        record, before = self.claude / install.OWNED, json.dumps(['Bash(old *)'])
+        record.write_text(before)
+        real_fdopen = os.fdopen
+
+        def cut_short(fd, *args, **kwargs):
+            with real_fdopen(fd, *args, **kwargs) as out:
+                out.write('[\n ')
+                raise OSError('disk full')
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install.os, 'fdopen', side_effect=cut_short), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            install.write_owned(['Bash(new *)'])
+        self.assertEqual(record.read_text(), before)
+        self.assertEqual(sorted(path.name for path in self.claude.iterdir()), [install.OWNED], 'no sibling left')
+
     # --- refusals ---------------------------------------------------------------
 
     def test_refuses_before_touching_anything(self):
