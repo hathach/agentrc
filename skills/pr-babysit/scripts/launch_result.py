@@ -100,7 +100,8 @@ ENDED = {'pr-merged': 'the PR is merged; nothing to continue', 'pr-closed': 'the
 # Stops another launch on the same state repeats: what must change first (chief's rule against relaunching on an unchanged blocker).
 STALLED = {
     'ci-red-rig-side': 'CI is red only from rig-side failures: relaunch once they are repaired and re-run, or the user accepts them; '
-                       "on a rig the session's account does not own they are skipped, never repaired (hil skill, Rig owners)",
+                       'on a rig another account owns they are skipped and reported for its owner, never repaired or asked about, '
+                       "and stay red unless an acceptedFailures entry the user gives unasked accepts them (hil skill, Rig owners)",
     'ci-red-sonar-gate': "the SonarCloud gate fails: relaunch only when markSonar has an answered issue to mark or the gate changed; "
                          "otherwise it is the user's to resolve or accept",
     'ci-red-greptile-gate': "Greptile's confidence check fails: a score below the repository's threshold needs a new Greptile review "
