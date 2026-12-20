@@ -12,12 +12,8 @@ User-wide rules are in `instructions/user.md`; edit them there, and keep
   uncommitted edits; if a check fails, or no such copy works, report that
   review as pending.
 - Build contract: `BUILD.md`. Verify every change with its command.
-- `pr-review` dimensions for this repo (no firmware, so no hardware
-  conformance): `correctness: logic, error and edge paths, state machines,
-  resource lifetime`; `concurrency: interrupt and thread safety, shared state,
-  ordering, reentrancy`; `API, compatibility and conventions: public API and
-  configuration, backward compatibility, tests and docs kept in step, the
-  repository's own conventions`.
+- `pr-review` policy for this repo: `REVIEW.md`, read from the PR's base
+  branch.
 - `pr-babysit` args for this repo:
   `{"pr": <num>, "reviewers": ["coderabbit", "copilot", "greptile"],
   "autoRun": ["coderabbit", "greptile"], "coderabbitTrigger": true,
