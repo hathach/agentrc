@@ -138,11 +138,11 @@ def git_globals(args):
 
 def commit_parts(args):
     """[('m' message | 'f' file | 'h' help, raw value)] of git commit's arguments, each valued option's value consumed
-    with it."""
+    with it; parsing stops at help."""
     parts, i = [], 0
     while i < len(args) and args[i] != '--':
         if args[i] in HELP:
-            parts.append(('h', args[i]))
+            return parts + [('h', args[i])]
         name, eq, v = args[i].partition('=')
         short = COMMIT_SHORT.fullmatch(args[i])
         if short or name in COMMIT_LONG:
@@ -158,14 +158,13 @@ def commit_parts(args):
 
 def gh_parts(args, flags):
     """[('m' body | 'f' file | 'h' help, raw value)] of a gh command's arguments, each option's value consumed with it:
-    the word after any option not known to be a flag may be that option's value, so it is never read as a body option."""
+    the word after any option not known to be a flag may be that option's value, so it is never read as a body option;
+    parsing stops at help."""
     parts, i = [], 0
     while i < len(args):
         a = args[i]
         if a in HELP:
-            parts.append(('h', a))
-            i += 1
-            continue
+            return parts + [('h', a)]
         name, eq, v = a.partition('=')
         long = a.startswith('--')
         kind = GH_BODY.get(name if long else a[:2])
