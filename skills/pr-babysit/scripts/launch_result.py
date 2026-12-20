@@ -99,7 +99,8 @@ GREPTILE_RETRY = ('Greptile has not reviewed the head: its request failed on a r
 ENDED = {'pr-merged': 'the PR is merged; nothing to continue', 'pr-closed': 'the PR is closed; nothing to continue'}
 # Stops another launch on the same state repeats: what must change first (chief's rule against relaunching on an unchanged blocker).
 STALLED = {
-    'ci-red-rig-side': 'CI is red only from rig-side failures: relaunch once they are repaired and re-run, or the user accepts them',
+    'ci-red-rig-side': 'CI is red only from rig-side failures: relaunch once they are repaired and re-run, or the user accepts them; '
+                       "on a rig the session's account does not own they are skipped, never repaired (hil skill, Rig owners)",
     'ci-red-sonar-gate': "the SonarCloud gate fails: relaunch only when markSonar has an answered issue to mark or the gate changed; "
                          "otherwise it is the user's to resolve or accept",
     'ci-red-greptile-gate': "Greptile's confidence check fails: a score below the repository's threshold needs a new Greptile review "

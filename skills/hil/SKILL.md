@@ -32,6 +32,29 @@ A requested operation the contract does not cover is not performed: return the
 blocker. Never compose a lock, flash or run command the contract does not give,
 and never pick a rig or host other than its Hosts/rosters gives.
 
+## Rig owners
+
+A farm rig is one person's, and only that person debugs or recovers it:
+
+| Rig | Owner (GitHub login) | Host file |
+|---|---|---|
+| ci.lan, the `ci` farm | hathach | `../hil-farm-setup/hosts/ci.toml` |
+| tusb (ssh alias `hifiphile`), the `hfp` farm | HiFiPhile | `../hil-farm-setup/hosts/hfp.toml` |
+
+A session acts for the account `gh api user --jq .login` names. On a rig that
+account owns, this page applies as written. On a rig another account owns, the
+session operates nothing, whatever task scope or a contract's remote mode says:
+no hold, run, remote run, farm check or recovery, and no clearing of a held
+runner. CI still runs HIL there. A blocker that rig raises for the session's
+work is skipped: a runner refusing the job because the farm is held, a
+rig-side cell, or a cell only a run on that rig could place. It is reported as
+skipped, for the owner to act on, naming the rig, the run and the cell or job,
+and is never a repair, a hardware-scope request or a question to the session's
+user. Skipping accepts nothing: a gate that needs the red check accepted still
+needs its human's word. The only action left on that rig is a CI re-run, where
+the caller's rules already allow one. A rig not in this table has no owner
+rule; its contract decides.
+
 ## Board locks
 
 One kernel flock per board, `/tmp/tinyusb-hil-locks/<lock>.lock`, shared by
