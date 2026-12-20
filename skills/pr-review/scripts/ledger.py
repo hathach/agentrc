@@ -500,10 +500,13 @@ def anchor(draft, merge_base, head):
             inline.append(c)
         else:
             moved.append({**c, 'renderedLine': f"- `{c['path']}:{c['line']}` {c['body'].split(chr(10))[0]}"})
-    body = draft['body']
-    if moved:
-        body = '\n\n'.join(x for x in (body, 'Not in an inline comment:\n' + '\n'.join(c['renderedLine'] for c in moved)) if x)
+    body = '\n\n'.join(x for x in (draft['body'], moved_section(moved)) if x) if moved else draft['body']
     return {**draft, 'body': body, 'comments': inline, 'moved': moved}
+
+
+def moved_section(moved):
+    """The body's list of the comments anchor() moved into it, '' for none."""
+    return 'Not in an inline comment:\n' + '\n'.join(c['renderedLine'] for c in moved) if moved else ''
 
 
 def number(led, result):

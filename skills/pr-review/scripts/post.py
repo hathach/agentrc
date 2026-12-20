@@ -96,6 +96,10 @@ A POST GitHub itself refused (its rate limit or Validation Failed, on a 403, 422
 failed, and a later run may POST it again; one that does read back is recovered. Any other error stays sent. stdout ends with
 one JSON line; exit 0 when drafted, posted, declined (by the human, as above), synced or repaired (--fixed: every row noted and resolved), 1 when failed, partial, uncertain or handed over,
 2 with {"error": ...} when nothing was attempted.
+
+No text that carries AI-agent attribution or a session link in its footer (lib/attribution.py) is sent: a review
+summary, moved or inline comment refuses the review before its POST (exit 2), each judged as written, an answer is
+skipped with the line as its error, and a fix note refuses the --fixed file.
 """
 
 import json
@@ -105,7 +109,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ledger import (DRAFTS, ONLINE, OPEN, SETTLED, UNSETTLED, add_answers, answer_root, answered_ids, answers_of, claim,  # noqa: E402
-                    holder, last, live_digest, mark_hold, note_hold, read_digest, open_answers, owner_of, publications, published_at,
+                    holder, last, live_digest, mark_hold, moved_section, note_hold, read_digest, open_answers, owner_of, publications, published_at,
                     next_seq, pushback, reached, receipted, repair_hold, repairs, resolve_marks, resolves_left, stale, submitted_last,
                     thread_roots, digest as ledger_digest, ledger_path, load, locked, repo_of, store)
 
@@ -113,6 +117,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'pr-babysit' / 'scr
 from facts import FULL_SHA, Parser, Unusable, attempt  # noqa: E402
 from harvest import digest, gh_json, pages  # noqa: E402
 from threads import record, snapshot, threads  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
+import attribution  # noqa: E402
 
 STATE = {'APPROVE': 'APPROVED', 'REQUEST_CHANGES': 'CHANGES_REQUESTED', 'COMMENT': 'COMMENTED', None: 'PENDING'}
 EVENT = {v: k for k, v in STATE.items()}
@@ -121,6 +127,16 @@ ADD_REPLY = ('mutation($r:ID!,$t:ID!,$b:String!){addPullRequestReviewThreadReply
 RESOLVE = 'mutation($t:ID!){resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}'
 THREAD = ('query($t:ID!){node(id:$t){...on PullRequestReviewThread{isResolved comments(first:100){nodes{databaseId body}}'
           'pullRequest{headRefOid state}}}}')
+
+
+def draft_refusal(draft):
+    """Why the draft may not go out: its summary, a comment moved into the body or an inline comment carrying
+    attribution (lib/attribution.py), each judged as written, before the moved ones followed the summary."""
+    moved = draft.get('moved', [])
+    summary = draft['body'].removesuffix(moved_section(moved)).removesuffix('\n\n')
+    texts = [('the review body', summary)] + [(f"the comment on {c['path']}:{c['line']}", c['body'])
+                                               for c in moved + draft['comments']]
+    return next(filter(None, (attribution.refusal(what, text) for what, text in texts)), None)
 
 
 def marker(review):
@@ -202,6 +218,9 @@ def post_review(repo, pr, review, login, recover_only, persist):
                 'error': 'an earlier POST was sent unverified and no review carries its marker yet; reconcile by hand'}
     if others:
         raise Unusable(f"your pending review {others[0]['id']} is open on the PR: submit or delete it on GitHub first")
+    why = draft_refusal(review['draft'])
+    if why:
+        raise Unusable(why)
     payload = {'commit_id': review['head'], 'body': body_of(review),
                'comments': [{'path': c['path'], 'line': c['line'], 'side': 'RIGHT', 'body': c['body']}
                             for c in review['draft']['comments']]}
@@ -341,6 +360,8 @@ def stage(repo, pr, led, review, login, persist):
             e.update(state='skipped', error='the thread changed since it was judged; review again')
         elif d and d['answer']['digest'] != e['digest']:
             e.update(state='skipped', error='the stored answer no longer matches its digest')
+        elif why := attribution.refusal('the answer', r['body']):
+            e.update(state='skipped', error=why)
         else:
             # Stored before sending, so a run that dies mid-send looks for it, never adds it again.
             e.update(state='sent', error='sent; not confirmed')
@@ -765,7 +786,7 @@ def read_manifest(path, head):
                'it names no claimDigest' if not r.get('claimDigest') else
                'its note is not one nonempty line' if not isinstance(note, str) or not note.strip() or '\n' in note.strip() else
                f"its evidence {r.get('evidence')!r} is not a file" if not isinstance(r.get('evidence'), str) or not Path(r['evidence']).is_file()
-               else None)
+               else None) or attribution.refusal('its note', note)
         if why:
             raise Unusable(f"{r['id']}: {why}")
     return m

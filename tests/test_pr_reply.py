@@ -503,6 +503,27 @@ class ReplyTest(ReplyCase):
         self.assertEqual(self.gh.mutations, [])
         self.assertEqual([a for a in self.gh.calls if a[0] == 'api' and a[2] != 'GET'], [])
 
+    def test_a_body_carrying_attribution_is_not_posted_and_a_clean_one_is(self):
+        self.gh.review_comment(10)
+        self.gh.review_comment(11)
+        bad = 'not so: see line 3\n\nhttps://claude.ai/code/session_01ABC\n'
+        rc, receipts = self.run_script([{'commentId': 10, 'body': bad}, {'commentId': 11, 'body': 'not so: see line 3'}])
+        self.assertEqual(rc, 1)
+        self.assertEqual((receipts[0]['sent'], receipts[0]['verified']), (False, False))
+        self.assertIn("body carries 'https://claude.ai/code/session_01ABC'", receipts[0]['error'])
+        self.assertIn('the user is the sole author', receipts[0]['error'])
+        self.assertEqual((receipts[1]['verified'], receipts[1]['error']), (True, None))
+        self.assertEqual(self.gh.mutations, [('post-reply', 11, 'not so: see line 3'), ('resolve', 'T11')])
+
+    def test_an_edit_carrying_attribution_is_refused(self):
+        self.gh.review_comment(10, 'two points')
+        self.gh.review_comment(55, 'deliberately', ME, thread='T10', parent=10)
+        rc, receipts = self.edit({'commentId': 10, 'replyId': 55, 'body': 'precisely\n\nClaude-Session: abc',
+                                  'bodyDigest': reply.fnv1a('deliberately'), 'originalDigest': reply.comment_digest.sha12('two points')})
+        self.assertEqual((rc, receipts[0]['sent']), (1, False))
+        self.assertIn("body carries 'Claude-Session: abc'", receipts[0]['error'])
+        self.assertEqual(self.gh.mutations, [])
+
     def test_matching_digest_is_echoed_in_the_receipt(self):
         self.gh.review_comment(10)
         d = reply.fnv1a('right')
