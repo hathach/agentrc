@@ -42,9 +42,8 @@ mechanics, each with its usage at the top. This page is what to decide around th
   outside this procedure first. It leaves the new unit disabled, including after registration, until its hardware
   proof. A failed addition keeps the installed host file, so retry the same command.
 - A runner held by `job_hook.py` stays held while a failed job's processes are left; clear it by the README's steps,
-  not by restarting the unit. On a rig the hil skill's Rig owners lists ([../hil/SKILL.md](../hil/SKILL.md)), only a
-  session whose `gh api user --jq .login` succeeds and names that rig's owner investigates or clears the hold; any
-  other session leaves it alone and reports it for the owner.
+  not by restarting the unit. The rule above that a listed rig is its owner's, its login check and its report for the
+  owner included, also covers investigating or clearing the hold.
 - `job_hook.py`'s `/tmp sweep skipped: <why>` is not a hold: the job ran. The sweep runs again only at a later job's
   start, once the named record is readable again or the named cause is fixed. An entry it kept is cleanup evidence,
   cleared only by the owning project's recovery, never by hand.
