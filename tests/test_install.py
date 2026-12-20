@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -552,6 +553,59 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(path.read_text(), before)
         left = sorted(p.name for p in self.claude.iterdir())
         self.assertEqual(left, ['settings.json', 'settings.json.before-agentrc'], 'no sibling left but the backup')
+
+    def held_open(self, fails):
+        """install.windows' os as Windows has it, os.replace refused while settings.json is held open for fails
+        calls, and the replace calls it saw."""
+        calls, real = [], os.replace
+
+        def replace(src, dst):
+            calls.append(dst)
+            if len(calls) <= fails:
+                raise PermissionError(13, 'held open', str(dst))
+            return real(src, dst)
+        return mock.patch.object(install.windows, 'os', types.SimpleNamespace(name='nt', replace=replace)), calls
+
+    def test_a_settings_write_retries_while_the_settings_are_held_open(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        held, calls = self.held_open(1)
+        with mock.patch.object(Path, 'home', return_value=self.home), held, \
+                mock.patch.object(install.windows.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), len(calls)), (after, 2))
+        left = sorted(p.name for p in self.claude.iterdir())
+        self.assertEqual(left, ['settings.json', 'settings.json.before-agentrc'], 'no sibling left but the backup')
+
+    def test_settings_held_open_past_the_retries_keep_the_previous_settings(self):
+        self.claude.mkdir()
+        path, before = self.claude / 'settings.json', json.dumps({'model': 'mine'})
+        path.write_text(before)
+        held, calls = self.held_open(50)
+        with mock.patch.object(Path, 'home', return_value=self.home), held, \
+                mock.patch.object(install.windows.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(PermissionError, 'held open'):
+            install.write_settings(before, '{"permissions": {}}\n')
+        self.assertEqual((path.read_text(), len(calls)), (before, 50))
+        left = sorted(p.name for p in self.claude.iterdir())
+        self.assertEqual(left, ['settings.json', 'settings.json.before-agentrc'], 'no sibling left but the backup')
+
+    @unittest.skipUnless(os.name == 'nt', 'only Windows refuses replacing a file another process holds open')
+    def test_a_settings_write_waits_out_a_reader_holding_them_open(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        reader = subprocess.Popen([sys.executable, '-c', 'import sys, time\nwith open(sys.argv[1]):\n'
+                                   '    print(flush=True)\n    time.sleep(0.2)', str(path)], stdout=subprocess.PIPE)
+        try:
+            reader.stdout.readline()
+            with mock.patch.object(Path, 'home', return_value=self.home), contextlib.redirect_stdout(io.StringIO()):
+                install.write_settings(before, after)
+        finally:
+            reader.stdout.close()
+            reader.wait(10)
+        self.assertEqual(path.read_text(), after)
 
     def test_a_linked_settings_file_keeps_its_link_and_mode(self):
         self.claude.mkdir()

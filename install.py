@@ -67,6 +67,8 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO / 'lib'))
+import windows  # noqa: E402
 KINDS = ('skill', 'agent', 'hook', 'workflow', 'bin')
 FLAGS = ('skill', 'agent', 'workflow', 'bin')  # hooks come with the skill of the same name
 STATUSLINE = {'type': 'command', 'command': 'bash "$HOME/.claude/statusline.sh"'}
@@ -318,7 +320,7 @@ def replace_text(path, text):
             os.fsync(out.fileno())
         if path.exists():
             os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
-        os.replace(tmp, path)
+        windows.replace(tmp, path)   # Windows: retried while another process holds the settings open
     except BaseException:
         os.unlink(tmp)
         raise
