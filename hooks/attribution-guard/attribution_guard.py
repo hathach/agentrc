@@ -145,7 +145,7 @@ def commit_parts(args):
             return parts + [('h', args[i])]
         name, eq, v = args[i].partition('=')
         short = COMMIT_SHORT.fullmatch(args[i])
-        long = [k for k in COMMIT_LONG if name.startswith('--') and k.startswith(name)]  # git takes a unique prefix
+        long = [k for k in COMMIT_LONG if k.startswith(name)] if name.startswith('--') else []  # git takes a unique prefix
         if short or len(long) == 1:
             kind, v = (short[1], short[2]) if short else (COMMIT_LONG[long[0]], v)
             if not (v or eq):
