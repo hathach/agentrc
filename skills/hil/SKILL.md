@@ -34,7 +34,8 @@ and never pick a rig or host other than its Hosts/rosters gives.
 
 ## Rig owners
 
-A farm rig is one person's, and only that person debugs or recovers it:
+A farm rig is one person's, and only that person operates it (a hold, run,
+remote run, farm check, debugging or recovery):
 
 | Rig | Owner (GitHub login) | Host file |
 |---|---|---|
