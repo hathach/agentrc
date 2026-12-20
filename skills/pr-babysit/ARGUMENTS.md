@@ -114,8 +114,8 @@ A key not listed here throws before anything runs.
 - `protected`: regex over repo-relative paths that adds to a baseline applied
   with or without it, the checks that gate the PR: everything under
   `.github/workflows/`; in any directory, since Claude Code and Codex read
-  nested ones too, `.claude` and its `.agents` alias (the bare name a tracked
-  symlink lists as, or anything under it), `CLAUDE.md`, `AGENTS.md` and
+  nested ones too, `.claude` and `.agents`, each as a bare name (a tracked
+  symlink) or anything under it, `CLAUDE.md`, `AGENTS.md` and
   `REVIEW.md`; and the top-level `.pre-commit-config.yaml`. A path in either
   is protected: kept out of every fix scope (a review fix needing one is
   withheld, a CI fix's guess at one dropped) and never committed or
