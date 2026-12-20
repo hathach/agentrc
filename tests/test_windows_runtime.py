@@ -410,12 +410,25 @@ class CreateTest(unittest.TestCase):
         self.assertEqual(self.freed(), [self.DESCRIPTOR])
         self.msvcrt.open_osfhandle.assert_not_called()
 
-    def test_a_handle_the_crt_cannot_wrap_is_closed(self):
+    def test_a_handle_the_crt_cannot_wrap_is_closed_and_its_file_removed(self):
         def refused(handle, flags):
             raise OSError(24, 'too many open files')
-        with self.assertRaises(OSError):
-            self.create('C:\\settings.json', wrap=refused)
+        unlinked = []   # (path, closed by then): share mode 0 refuses the delete while the handle is open
+        with mock.patch.object(windows.os, 'unlink', side_effect=lambda p: unlinked.append(
+                (p, self.kernel32.CloseHandle.called))):
+            with self.assertRaises(OSError) as raised:
+                self.create('C:\\settings.json', wrap=refused)
+        self.assertEqual(raised.exception.errno, 24)
         self.kernel32.CloseHandle.assert_called_once_with(self.HANDLE)
+        self.assertEqual(unlinked, [('C:\\new', True)])
+
+    def test_a_file_the_crt_failure_cannot_remove_still_raises_the_crt_error(self):
+        def refused(handle, flags):
+            raise OSError(24, 'too many open files')
+        with mock.patch.object(windows.os, 'unlink', side_effect=PermissionError(13, 'denied')):
+            with self.assertRaises(OSError) as raised:
+                self.create('C:\\settings.json', wrap=refused)
+        self.assertEqual(raised.exception.errno, 24)
 
     @unittest.skipUnless(NT, 'CreateFileW, icacls and share modes are Windows\'')
     def test_windows_creates_the_file_exclusive_with_likes_protected_dacl(self):

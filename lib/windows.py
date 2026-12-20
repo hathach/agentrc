@@ -186,4 +186,6 @@ def create(path, like=None):
         return msvcrt.open_osfhandle(handle, 0)
     except BaseException:
         kernel32.CloseHandle(handle)
+        with contextlib.suppress(OSError):   # this call made it; left empty, it would pass for a caller's backup
+            os.unlink(path)
         raise
