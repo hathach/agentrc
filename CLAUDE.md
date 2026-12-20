@@ -21,10 +21,10 @@ User-wide rules are in `instructions/user.md`; edit them there, and keep
 - `pr-babysit` args for this repo:
   `{"pr": <num>, "reviewers": ["coderabbit", "copilot", "greptile"],
   "autoRun": ["coderabbit", "greptile"], "coderabbitTrigger": true,
-  "protected": "^(instructions|agents|hooks|workflows|lib)/|^skills/(pr-babysit|pr-reply|pr-review|followup-issue)/scripts/|^skills/hil/scripts/gh_pr_comment[.]py$|^tests/(pr_(babysit|review)_harness|test_(pr_babysit|pr_reply|pr_review|followup_issue|gh_pr_comment|check_runs|chief_guard|shadow_guard|simplify_gate|credit_guard))"}`;
+  "protected": "^(instructions|agents|hooks|workflows|lib)/|^skills/(pr-babysit|pr-reply|pr-review|followup-issue|ci-rerun)/scripts/|^skills/hil/scripts/gh_pr_comment[.]py$|^tests/(pr_(babysit|review)_harness|test_(pr_babysit|pr_reply|pr_review|followup_issue|ci_collect|ci_rerun|gh_pr_comment|check_runs|chief_guard|shadow_guard|simplify_gate|credit_guard))"}`;
   Greptile auto-reviews every push here (its app settings), so it is in
   `autoRun` and `greptileTrigger` stays off. `protected` adds this repo's
   steering and enforcement to pr-babysit's baseline: the instructions, agents,
-  hooks, workflows and `lib/`, the publishing skills' scripts and the tests of
-  those gates; a repair there is chief's, adopted with
+  hooks, workflows and `lib/`, the publishing skills' scripts, the CI collector
+  and the tests of those gates; a repair there is chief's, adopted with
   `adoptReviewedProtected`.
