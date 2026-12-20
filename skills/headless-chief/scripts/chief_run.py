@@ -382,6 +382,9 @@ class Denials:
                          re.sub(r'</?tool_use_error>', '', results.get(e.get('id'), '')))
 
     def add(self, call, tool, kind, reason):
+        if not isinstance(call, str) or not call:   # without its call's id it can be neither deduplicated nor counted
+            self.unread = True
+            return
         if call in self.seen:
             return
         self.seen.add(call)

@@ -28,7 +28,9 @@ resolve to and `agentrc-emit` in the worktree's git common dir.
 unattended: three consecutive clean runs each of a full pr-babysit and a full HIL run, clean meaning no denial of an
 action the task was entitled to (the exit line's `denied` count and `run.json`'s `denials` name each) and no turn ended
 by the blocked-call limit. Judge it from the listed denials: a guard's or hook's expected refusal is no pilot failure,
-only a denial of an action the task was entitled to is, and its fix goes into the profile.
+only a denial of an action the task was entitled to is, and its fix goes into the profile. When `denied` exceeds the
+50 `denials` lists, judge the rest from `stream.jsonl`: each `permission_denied` event and each `reject`
+`permission_decision` in a user event's `tool_result_meta`; a run whose rest is not judged is not clean.
 
 1. **Before launching**: take the target from the assignment, formed as the
    Report rule in `agents/chief.md` forms it (`owner/repo#N` and the task),

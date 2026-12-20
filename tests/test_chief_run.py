@@ -1357,5 +1357,21 @@ class ChiefRun(unittest.TestCase):
                 self.assertIn(' · denied ? · cost ', self.texts()[-1])
                 self.assertIsNone(json.loads((self.out / 'run.json').read_text(encoding='utf-8'))['denied'])
 
+    def test_a_denial_without_a_call_id_leaves_the_count_unverified(self):
+        reject = {'permission_decision': {'decision': 'reject', 'reason_type': 'classifier'}}
+        for name, events in (
+                ('reject meta entries', [{'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'a'}]},
+                                          'tool_result_meta': [{'id': 'a', 'permission_decision': {'decision': 'accept'}}, reject,
+                                                               {**reject, 'id': None}]}]),
+                ('permission_denied event', [{'type': 'system', 'subtype': 'permission_denied', 'tool_name': 'Bash'},
+                                             {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'a'}]},
+                                              'tool_result_meta': [{'id': 'a', 'permission_decision': {'decision': 'accept'}}]}])):
+            with self.subTest(name):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.stream(init(), *events, result())
+                self.assertEqual(self.run_it().returncode, 0)
+                self.assertIn(' · denied ? · cost ', self.texts()[-1])
+                self.assertIsNone(json.loads((self.out / 'run.json').read_text(encoding='utf-8'))['denied'])
+
 if __name__ == '__main__':
     unittest.main()
