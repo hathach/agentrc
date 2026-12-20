@@ -68,6 +68,8 @@ def tokens(command):
     """(the command line's tokens, {placeholder: the here-document body it stands for}); ValueError when shlex cannot
     split it as bash would."""
     bodies, command = {}, command.replace('\r\n', '\n')
+    if '@@fd' in command or '@@heredoc' in command:  # the caller's own would read as a placeholder
+        raise ValueError('a placeholder in the command')
 
     def cut(m):
         key = f'@@heredoc{len(bodies)}@@'

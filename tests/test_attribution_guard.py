@@ -80,6 +80,13 @@ class AttributionGuard(unittest.TestCase):
                         f"gh pr review --comment -F - 42 <<'EOF'\nSummary.\n\n{GENERATED}\nEOF"):
             self.denied(command, GENERATED)
 
+    def test_a_literal_placeholder_is_allowed(self):
+        (self.root / 'body@@fd1@@.md').write_text('Clean body\n', encoding='utf-8')
+        (self.root / 'body1.md').write_text(f'Summary.\n\n{GENERATED}\n', encoding='utf-8')
+        self.allowed("gh pr comment 3 --body-file 'body@@fd1@@.md'")
+        self.allowed('gh pr comment 3 --body-file body@@fd1@@.md')
+        self.allowed(f"cat >/dev/null <<'EOF'\nSummary.\n\n{GENERATED}\nEOF\ngh pr comment 3 -b '$(cat <<@@heredoc0@@)'")
+
     def test_a_here_document_ends_only_at_its_exact_delimiter(self):
         for command in (f"git commit -F - <<'A'\nFix\nA \n\n{T}\nA", f"git commit -F - <<'A'\nFix\n\tA\n\n{T}\nA",
                         f"git commit -F - <<-'A'\n\tFix\n\n\t{T}\n\tA"):
