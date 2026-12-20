@@ -113,14 +113,15 @@ A key not listed here throws before anything runs.
   session directory's worktree; one that names another refuses.
 - `protected`: regex over repo-relative paths that adds to a baseline applied
   with or without it, the checks that gate the PR: everything under
-  `.github/workflows/`, `.claude/` and its `.agents/` alias, `CLAUDE.md`,
-  `AGENTS.md` and `REVIEW.md` in any directory, and the top-level
-  `.pre-commit-config.yaml`. A path in either is protected: kept out of every
-  fix scope (a review fix needing one is withheld, a CI fix's guess at one
-  dropped) and never committed or published; an adopted chain may carry one
-  only in commits the PR already has, in a merge from the base that takes
-  either parent's version of it, or as `adoptProtected` or
-  `adoptReviewedProtected` permits.
+  `.github/workflows/`; in any directory, since Claude Code and Codex read
+  nested ones too, `.claude` and its `.agents` alias (the bare name a tracked
+  symlink lists as, or anything under it), `CLAUDE.md`, `AGENTS.md` and
+  `REVIEW.md`; and the top-level `.pre-commit-config.yaml`. A path in either
+  is protected: kept out of every fix scope (a review fix needing one is
+  withheld, a CI fix's guess at one dropped) and never committed or
+  published; an adopted chain may carry one only in commits the PR already
+  has, in a merge from the base that takes either parent's version of it, or
+  as `adoptProtected` or `adoptReviewedProtected` permits.
   A withheld fix, like one with no file scope, holds back none beside it: the
   verified rest is built, checked, pushed and answered, except a comment that
   also holds a withheld finding, which gets no fix note, and the launch stops

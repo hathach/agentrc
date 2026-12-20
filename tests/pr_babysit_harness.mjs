@@ -791,7 +791,7 @@ async function run(opts = {}) {
   try {
     const fn = new AsyncFunction(
       'args', 'agent', 'pipeline', 'parallel', 'phase', 'log', 'workflow', 'budget',
-      ...ABSENT, body)
+      ...ABSENT, opts.body ?? body)
     const result = await fn(
       opts.rawArgs ?? { pr: 3888, maxCycles: 1, autoPush: true, reviewers: ['coderabbit'], ...opts.args },
       // A call opts.resume journaled for this place answers from the journal, as the runtime's resume does for
@@ -2266,8 +2266,11 @@ test('a review fix needing a protected path is withheld, its other paths include
 })
 
 // The guard rails that gate a PR are protected without any `protected` argument; a repo's regex adds to them.
-const BASELINE_PATHS = ['.github/workflows/x.yml', '.claude/skills/a/SKILL.md', '.agents/skills/a/SKILL.md', 'CLAUDE.md', 'sub/AGENTS.md', 'REVIEW.md', 'docs/REVIEW.md', '.pre-commit-config.yaml']
-const NEAR_MISSES = ['docs/CLAUDE.md.bak', 'docs/MYCLAUDE.md', 'src/.pre-commit-config.yaml', '.github/ISSUE_TEMPLATE/x.md', 'src/.claude/x.md', '.agentsx/a.md', 'src/a.c']
+// A tracked symlink `.agents` lists bare; Claude Code and Codex read a nested `.claude/` or `.agents/` too.
+const BASELINE_PATHS = ['.github/workflows/x.yml', '.claude/skills/a/SKILL.md', '.agents/skills/a/SKILL.md', '.agents', '.claude', 'src/.claude/x.md',
+  'src/.agents', 'CLAUDE.md', 'sub/AGENTS.md', 'REVIEW.md', 'docs/REVIEW.md', '.pre-commit-config.yaml']
+const NEAR_MISSES = ['docs/CLAUDE.md.bak', 'docs/MYCLAUDE.md', 'src/.pre-commit-config.yaml', '.github/ISSUE_TEMPLATE/x.md', '.agentsx/a.md', '.agents.md',
+  'my.claude/x.md', 'src/.claudex', 'src/a.c']
 const PROTECTED = { protected: '^test/hil/[^/]+\\.json$' }
 const toldRe = (fix) => new RegExp(fix.prompt.match(/never modify a path matching (.*) — it is the caller's/)[1])
 const fixFor = (file, args = {}) => run({ args, reviews: { findings: [finding({ file })], replies: [], bots: 'reviewed' } })
@@ -2291,6 +2294,26 @@ test('with no protected argument, a review fix needing a baseline path is withhe
 test("a repo's protected regex adds to the baseline, never replaces it", async () => {
   for (const file of ['test/hil/tinyusb.json', '.github/workflows/x.yml', 'sub/CLAUDE.md', '.pre-commit-config.yaml']) assertWithheld(await fixFor(file, PROTECTED), file, file)
   for (const file of ['src/a.c', 'test/other.json']) assertFixed(await fixFor(file, PROTECTED), file, file)
+})
+
+test("with no protected argument, a CI fix's guess at a baseline path is dropped and the rest fixed", async () => {
+  const { result, calls, logs } = await run({
+    ci: { status: 'red', infraRerun: [], realFailures: [{ check: 'lint', firstError: 'boom', files: ['.github/workflows/ci.yml', 'src/a.c'], verdict: 'real' }] },
+  })
+  assert.match(calls.find(c => c.label.startsWith('fix:')).prompt, /Scope: src\/a\.c\n/)
+  assert.ok(logs.some(l => /\.github\/workflows\/ci\.yml dropped — protected, the caller's to change/.test(l)), logs.join('\n'))
+  assert.equal(result.withheld, undefined)
+  assert.equal(result.history[0].ciPush.pass, true, logs.join('\n'))
+})
+
+test('with no protected argument, the publisher refuses an owned baseline path a broken scope filter let through', async () => {
+  const filter = `protectedRe.test(f) ? "protected, the caller's to change"`
+  assert.ok(body.includes(filter), 'the scope filter this case disables')
+  const { result, labels, logs } = await run({ body: body.replace(filter, 'false ? ""'), reviews: { findings: [finding({ file: 'AGENTS.md' })], replies: [], bots: 'reviewed' } })
+  assert.deepEqual(labels.filter(l => l.startsWith('fix:')), ['fix:AGENTS.md'])
+  assert.ok(logs.includes('push#1-review: refusing to publish — protected path in scope: AGENTS.md'), logs.join('\n'))
+  assert.equal(labels.some(l => /^(commit|push)#/.test(l)), false, labels.join(' '))
+  assert.equal(result.history[0].reviewPushFailed.detail, 'protected path in scope: AGENTS.md', JSON.stringify(result.history[0]))
 })
 
 // #608: one review finding on a protected path beside findings a writer may fix.

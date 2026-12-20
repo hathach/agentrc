@@ -152,7 +152,8 @@ const pathRe = (name) => {
 }
 const protectedArg = pathRe('protected')
 // The checks that gate a PR, so no repair answering a bot can loosen them.
-const PROTECTED_BASELINE = /^(?:\.github\/workflows\/|\.(?:claude|agents)\/|\.pre-commit-config\.yaml$)|(?:^|\/)(?:CLAUDE|AGENTS|REVIEW)\.md$/
+// A nested .claude/ or .agents/ steers Claude Code and Codex (their skills) as a nested CLAUDE.md does; git lists a symlinked one bare.
+const PROTECTED_BASELINE = /^(?:\.github\/workflows\/|\.pre-commit-config\.yaml$)|(?:^|\/)(?:\.(?:claude|agents)(?:\/|$)|(?:CLAUDE|AGENTS|REVIEW)\.md$)/
 const protectedRe = protectedArg ? new RegExp(`(?:${PROTECTED_BASELINE.source})|(?:${protectedArg.source})`) : PROTECTED_BASELINE
 const generatedRe = pathRe('generated')
 const buildCmd = typeof args.build === 'string' && args.build.trim() ? args.build.trim() : null
