@@ -59,7 +59,7 @@ class AttributionGuard(unittest.TestCase):
                         f"FOO=1 git -c core.editor=true commit -q -m 'Fix x' -m \"Why it\\\"s so.\" -m '{T}'",
                         f"git commit -m \"$(cat <<'EOF'\nFix x (it's broken)\n\nWhy.\n\n{T}\nEOF\n)\"",
                         f"git commit -F - <<'EOF'\nFix x\n\n{T}\nEOF", 'git commit -F bad', 'git commit -Fbad',
-                        f'git commit --file={self.root / "bad"}', 'git commit -t tpl --trailer x -F bad'):
+                        f'git commit --file={(self.root / "bad").as_posix()}', 'git commit -t tpl --trailer x -F bad'):
             self.denied(command)
         self.denied("git commit -m Fix -m 'Co-authored-by:\n Claude <noreply@anthropic.com>'",
                     'Co-authored-by: Claude <noreply@anthropic.com>')
@@ -95,7 +95,8 @@ class AttributionGuard(unittest.TestCase):
         body = f'Summary.\n\n{GENERATED}'
         for command in (f"gh pr create --title t --body '{body}'", f"gh pr edit 3 -b '{body}'", f"gh pr comment 3 --body='{body}'",
                         'gh pr comment 3 --body-file body.md', 'gh pr review 3 -F body.md', f"gh issue edit 4 --body '{body}'",
-                        f'gh issue create -t t -F {self.root / "body.md"}', f"gh issue comment 4 --body-file - <<'EOF'\n{body}\nEOF"):
+                        f'gh issue create -t t -F {(self.root / "body.md").as_posix()}',
+                        f"gh issue comment 4 --body-file - <<'EOF'\n{body}\nEOF"):
             self.denied(command, GENERATED)
 
     def test_clean_and_discussing_text_passes(self):
@@ -123,11 +124,11 @@ class AttributionGuard(unittest.TestCase):
         for command in ('(cd sub); git commit -F msg', 'cd sub | cat; git commit -F msg', 'git -Csub commit -F msg',
                         'git -C sub commit -F msg', 'pushd sub && git commit -F msg'):
             self.allowed(command)
-        self.denied(f'cd sub && git commit -F {self.root / "sub" / "msg"}')
+        self.denied(f'cd sub && git commit -F {(self.root / "sub" / "msg").as_posix()}')
 
     def test_a_file_the_line_names_again_is_unread(self):
         for command in ('printf Clean > bad; git commit -Fbad', 'printf Clean > ./bad; git commit -F bad',
-                        f'printf Clean > {self.root / "bad"}; git commit -F bad', 'git add bad && git commit -F bad'):
+                        f'printf Clean > {(self.root / "bad").as_posix()}; git commit -F bad', 'git add bad && git commit -F bad'):
             self.allowed(command)
 
     def test_a_construct_it_does_not_model_is_allowed(self):
