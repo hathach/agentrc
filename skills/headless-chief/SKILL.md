@@ -17,9 +17,18 @@ python3 "$R" --out <new dir> --worktree <task worktree> --task-file <task.md> \
 ```
 
 A session that may not use bypass, such as a project thread the desktop app holds to auto mode, passes
-`--permission-mode auto`. The Workflow tool loads a script only from a path chief may read without asking, so the
+`--permission-mode auto`; the script then adds `--settings` with the tracked [`auto-profile.json`](auto-profile.json),
+and refuses the launch (exit 2) when that profile is missing or unparsable. The profile keeps every auto-mode default,
+adds the environment chief is entitled to, and sets `denyInsteadOfPrompting`, so a call that would wait on a prompt is
+denied. The Workflow tool loads a script only from a path chief may read without asking, so the
 script passes Read allow rules, never a writable `--add-dir`, for the installed workflows, the directories their links
 resolve to and `agentrc-emit` in the worktree's git common dir.
+
+**Auto-mode pilot.** Bypass stays the documented default until a pilot record shows chief runs in auto mode
+unattended: three consecutive clean runs each of a full pr-babysit and a full HIL run, clean meaning no denial of an
+action the task was entitled to (the exit line's `denied` count and `run.json`'s `denials` name each) and no turn ended
+by the blocked-call limit. Judge it from the listed denials: a guard's or hook's expected refusal is no pilot failure,
+only a denial of an action the task was entitled to is, and its fix goes into the profile.
 
 1. **Before launching**: take the target from the assignment, formed as the
    Report rule in `agents/chief.md` forms it (`owner/repo#N` and the task),
@@ -52,7 +61,9 @@ resolve to and `agentrc-emit` in the worktree's git common dir.
    `<seq> <HH:MM:SS> <text>`: `launcher:` lines (started, session, a parse
    warning, `credit-guard waiting` and `wait over` when a 30 s look finds
    the README's credit guard holding the run's hooks for a plan limit to
-   reset and later finds none, exit),
+   reset and later finds none, `denied <n>: <tool> <command or path> — <reason>`
+   for each tool call a deny rule, the auto-mode classifier, a hook or a prompt nobody can answer refused, chief's or
+   a unit's, the first 10 only, then one `denied: further denials are counted` line, exit),
    chief's `chief: <event> · ...` lines, and `note:` lines,
    a progress note, joined onto one line, that the model returned as a `thinking` block
    instead of text; a note can carry an event whose status line never came. An `attention`
@@ -67,13 +78,15 @@ resolve to and `agentrc-emit` in the worktree's git common dir.
    launcher writes `scripts/run_cost.py`'s full output, the spend by Workflow run,
    stage and model in claude's own dollars, its breakouts and a time table, to
    `cost.md`, and puts its brief form, the Launches and Usage tables, into the
-   report before chief's first `##` section. The exit line ends with the total,
-   or with `cost none` and why.
+   report before chief's first `##` section. The exit line ends with `denied <n>`, the session's denial count in
+   every permission mode, then the total, or `cost none` and why. `denied ?`, after a warning line, means the stream
+   carried tool results but no permission decision, or one this reader cannot read: the count is unverified.
    Open the message that reports the exit, with or without `report.md`, with
    the target, and, unasked, relay verbatim the Launches
    table with its State line and chief's `Worth a look:` line, the Usage table,
-   each launch's `Findings` table from chief's report and chief's decisions for
-   the user; a row that dwarfs the work it did is worth a word.
+   each launch's `Findings` table from chief's report, chief's decisions for
+   the user, and a non-zero or `?` `denied` count with the denials `run.json` lists; a row that dwarfs the work it
+   did is worth a word.
    The exit code, the number on the `launcher: exit` line, says how the run
    ended, not whether the task passed:
 
@@ -81,7 +94,7 @@ resolve to and `agentrc-emit` in the worktree's git common dir.
    |---|---|
    | 0 | chief ended with a report |
    | 1 | no final result, an error result, one without text, or one after which the session's end cut off chief's own work (a unit's background command still running, or killed after chief's last message; the exit line and the top of `report.md` name each task) |
-   | 2 | bad arguments, `--out` already exists, a chief already runs in the worktree, its run lock cannot be taken (Windows), or its `.claude` shadows agentrc's installed copies or cannot be read |
+   | 2 | bad arguments, `--out` already exists, a chief already runs in the worktree, its run lock cannot be taken (Windows), its `.claude` shadows agentrc's installed copies or cannot be read, or auto mode's profile is missing or unparsable |
    | 127 | `claude` could not start |
    | other | claude's own status; 128 + N when killed by signal N (not on Windows); 1 for a Windows NTSTATUS, named in hex on the exit line |
 
@@ -92,9 +105,12 @@ line. A relaunch needs a new `--out` and the same `--task`; its grant follows th
 headless recipe.
 
 Each launch is accounted for in `run.json` in `--out` and in the run ledger, which outlives it
-(`scripts/run_ledger.py` names its path). Both are best-effort and measure only: a lost write can leave a launch
-missing or unfinished and a warning is attempted, so nothing here can enforce a budget yet (#490). What a task has
-spent, from the ledger alone (launches before it, and their `cost.md`, are not in it):
+(`scripts/run_ledger.py` names its path). A launch whose session ran also has, in `run.json` only, `denied`, the true
+count (`null` when unverified), and `denials`, the first 50: each one's `tool`, `input`, `reason` and `by` (`rule`,
+`classifier`, `prompt` or `hook`; a reason type claude adds later passes through as it is). Both are best-effort
+and measure only: a lost write can leave a launch missing or unfinished and a warning is attempted, so nothing here
+can enforce a budget yet (#490). What a task has spent, from the ledger alone (launches before it, and their
+`cost.md`, are not in it):
 
 ```bash
 python3 "${AGENTRC_DIR:-$HOME/.claude}/skills/headless-chief/scripts/task_cost.py" [--task <key>] [--json]
