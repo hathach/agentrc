@@ -391,6 +391,81 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.settings(), mine)
         self.assertEqual(os.readlink(self.claude / 'statusline.sh'), '/dotfiles/statusline.sh', 'the link it runs stays')
 
+    def test_permissions_append_after_the_users_denies_once(self):
+        self.claude.mkdir()
+        user = ['Bash(rm *)', install.PERMISSIONS[1], 'Read(./.env)']
+        before = {'model': 'x', 'permissions': {'allow': ['Bash(ls)'], 'deny': user}}
+        (self.claude / 'settings.json').write_text(json.dumps(before))
+        self.ok('install', '--permissions')
+        data = self.settings()
+        added = [rule for rule in install.PERMISSIONS if rule not in user]
+        self.assertEqual(data, {'model': 'x', 'permissions': {'allow': ['Bash(ls)'], 'deny': user + added}})
+        self.assertEqual(json.loads((self.claude / install.OWNED).read_text()), added, 'the user\'s own is not ours')
+        self.assertEqual(json.loads((self.claude / 'settings.json.before-agentrc').read_text()), before)
+        text = (self.claude / 'settings.json').read_bytes()
+        self.assertEqual(self.ok('install', '--permissions'), '', 'a rerun is silent')
+        self.assertEqual((self.claude / 'settings.json').read_bytes(), text, 'and rewrites nothing')
+
+    def test_remove_takes_out_only_the_permissions_install_added(self):
+        self.claude.mkdir()
+        mine = install.PERMISSIONS[0]
+        (self.claude / 'settings.json').write_text(json.dumps({'permissions': {'deny': [mine, 'Bash(rm *)']}}))
+        self.ok('install', '--permissions')
+        self.ok('remove', '--permissions')
+        self.assertEqual(self.settings(), {'permissions': {'deny': [mine, 'Bash(rm *)']}}, 'the identical one was mine')
+        self.assertFalse((self.claude / install.OWNED).exists())
+        self.assertEqual(self.ok('remove', '--permissions'), '', 'nothing left to take out')
+        (self.claude / 'settings.json').write_text('{"model": "x"}')
+        self.ok('install', '--permissions')
+        self.ok('remove', '--permissions')
+        self.assertEqual(self.settings(), {'model': 'x'}, 'an emptied deny list and permissions go')
+
+    def test_permissions_and_skill_hooks_are_one_settings_write(self):
+        out = self.ok('install', '--skill', '--permissions')
+        self.assertEqual(out.count('updated '), 2, 'the record and settings.json once')
+        data = self.settings()
+        self.assertEqual(data['permissions']['deny'], list(install.PERMISSIONS))
+        self.assertIn('PreToolUse', data['hooks'])
+        self.assertEqual(self.ok('install', '--skill', '--permissions'), '')
+        self.ok('remove', '--skill', '--permissions')
+        self.assertEqual(self.settings(), {})
+        self.assertFalse((self.claude / install.OWNED).exists())
+
+    def test_permissions_of_the_wrong_shape_refuse_before_any_change(self):
+        self.claude.mkdir()
+        shapes = ('{"permissions": []}', '{"permissions": {"deny": "Bash(rm *)"}}', '{"permissions": {"deny": [null]}}')
+        for action, bad in [('install', bad) for bad in shapes] + [('remove', shapes[0])]:
+            (self.claude / 'settings.json').write_text(bad)
+            done = self.run_cli(action, '--skill', '--permissions')
+            self.assertEqual(done.returncode, 1, (bad, action))
+            self.assertIn('fix it first', done.stderr)
+            self.assertFalse((self.claude / 'skills').exists(), bad)
+            self.assertEqual((self.claude / 'settings.json').read_text(), bad)
+            self.assertFalse((self.claude / install.OWNED).exists())
+        (self.claude / 'settings.json').unlink()
+        for record in ('{not json', '{"rule": 1}', '[1]'):
+            (self.claude / install.OWNED).write_text(record)
+            done = self.run_cli('install', '--permissions')
+            self.assertEqual(done.returncode, 1, record)
+            self.assertIn(install.OWNED, done.stderr)
+            self.assertFalse((self.claude / 'settings.json').exists(), record)
+
+    def test_a_failed_settings_write_keeps_a_retired_permission_recorded(self):
+        self.claude.mkdir()
+        retired, record = 'Bash(retired *)', self.claude / install.OWNED
+        (self.claude / 'settings.json').write_text(json.dumps({'permissions': {'deny': [retired]}}))
+        record.write_text(json.dumps([retired]))
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'write_settings', side_effect=OSError('disk full')), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            install.main(['install', '--permissions'])
+        self.assertEqual(json.loads(record.read_text()), [retired, *install.PERMISSIONS], 'still ours for the rerun')
+        self.ok('install', '--permissions')
+        self.assertEqual(self.settings()['permissions']['deny'], list(install.PERMISSIONS))
+        self.assertEqual(json.loads(record.read_text()), list(install.PERMISSIONS))
+        self.ok('remove', '--permissions')
+        self.assertEqual(self.settings(), {})
+
     # --- refusals ---------------------------------------------------------------
 
     def test_refuses_before_touching_anything(self):
@@ -929,7 +1004,7 @@ class ProjectInstallTest(unittest.TestCase):
         self.assertIn('fix it first', self.run_cli('install', '--project', str(self.repo), '--workflow').stderr)
 
     def test_user_wide_flags_and_a_directory_that_is_no_top_level_are_refused(self):
-        for flag in ('--bin', '--statusline'):
+        for flag in ('--bin', '--statusline', '--permissions'):
             done = self.run_cli('install', '--project', str(self.repo), '--skill', flag)
             self.assertEqual(done.returncode, 2, flag)
             self.assertIn('user-wide', done.stderr)
