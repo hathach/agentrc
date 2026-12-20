@@ -315,7 +315,7 @@ def replace_text(path, text, like=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     like = like.resolve() if like else path if path.exists() else None
     tmp = path.with_name(f'.agentrc-{os.urandom(6).hex()}')
-    fd = create(tmp, 0o600, like)
+    fd = create(tmp, like)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as out:
             if like:  # before the text, which may need the group or an ACL to stay private
@@ -329,10 +329,10 @@ def replace_text(path, text, like=None):
         raise
 
 
-def create(path, mode, like=None):
+def create(path, like=None):
     """A new file at path, its descriptor: on Windows opened by this process alone and born with like's DACL
-    (windows.create), elsewhere with mode."""
-    return windows.create(path, like) if os.name == 'nt' else os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode)
+    (windows.create), elsewhere owner-only."""
+    return windows.create(path, like) if os.name == 'nt' else os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
 
 
 def discard(path):
