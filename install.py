@@ -344,7 +344,7 @@ def copy_access(src, dst):
     same_group = os.stat(dst).st_gid == info.st_gid
     if hasattr(os, 'listxattr'):
         names = [name for name in xattr_names(src) if same_group or name != ACCESS_ACL]
-        if ACCESS_ACL in xattr_names(dst) and ACCESS_ACL not in names:
+        if ACCESS_ACL not in names and ACCESS_ACL in xattr_names(dst):
             with contextlib.suppress(OSError):
                 os.removexattr(dst, ACCESS_ACL)
         for name in names:
