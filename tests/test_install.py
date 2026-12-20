@@ -489,6 +489,36 @@ class InstallTest(unittest.TestCase):
             install.main(['install', '--permissions'])
         self.assertEqual(json.loads(record.read_text()), list(install.PERMISSIONS), 'unreadable: still possibly ours')
 
+    def test_a_failed_settings_write_that_leaves_no_readable_deny_keeps_the_record(self):
+        self.ok('install', '--permissions')
+        path, record = self.claude / 'settings.json', self.claude / install.OWNED
+        for left in ('', '{"permissions": {"deny": null}}', '{"permissions": {"deny": ""}}'):
+            def cut_short(before, after):
+                path.write_text(left)
+                raise OSError('disk full')
+            with mock.patch.object(Path, 'home', return_value=self.home), \
+                    mock.patch.object(install, 'write_settings', side_effect=cut_short), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, 'disk full'):
+                install.main(['install', '--skill', '--permissions'])
+            self.assertEqual(json.loads(record.read_text()), list(install.PERMISSIONS), repr(left))
+            path.write_text(json.dumps({'permissions': {'deny': list(install.PERMISSIONS)}}))
+
+    def test_a_failed_record_update_after_a_failed_settings_write_reports_the_settings_error(self):
+        self.claude.mkdir()
+        (self.claude / 'settings.json').write_text('{}')
+        record, real_write_owned = self.claude / install.OWNED, install.write_owned
+
+        def write_owned(owned):
+            if record.exists():
+                raise OSError('record write failed')
+            real_write_owned(owned)
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'write_settings', side_effect=OSError('disk full')), \
+                mock.patch.object(install, 'write_owned', side_effect=write_owned), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, 'disk full'):
+            install.main(['install', '--permissions'])
+        self.assertEqual(json.loads(record.read_text()), list(install.PERMISSIONS), 'left pending')
+
     def test_a_record_write_cut_short_keeps_the_previous_record(self):
         self.claude.mkdir()
         record, before = self.claude / install.OWNED, json.dumps(['Bash(old *)'])

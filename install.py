@@ -54,6 +54,7 @@ and a settings.local.json that is tracked or a link, refuse both actions;
 pruning leaves a tracked link alone.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -688,11 +689,15 @@ def main(argv=None):
         except BaseException:
             if pending:  # a rule left unwritten must not stay ours, or remove takes the user's identical one
                 try:
-                    deny = read_settings()[1].get('permissions', {}).get('deny', [])
+                    text, data = read_settings()
+                    deny = data.get('permissions', {}).get('deny', []) if text or not settings().exists() else None
                 except (OSError, ValueError, AttributeError):
-                    deny = pending  # unreadable: any of them may be there
+                    deny = None
+                if not isinstance(deny, list):
+                    deny = pending  # unreadable or emptied by the failed write: any of them may be there
                 if (held := [rule for rule in pending if rule in deny]) != pending:
-                    write_owned(held)
+                    with contextlib.suppress(OSError):  # the record stays pending; the settings error is the one to raise
+                        write_owned(held)
             raise
     if kept != pending:
         write_owned(kept)
