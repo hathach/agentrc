@@ -75,6 +75,10 @@ class AttributionGuard(unittest.TestCase):
         self.allowed(f"gh pr comment 3 -F - <<'GOOD' 3<<'OTHER'\nClean body\nGOOD\n{GENERATED}\nOTHER")
         self.denied(f"git commit -F - 0<<'A'\nFix\n\n{T}\nA")
         self.denied(f"git commit -F - 3<<'A' <<'B' 2>&1\nFix\nA\nFix\n\n{T}\nB")
+        for command in (f"gh pr comment --body-file - 42 <<'EOF'\nSummary.\n\n{GENERATED}\nEOF",
+                        f"gh issue comment -F - 17 <<'EOF'\nSummary.\n\n{GENERATED}\nEOF",
+                        f"gh pr review --comment -F - 42 <<'EOF'\nSummary.\n\n{GENERATED}\nEOF"):
+            self.denied(command, GENERATED)
 
     def test_a_here_document_ends_only_at_its_exact_delimiter(self):
         for command in (f"git commit -F - <<'A'\nFix\nA \n\n{T}\nA", f"git commit -F - <<'A'\nFix\n\tA\n\n{T}\nA",

@@ -30,6 +30,7 @@ QUOTED_OP = re.compile(r'''(['"])[;&|()<>\n]+\1|\\[;&|()<>]''')
 CAT = re.compile(r'\$\(\s*cat\s*<<\s*(@@heredoc\d+@@)\s*\)')
 ASSIGNMENT = re.compile(r'[A-Za-z_]\w*=')
 STDIN = {'<', '<<', '<<<', '<&', '<>'}
+IO_NUMBER = re.compile(r'@@fd(\d+)@@')  # a descriptor number written against its `<`, which shlex splits off
 # a command led by one of these runs, or not, as the shell decides
 CONSTRUCTS = {'{', '}', 'function', 'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done', 'case',
               'esac', 'select', '[[', '!', 'eval', 'exec'}
@@ -77,9 +78,11 @@ def tokens(command):
     text = joined(command)
     if QUOTED_OP.search(text):
         raise ValueError('a quoted operator')
+    text = re.sub(r'(?<!\S)(\d+)(?=<)', r'@@fd\1@@', text)
     lex = shlex.shlex(text, posix=True, punctuation_chars=''.join(OPS))
     lex.whitespace, lex.whitespace_split, lex.commenters = ' \t', True, ''
-    return list(lex), bodies
+    toks = (t if IO_NUMBER.fullmatch(t) else IO_NUMBER.sub(r'\1', t) for t in lex)  # a quoted one stays literal
+    return list(toks), bodies
 
 
 def value(word, bodies):
@@ -105,9 +108,9 @@ def commands(toks, bodies):
                 if '<<' in t and t != '<<<' and not (t == '<<' and i + 1 < len(toks) and toks[i + 1] in bodies):
                     return None
                 if t in STDIN:  # the last stdin redirection is what the command reads
-                    # shlex splits `3<<` into `3` and `<<`: after a non-zero number, which fd it redirects is unknown
-                    fd = toks[i - 1] if words and words[-1] == i - 1 else ''
-                    other = fd.isdigit() and fd.strip('0')
+                    # after a non-zero descriptor, which fd it redirects is unknown
+                    fd = IO_NUMBER.fullmatch(toks[i - 1]) if words and words[-1] == i - 1 else None
+                    other = fd and fd[1].strip('0')
                     stdin = bodies[toks[i + 1]] if t == '<<' and not other else None
                 i += 1
             else:
