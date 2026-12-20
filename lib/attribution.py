@@ -30,8 +30,9 @@ AGENT_NAME = re.compile(r'(claude code|claude ([\d.]+ )?(opus|sonnet|haiku|fable
 ALONE = re.compile(rf'<?(https?://)?({SESSION_LINK})[^\s<>]*>?|\[[^\]]*\]\((https?://)?({SESSION_LINK})[^\s)]*\)', FLAGS)
 KEY = re.compile(r'[A-Za-z0-9-]+[ \t]*:')
 FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
-# The list markers before a fence opened on an item's line; their end is the item's content indent.
-LIST_FENCE = re.compile(r'( *([-*+]|\d{1,9}[.)]) {1,4})+(?=`{3}|~{3})')
+# The list markers before a fence opened on an item's line; their end is the item's content indent. Spelled so no space
+# can fall to two repetitions: a line of markers with no fence after them fails in linear time, not exponential.
+LIST_FENCE = re.compile(r' *([-*+]|\d{1,9}[.)])( +([-*+]|\d{1,9}[.)]))* {1,4}(?=`{3}|~{3})')
 
 
 def attribution_in(text):
