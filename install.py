@@ -329,22 +329,37 @@ def replace_text(path, text):
         raise
 
 
+ACCESS_ACL = 'system.posix_acl_access'
+
+
 def copy_access(src, dst):
-    """src's extended attributes (its POSIX ACL among them), group and mode onto dst; unlike shutil.copystat it keeps
-    dst's times, so a watcher sees the change. Attributes and group are best effort, those this process may not set
-    left as dst has them."""
+    """src's group, extended attributes (its POSIX ACL among them) and mode onto dst, and on Windows its DACL; unlike
+    shutil.copystat it keeps dst's times, so a watcher sees the change. Group and attributes are best effort, those
+    this process may not set left as dst has them, but an access ACL dst inherited from its directory goes when src
+    has none, and a dst left in another group than src's gets neither src's access ACL nor its group bits."""
     info = os.stat(src)
-    names = []
-    if hasattr(os, 'listxattr'):
-        with contextlib.suppress(OSError):
-            names = os.listxattr(src)
-    for name in names:
-        with contextlib.suppress(OSError):
-            os.setxattr(dst, name, os.getxattr(src, name))
     if hasattr(os, 'chown'):
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError):  # first: what an ACL or the mode grants the group is for src's group
             os.chown(dst, -1, info.st_gid)
-    os.chmod(dst, stat.S_IMODE(info.st_mode))  # after the chown, which may clear setgid
+    same_group = os.stat(dst).st_gid == info.st_gid
+    if hasattr(os, 'listxattr'):
+        names = [name for name in xattr_names(src) if same_group or name != ACCESS_ACL]
+        if ACCESS_ACL in xattr_names(dst) and ACCESS_ACL not in names:
+            with contextlib.suppress(OSError):
+                os.removexattr(dst, ACCESS_ACL)
+        for name in names:
+            with contextlib.suppress(OSError):
+                os.setxattr(dst, name, os.getxattr(src, name))
+    mode = stat.S_IMODE(info.st_mode)
+    os.chmod(dst, mode if same_group else mode & ~stat.S_IRWXG)  # after the chown, which may clear setgid
+    if os.name == 'nt':
+        windows.copy_dacl(src, dst)
+
+
+def xattr_names(path):
+    with contextlib.suppress(OSError):
+        return os.listxattr(path)
+    return []
 
 
 def read_owned():
@@ -454,7 +469,8 @@ def write_settings(before, after):
         return
     backup = path.with_name(path.name + '.before-agentrc')
     if before and not backup.exists() and not PROJECT:  # in a work tree it would be one more untracked file
-        mode = stat.S_IMODE(path.stat().st_mode)  # never readable by more users than the settings are
+        # never readable by more users than the settings are; the group's bits wait for copy_access to set the group
+        mode = stat.S_IMODE(path.stat().st_mode) & ~stat.S_IRWXG
         with open(backup, 'x', encoding='utf-8', opener=lambda name, flags: os.open(name, flags, mode)) as out:
             copy_access(path, backup)
             out.write(before)

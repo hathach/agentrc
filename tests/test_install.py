@@ -688,6 +688,60 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(subprocess.run(['getfacl', '-cp', str(self.claude / name)], capture_output=True,
                                             text=True, check=True).stdout, acl, name)
 
+    @unittest.skipUnless(shutil.which('setfacl') and shutil.which('getfacl'), 'needs setfacl and getfacl')
+    def test_a_settings_write_drops_the_access_control_list_the_directory_gives(self):
+        self.claude.mkdir()
+        if subprocess.run(['setfacl', '-d', '-m', 'u:root:r', str(self.claude)], capture_output=True).returncode:
+            self.skipTest('the test filesystem takes no POSIX ACL')
+        path, record = self.claude / 'settings.json', self.claude / install.OWNED
+        path.write_text('{}')
+        record.write_text('[]')
+        for name in (path, record):
+            subprocess.run(['setfacl', '-b', str(name)], check=True)
+            os.chmod(name, 0o640)
+        acl = subprocess.run(['getfacl', '-cp', str(path)], capture_output=True, text=True, check=True).stdout
+        self.ok('install', '--permissions')
+        self.assertEqual(self.settings()['permissions']['deny'], list(install.PERMISSIONS))
+        for name in ('settings.json', install.OWNED, 'settings.json.before-agentrc'):
+            self.assertEqual(subprocess.run(['getfacl', '-cp', str(self.claude / name)], capture_output=True,
+                                            text=True, check=True).stdout, acl, name)
+
+    @unittest.skipUnless(hasattr(os, 'getgroups') and set(os.getgroups()) - {os.getegid()}, 'needs a second group')
+    def test_a_settings_write_refused_the_group_grants_the_group_nothing(self):
+        self.claude.mkdir()
+        path, group = self.claude / 'settings.json', min(set(os.getgroups()) - {os.getegid()})
+        before, after = json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        os.chown(path, -1, group)
+        os.chmod(path, 0o640)
+        refused = mock.Mock(side_effect=PermissionError(1, 'not permitted'))
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install.os, 'chown', refused), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual(path.read_text(), after)
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            info = (self.claude / name).stat()
+            self.assertNotEqual(info.st_gid, group, name)
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o600, name)
+
+    @unittest.skipUnless(os.name == 'nt', 'icacls and a DACL are Windows\'')
+    def test_a_settings_write_keeps_a_protected_dacl(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        subprocess.run(['icacls', str(path), '/inheritance:r', '/grant:r', f'{os.environ["USERNAME"]}:(F)'],
+                       capture_output=True, check=True)
+
+        def dacl(name):  # icacls: the name, then its ACEs one per line, a blank line and a summary
+            listed = subprocess.run(['icacls', str(name)], capture_output=True, text=True, check=True).stdout
+            return [ace.strip() for ace in listed.replace(str(name), '', 1).split('\n\n')[0].splitlines()]
+        acl = dacl(path)
+        with mock.patch.object(Path, 'home', return_value=self.home), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual(path.read_text(), after)
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            self.assertEqual(dacl(self.claude / name), acl, name)
+
     @unittest.skipUnless(os.name == 'nt', 'only Windows refuses replacing a file another process holds open')
     def test_a_settings_write_waits_out_a_reader_holding_them_open(self):
         self.claude.mkdir()

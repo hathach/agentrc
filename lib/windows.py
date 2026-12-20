@@ -1,6 +1,7 @@
 """Windows runtime helpers the skills, hooks and statusline share: a program lookup that never takes the working
 directory, Git Bash found that way, Windows PowerShell from System32, a bounded process-tree kill, process liveness, a file step, os.replace among them,
-retried while another process holds the file open, and the drive that mounts a volume.
+retried while another process holds the file open, a file's DACL copied onto another, and the drive that mounts a
+volume.
 
 A script reaches it through its resolved path, as chief_guard.py reaches shadows.py:
 `sys.path.insert(0, str(Path(__file__).resolve().parents[N] / 'lib'))`, then `import windows`.
@@ -136,3 +137,45 @@ def replace(src, dst, tries=50):
     """os.replace, retried as retry() does while another process has dst open. The last PermissionError escapes with
     dst untouched."""
     return retry(lambda: os.replace(src, dst), tries)
+
+
+def copy_dacl(src, dst):
+    """src's DACL onto dst by Get/SetNamedSecurityInfoW, protected from inheritance when src's is; a file os.replace
+    moves keeps its own descriptor, so a sibling replacing src would otherwise publish the DACL its directory gives it.
+    A src with no DACL (a NULL one, or a volume without ACLs) leaves dst as it is; a failure raises OSError. Windows
+    only."""
+    import ctypes
+    from ctypes import wintypes
+    advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    out = ctypes.POINTER(ctypes.c_void_p)
+    advapi32.GetNamedSecurityInfoW.argtypes = (wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, out, out, out, out, out)
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.GetSecurityDescriptorControl.argtypes = (ctypes.c_void_p, ctypes.POINTER(wintypes.WORD),
+                                                      ctypes.POINTER(wintypes.DWORD))
+    advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = (wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
+                                               ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    file_object, dacl_information = 1, 0x4   # SE_FILE_OBJECT, DACL_SECURITY_INFORMATION
+    dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+    error = advapi32.GetNamedSecurityInfoW(str(src), file_object, dacl_information, None, None, ctypes.byref(dacl),
+                                           None, ctypes.byref(descriptor))
+    if error:
+        raise ctypes.WinError(error)
+    try:
+        if not dacl.value:
+            return
+        control, revision = wintypes.WORD(), wintypes.DWORD()
+        if not advapi32.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # SE_DACL_PROTECTED: PROTECTED_DACL_SECURITY_INFORMATION, else UNPROTECTED_, taking the directory's inheritance
+        protection = 0x80000000 if control.value & 0x1000 else 0x20000000
+        error = advapi32.SetNamedSecurityInfoW(str(dst), file_object, dacl_information | protection, None, None, dacl,
+                                               None)
+        if error:
+            raise ctypes.WinError(error)
+    finally:
+        kernel32.LocalFree(descriptor)
