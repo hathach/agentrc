@@ -77,6 +77,11 @@ class AttributionGuard(unittest.TestCase):
             self.denied(command)
         self.allowed(f"git commit -F - <<-'A'\n\tFix\n\tA\n\n{T}\n")
 
+    def test_a_here_document_it_does_not_cut_is_allowed(self):
+        for command in (f"cat <<EOF\ngit commit -m Fix -m '{T}'\nEOF", f"cat <<'E-OF'\ngit commit -m Fix -m '{T}'\nE-OF",
+                        f"cat <<-EOF\n\tgit commit -m Fix -m '{T}'\n\tEOF", f"echo;<<EOF cat\ngit commit -m Fix -m '{T}'\nEOF"):
+            self.allowed(command)
+
     def test_an_option_value_is_never_read_as_an_option(self):
         self.allowed(f"gh pr comment 3 --body '--body={GENERATED}'")
         self.allowed("gh pr comment 3 -b '-F bad'")
@@ -87,6 +92,10 @@ class AttributionGuard(unittest.TestCase):
         self.allowed(f"gh pr create --title '-b{GENERATED}' --body Clean")
         self.allowed(f"gh pr create -t '--body={GENERATED}' -b Clean")
         self.denied(f"gh pr create --draft --title t --body 'Summary.\n\n{GENERATED}'", GENERATED)
+        self.denied(f"gh pr create -d --body 'Summary.\n\n{GENERATED}'", GENERATED)
+        self.denied(f"gh pr review 3 -c -b 'Summary.\n\n{GENERATED}'", GENERATED)
+        self.denied(f"gh pr review 3 -a -b 'Summary.\n\n{GENERATED}'", GENERATED)
+        self.allowed(f"gh pr create -a '-b{GENERATED}' --body Clean")
         self.allowed(f"git commit --allow-empty -m Fix -t '-m{T}'")
         self.allowed(f"git commit -m Fix --author '-m{T}' -C '-m{T}'")
         self.denied(f"git commit --author 'A <a@b.c>' --amend -sm Fix -m '{T}'")
@@ -165,6 +174,11 @@ class AsAHook(unittest.TestCase):
         done = self.run_hook(json.dumps({'tool_name': 'Bash', 'cwd': '/', 'tool_input': {'command': f"git commit -m 'Fix' -m '{T}'"}}))
         self.assertEqual(done.returncode, 2)
         self.assertIn(f'attribution guard: the commit message carries {T!r}: {RULE}', done.stderr)
+
+    def test_a_word_split_by_a_continuation_is_checked(self):
+        done = self.run_hook(json.dumps({'tool_name': 'Bash', 'cwd': '/', 'tool_input': {'command': f"git com\\\nmit -m Fix -m '{GENERATED}'"}}))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn(f'carries {GENERATED!r}', done.stderr)
 
     def test_a_command_that_publishes_nothing_leaves_before_loading_the_checker(self):
         for command in ('ls -la', f"echo '{T}' | grep github", 'gh pr view 3'):

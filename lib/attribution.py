@@ -30,6 +30,8 @@ AGENT_NAME = re.compile(r'(claude code|claude ([\d.]+ )?(opus|sonnet|haiku|fable
 ALONE = re.compile(rf'<?(https?://)?({SESSION_LINK})[^\s<>]*>?|\[[^\]]*\]\((https?://)?({SESSION_LINK})[^\s)]*\)', FLAGS)
 KEY = re.compile(r'[A-Za-z0-9-]+[ \t]*:')
 FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
+# The list markers before a fence opened on an item's line; their end is the item's content indent.
+LIST_FENCE = re.compile(r'( *([-*+]|\d{1,9}[.)]) {1,4})+(?=`{3}|~{3})')
 
 
 def attribution_in(text):
@@ -48,17 +50,21 @@ def credits(line):
 def lines_of(text):
     """(text's lines, whether each is code or a quote), judged on the raw lines before a line that starts with a blank,
     outside code, is joined to the prose line before it, as git prints a folded trailer. An indented line is code only
-    after a blank line or more code, as in Markdown."""
-    lines, code, fence, quote = [], [], None, False
+    after a blank line or more code, as in Markdown. A fence opened on a list item's line closes at the item's content
+    indent, or with the item at a line indented less."""
+    lines, code, fence, indent, quote = [], [], None, 0, False
     for line in text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
-        m = FENCE.match(line)
+        if fence and line.strip() and len(line) - len(line.lstrip(' ')) < indent:
+            fence = None
+        item = None if fence else LIST_FENCE.match(line)
+        m = FENCE.match(line, indent if fence else item.end() if item else 0)
         after_text = bool(lines) and bool(lines[-1].strip()) and not code[-1]
         if fence:
             if m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not line[m.end():].strip():
                 fence = None
             quoted = True
         elif m and not (m[1][0] == '`' and '`' in line[m.end():]):
-            fence, quoted = m[1], True
+            fence, indent, quoted = m[1], item.end() if item else 0, True
         elif line.lstrip().startswith('>') or (line.strip() and lines and lines[-1].strip() and quote):
             quoted = quote = True   # a quote runs on through its paragraph: Markdown's lazy continuation
         elif line[:1] in (' ', '\t') and line.strip() and after_text:

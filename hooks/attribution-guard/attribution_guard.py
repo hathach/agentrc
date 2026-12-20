@@ -8,8 +8,10 @@ import sys
 
 if __name__ == '__main__':
     RAW = sys.stdin.buffer.read()
-    # every Bash call reaches this hook: leave before importing even json unless the command can publish text
-    if not (b'commit' in RAW or (b'gh' in RAW and any(v in RAW for v in (b'create', b'edit', b'comment', b'review')))):
+    # every Bash call reaches this hook: leave before importing even json unless the command can publish text; a
+    # backslash-newline (JSON-escaped) may split any of its words
+    if not (b'commit' in RAW or b'\\\\\\n' in RAW or
+            (b'gh' in RAW and any(v in RAW for v in (b'create', b'edit', b'comment', b'review')))):
         sys.exit(0)
     import json
 
@@ -38,7 +40,9 @@ COMMIT_LONG = {'--message': 'm', '--file': 'F', '--template': '', '--reuse-messa
                '--pathspec-from-file': ''}
 GH_BODY = {'-b': 'm', '--body': 'm', '-F': 'f', '--body-file': 'f'}
 GH_FLAGS = {'--draft', '--fill', '--fill-first', '--fill-verbose', '--web', '--dry-run', '--no-maintainer-edit',
-            '--approve', '--comment', '--request-changes', '--edit-last', '--create-if-none', '--editor'}
+            '--approve', '--comment', '--request-changes', '--edit-last', '--create-if-none', '--editor',
+            '-d', '-e', '-f', '-w'}
+GH_REVIEW_FLAGS = GH_FLAGS | {'-a', '-c', '-r'}  # gh pr create takes a value after -a and -r
 GH = {'pr': {'create', 'edit', 'comment', 'review'}, 'issue': {'create', 'edit', 'comment'}}
 FILE_MAX = 1 << 20  # bytes
 
@@ -87,8 +91,8 @@ def value(word, bodies):
 
 
 def commands(toks, bodies):
-    """[(token indices of its words, stdin)] of the simple commands; None when the line holds a comment or a construct
-    this does not model."""
+    """[(token indices of its words, stdin)] of the simple commands; None when the line holds a comment, a here-document
+    HEREDOC did not cut (its body would read as commands) or a construct this does not model."""
     found, words, stdin, i = [], [], None, 0
     while i < len(toks):
         t = toks[i]
@@ -98,8 +102,10 @@ def commands(toks, bodies):
             if '(' in t or ')' in t:
                 return None
             if '<' in t or '>' in t:
+                if '<<' in t and t != '<<<' and not (t == '<<' and i + 1 < len(toks) and toks[i + 1] in bodies):
+                    return None
                 if t in STDIN:  # the last stdin redirection is what the command reads
-                    stdin = bodies.get(toks[i + 1]) if t == '<<' and i + 1 < len(toks) else None
+                    stdin = bodies[toks[i + 1]] if t == '<<' else None
                 i += 1
             else:
                 found.append((words, stdin))
@@ -137,7 +143,7 @@ def commit_parts(args):
     return parts
 
 
-def gh_parts(args):
+def gh_parts(args, flags):
     """[('m' body | 'f' file, raw value)] of a gh command's arguments, each option's value consumed with it: the word
     after any option not known to be a flag may be that option's value, so it is never read as a body option."""
     parts, i = [], 0
@@ -146,7 +152,7 @@ def gh_parts(args):
         name, eq, v = a.partition('=')
         long = a.startswith('--')
         kind = GH_BODY.get(name if long else a[:2])
-        if kind or (a.startswith('-') and not eq and (long or len(a) == 2) and a not in GH_FLAGS):
+        if kind or (a.startswith('-') and not eq and (long or len(a) == 2) and a not in flags):
             v = (v if eq else None) if long else a[2:].removeprefix('=') if len(a) > 2 else None
             if v is None:
                 i += 1
@@ -196,7 +202,8 @@ def texts(command, cwd):
                 continue
             commit, parts = True, commit_parts(words[n + 1:])
         elif words[0] == 'gh' and len(words) > 2 and words[2] in GH.get(words[1], ()):
-            commit, parts = False, gh_parts(words[3:])[-1:]  # gh takes the last body given
+            flags = GH_REVIEW_FLAGS if words[2] == 'review' else GH_FLAGS
+            commit, parts = False, gh_parts(words[3:], flags)[-1:]  # gh takes the last body given
         else:
             continue
         what = 'the commit message' if commit else 'the body'
