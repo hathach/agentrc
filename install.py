@@ -358,6 +358,13 @@ def plan_deny(data, install, owned):
     return [rule for rule in owned if rule not in gone] + added
 
 
+def read_settings():
+    """settings()'s text and data, {} for a missing or empty file."""
+    path = settings()
+    before = path.read_text(encoding='utf-8') if path.exists() else ''
+    return before, json.loads(before) if before else {}
+
+
 def plan_settings(names, install, statusline, keep_env=False, drop=(), owned=None):
     """(before, after) texts for registering or unregistering these hooks and
     the status line, and with --project AGENTRC_DIR, or None when nothing would
@@ -366,8 +373,7 @@ def plan_settings(names, install, statusline, keep_env=False, drop=(), owned=Non
     leaving a half job. keep_env: links of ours stay, so remove keeps AGENTRC_DIR. drop: hooks unregistered
     whatever the action. owned: with --permissions, plan_deny's argument; its result is returned beside the texts."""
     path = settings()
-    before = path.read_text(encoding='utf-8') if path.exists() else ''
-    data = json.loads(before) if before else {}
+    before, data = read_settings()
     if names or drop:
         hooks = data.setdefault('hooks', {})
         for name in drop:
@@ -677,7 +683,17 @@ def main(argv=None):
     if pending != owned:
         write_owned(pending)
     if planned:  # before the unlinks: a rerun after a failed write finds the dropped hooks only by their links
-        write_settings(*planned)
+        try:
+            write_settings(*planned)
+        except BaseException:
+            if pending:  # a rule left unwritten must not stay ours, or remove takes the user's identical one
+                try:
+                    deny = read_settings()[1].get('permissions', {}).get('deny', [])
+                except (OSError, ValueError, AttributeError):
+                    deny = pending  # unreadable: any of them may be there
+                if (held := [rule for rule in pending if rule in deny]) != pending:
+                    write_owned(held)
+            raise
     if kept != pending:
         write_owned(kept)
     for dst in orphaned:  # linked by an earlier install, before the project had the skill

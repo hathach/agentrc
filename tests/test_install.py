@@ -459,12 +459,35 @@ class InstallTest(unittest.TestCase):
                 mock.patch.object(install, 'write_settings', side_effect=OSError('disk full')), \
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
             install.main(['install', '--permissions'])
-        self.assertEqual(json.loads(record.read_text()), [retired, *install.PERMISSIONS], 'still ours for the rerun')
+        self.assertEqual(json.loads(record.read_text()), [retired], 'still ours for the rerun, the unwritten ones not')
         self.ok('install', '--permissions')
         self.assertEqual(self.settings()['permissions']['deny'], list(install.PERMISSIONS))
         self.assertEqual(json.loads(record.read_text()), list(install.PERMISSIONS))
         self.ok('remove', '--permissions')
         self.assertEqual(self.settings(), {})
+
+    def test_a_failed_settings_write_records_no_rule_it_left_out(self):
+        self.claude.mkdir()
+        path, record, mine = self.claude / 'settings.json', self.claude / install.OWNED, install.PERMISSIONS[0]
+        path.write_text('{}')
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'write_settings', side_effect=OSError('disk full')), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            install.main(['install', '--permissions'])
+        self.assertFalse(record.exists(), 'none of the rules reached settings.json')
+        path.write_text(json.dumps({'permissions': {'deny': [mine]}}))
+        self.ok('remove', '--permissions')
+        self.assertEqual(self.settings(), {'permissions': {'deny': [mine]}}, 'the user\'s own rule stays')
+
+        def cut_short(before, after):
+            path.write_text(after[:5])
+            raise OSError('disk full')
+        path.write_text('{}')
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'write_settings', side_effect=cut_short), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            install.main(['install', '--permissions'])
+        self.assertEqual(json.loads(record.read_text()), list(install.PERMISSIONS), 'unreadable: still possibly ours')
 
     def test_a_record_write_cut_short_keeps_the_previous_record(self):
         self.claude.mkdir()
