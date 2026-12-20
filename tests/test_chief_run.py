@@ -880,6 +880,8 @@ class ChiefRun(unittest.TestCase):
                 self.wait_until('the exit line', lambda: self.logged('launcher: exit 1 (launcher failed: OSError: disk full)'))
                 pid = int(r.stdout.split('launcher pid ')[1].split(',')[0])
                 self.wait_until('the launcher to exit', lambda: not pid_alive(pid))
+                self.assertEqual(self.texts()[-1], 'launcher: exit 1 (launcher failed: OSError: disk full) · report none'
+                                 f' · denied {"?" if denied is None else denied}')
                 rec = json.loads((self.out / 'run.json').read_text(encoding='utf-8'))
                 self.assertEqual((rec['exit'], rec['denied'], len(rec['denials'])), (1, denied, 6 if denied else 0))
 

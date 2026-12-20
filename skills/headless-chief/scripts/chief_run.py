@@ -474,6 +474,11 @@ def cost_field(c):
     return f'cost ${c["usd"]}' + (' (partial)' if c['status'] == 'partial' else '')
 
 
+def denied_field(count):
+    """The exit line's denial count, `?` when the stream left it unverified."""
+    return f'denied {"?" if count is None else count}'
+
+
 def exit_line(a, progress, code, reason, tail='report none', session=None, spend=None):
     """The run's last progress line, then its accounting end, so no warning lands after the exit line."""
     progress.line(f'launcher: exit {code} ({reason}) · {tail}')
@@ -561,7 +566,9 @@ def detached(a, run):
         why = f'launcher failed: {type(e).__name__}: {e}'
         try:
             traceback.print_exc()
-            exit_line(a, Progress(a.out / 'progress.log'), 1, why)
+            rec = getattr(getattr(a, 'accounting', None), 'rec', {})   # holds `denied` once claude has started
+            tail = f'report none · {denied_field(rec["denied"])}' if 'denied' in rec else 'report none'
+            exit_line(a, Progress(a.out / 'progress.log'), 1, why, tail)
         finally:   # a traceback or exit line it cannot write must not lose the end too
             if accounting := getattr(a, 'accounting', None):
                 accounting.finish(1, why)
@@ -750,8 +757,7 @@ def launch(a, task):
     spend = cost(a.out, sid, report)
     if count is None:
         warn('decisions', 'permission decisions missing or unreadable in the stream; denial count unverified')
-    denied = '?' if count is None else count
-    tail = f'report {report if body.strip() else "none"} · denied {denied} · {cost_field(spend)}'
+    tail = f'report {report if body.strip() else "none"} · {denied_field(count)} · {cost_field(spend)}'
     exit_line(a, progress, code, reason, tail, sid, spend)
     return code
 
