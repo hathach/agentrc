@@ -44,6 +44,7 @@ GH_FLAGS = {'--draft', '--fill', '--fill-first', '--fill-verbose', '--web', '--d
             '--approve', '--comment', '--request-changes', '--edit-last', '--create-if-none', '--editor',
             '-d', '-e', '-f', '-w'}
 GH_REVIEW_FLAGS = GH_FLAGS | {'-a', '-c', '-r'}  # gh pr create takes a value after -a and -r
+HELP = {'-h', '--help'}  # as an option, not another option's value: git and gh print usage and publish nothing
 GH = {'pr': {'create', 'edit', 'comment', 'review'}, 'issue': {'create', 'edit', 'comment'}}
 FILE_MAX = 1 << 20  # bytes
 
@@ -127,17 +128,21 @@ def commands(toks, bodies):
 
 
 def git_globals(args):
-    """The number of git's global option words leading args."""
-    n = 0
+    """(the number of git's global option words leading args, whether one of them asks for help)."""
+    n, help_ = 0, False
     while n < len(args) and args[n].startswith('-'):
+        help_ = help_ or args[n] in HELP
         n += 2 if args[n] in GIT_VALUED else 1
-    return n
+    return n, help_
 
 
 def commit_parts(args):
-    """[('m' message | 'f' file, raw value)] of git commit's arguments, each valued option's value consumed with it."""
+    """[('m' message | 'f' file | 'h' help, raw value)] of git commit's arguments, each valued option's value consumed
+    with it."""
     parts, i = [], 0
     while i < len(args) and args[i] != '--':
+        if args[i] in HELP:
+            parts.append(('h', args[i]))
         name, eq, v = args[i].partition('=')
         short = COMMIT_SHORT.fullmatch(args[i])
         if short or name in COMMIT_LONG:
@@ -152,11 +157,15 @@ def commit_parts(args):
 
 
 def gh_parts(args, flags):
-    """[('m' body | 'f' file, raw value)] of a gh command's arguments, each option's value consumed with it: the word
-    after any option not known to be a flag may be that option's value, so it is never read as a body option."""
+    """[('m' body | 'f' file | 'h' help, raw value)] of a gh command's arguments, each option's value consumed with it:
+    the word after any option not known to be a flag may be that option's value, so it is never read as a body option."""
     parts, i = [], 0
     while i < len(args):
         a = args[i]
+        if a in HELP:
+            parts.append(('h', a))
+            i += 1
+            continue
         name, eq, v = a.partition('=')
         long = a.startswith('--')
         kind = GH_BODY.get(name if long else a[:2])
@@ -201,21 +210,23 @@ def texts(command, cwd):
         return []
     line = [([toks[i] for i in w], set(w), stdin) for w, stdin in line]
     moved = any(words[0] in ('cd', 'pushd', 'popd') or words[0] == 'git' and
-                any(x.startswith('-C') for x in words[1:1 + git_globals(words[1:])]) for words, _, _ in line)
+                any(x.startswith('-C') for x in words[1:1 + git_globals(words[1:])[0]]) for words, _, _ in line)
     out = []
     for words, where, stdin in line:
-        if '-h' in words or '--help' in words:  # git and gh print usage and publish nothing
-            continue
         if words[0] == 'git':
-            n = 1 + git_globals(words[1:])
-            if words[n:n + 1] != ['commit']:
+            n, help_ = git_globals(words[1:])
+            if help_ or words[n + 1:n + 2] != ['commit']:
                 continue
-            commit, parts = True, commit_parts(words[n + 1:])
+            commit, parts = True, commit_parts(words[n + 2:])
         elif words[0] == 'gh' and len(words) > 2 and words[2] in GH.get(words[1], ()):
             flags = GH_REVIEW_FLAGS if words[2] == 'review' else GH_FLAGS
-            commit, parts = False, gh_parts(words[3:], flags)[-1:]  # gh takes the last body given
+            commit, parts = False, gh_parts(words[3:], flags)
         else:
             continue
+        if any(kind == 'h' for kind, _ in parts):
+            continue
+        if not commit:
+            parts = parts[-1:]  # gh takes the last body given
         what = 'the commit message' if commit else 'the body'
         messages = [value(v, bodies) for kind, v in parts if kind == 'm']
         if commit and messages:

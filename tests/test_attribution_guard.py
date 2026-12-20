@@ -142,9 +142,20 @@ class AttributionGuard(unittest.TestCase):
 
     def test_a_help_invocation_is_allowed(self):
         for command in (f"gh pr comment 3 --body '{GENERATED}' --help", f"gh issue create -h --body '{GENERATED}'",
-                        f"git commit -m Fix -m '{T}' -h", f"git commit --help -m Fix -m '{T}'"):
+                        f"git commit -m Fix -m '{T}' -h", f"git commit --help -m Fix -m '{T}'",
+                        f"git --help commit -m Fix -m '{T}'", f"git -c x.y=z -h commit -m Fix -m '{T}'"):
             self.allowed(command)
         self.denied(f"gh pr comment 3 --help; gh pr comment 3 --body 'Summary.\n\n{GENERATED}'", GENERATED)
+
+    def test_a_help_word_another_option_takes_as_its_value_is_no_help(self):
+        coauthor = 'Co-Authored-By: Claude <noreply@anthropic.com>'
+        self.denied(f"git commit -m --help -m '{coauthor}'", coauthor)
+        self.denied(f"git commit -m -h -m '{GENERATED}'", GENERATED)
+        self.denied(f"git commit --author -h -m Fix -m '{T}'")
+        self.denied(f"git commit -m Fix -m '{T}' -- -h")
+        self.denied(f"git -C -h commit -m Fix -m '{T}'")
+        self.denied(f"gh pr create --title --help --body 'Summary.\n\n{GENERATED}'", GENERATED)
+        self.denied(f"gh issue create -t -h -b 'Summary.\n\n{GENERATED}'", GENERATED)
 
     def test_a_line_with_a_comment_is_allowed(self):
         for command in (f"# example; git commit -m Fix -m '{GENERATED}'", f"git status # then; git commit -m Fix -m '{T}'",
