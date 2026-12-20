@@ -59,7 +59,8 @@ class AttributionGuard(unittest.TestCase):
                         f"FOO=1 git -c core.editor=true commit -q -m 'Fix x' -m \"Why it\\\"s so.\" -m '{T}'",
                         f"git commit -m \"$(cat <<'EOF'\nFix x (it's broken)\n\nWhy.\n\n{T}\nEOF\n)\"",
                         f"git commit -F - <<'EOF'\nFix x\n\n{T}\nEOF", 'git commit -F bad', 'git commit -Fbad',
-                        f'git commit --file={(self.root / "bad").as_posix()}', 'git commit -t tpl --trailer x -F bad'):
+                        f'git commit --file={(self.root / "bad").as_posix()}', 'git commit -t tpl --trailer x -F bad',
+                        f"git commit --mess='Fix x' --mes '{T}'", 'git commit --fil bad'):
             self.denied(command)
         self.denied("git commit -m Fix -m 'Co-authored-by:\n Claude <noreply@anthropic.com>'",
                     'Co-authored-by: Claude <noreply@anthropic.com>')
@@ -121,7 +122,7 @@ class AttributionGuard(unittest.TestCase):
         for command in (f"gh pr create --title t --body '{body}'", f"gh pr edit 3 -b '{body}'", f"gh pr comment 3 --body='{body}'",
                         'gh pr comment 3 --body-file body.md', 'gh pr review 3 -F body.md', f"gh issue edit 4 --body '{body}'",
                         f'gh issue create -t t -F {(self.root / "body.md").as_posix()}',
-                        f"gh issue comment 4 --body-file - <<'EOF'\n{body}\nEOF"):
+                        f"gh issue comment 4 --body-file - <<'EOF'\n{body}\nEOF", f"gh pr create -db '{body}'"):
             self.denied(command, GENERATED)
 
     def test_clean_and_discussing_text_passes(self):
@@ -156,6 +157,9 @@ class AttributionGuard(unittest.TestCase):
         self.denied(f"git -C -h commit -m Fix -m '{T}'")
         self.denied(f"gh pr create --title --help --body 'Summary.\n\n{GENERATED}'", GENERATED)
         self.denied(f"gh issue create -t -h -b 'Summary.\n\n{GENERATED}'", GENERATED)
+        self.denied(f"git commit --mess --help -m '{GENERATED}'", GENERATED)  # git reads --mess as --message
+        self.denied(f"gh pr create -dt --help -b '{GENERATED}'", GENERATED)  # pflag reads -dt as -d -t
+        self.allowed(f"gh pr create -dh -b 'Summary.\n\n{GENERATED}'")
 
     def test_a_line_with_a_comment_is_allowed(self):
         for command in (f"# example; git commit -m Fix -m '{GENERATED}'", f"git status # then; git commit -m Fix -m '{T}'",

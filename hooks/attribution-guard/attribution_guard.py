@@ -145,8 +145,9 @@ def commit_parts(args):
             return parts + [('h', args[i])]
         name, eq, v = args[i].partition('=')
         short = COMMIT_SHORT.fullmatch(args[i])
-        if short or name in COMMIT_LONG:
-            kind, v = (short[1], short[2]) if short else (COMMIT_LONG[name], v)
+        long = [k for k in COMMIT_LONG if name.startswith('--') and k.startswith(name)]  # git takes a unique prefix
+        if short or len(long) == 1:
+            kind, v = (short[1], short[2]) if short else (COMMIT_LONG[long[0]], v)
             if not (v or eq):
                 i += 1
                 v = args[i] if i < len(args) else None
@@ -163,6 +164,8 @@ def gh_parts(args, flags):
     parts, i = [], 0
     while i < len(args):
         a = args[i]
+        while a.startswith('-') and len(a) > 2 and f'-{a[1]}' in flags:  # pflag reads a short cluster's flags one by one
+            a = '-' + a[2:]
         if a in HELP:
             return parts + [('h', a)]
         name, eq, v = a.partition('=')
