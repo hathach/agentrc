@@ -536,6 +536,37 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(record.read_text(), before)
         self.assertEqual(sorted(path.name for path in self.claude.iterdir()), [install.OWNED], 'no sibling left')
 
+    def test_a_settings_write_cut_short_keeps_the_previous_settings(self):
+        self.claude.mkdir()
+        path, before, real_fdopen = self.claude / 'settings.json', json.dumps({'model': 'mine'}), os.fdopen
+        path.write_text(before)
+
+        def cut_short(fd, *args, **kwargs):
+            with real_fdopen(fd, *args, **kwargs) as out:
+                out.write('{\n ')
+                raise OSError('disk full')
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install.os, 'fdopen', side_effect=cut_short), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, 'disk full'):
+            install.write_settings(before, '{"permissions": {}}\n')
+        self.assertEqual(path.read_text(), before)
+        left = sorted(p.name for p in self.claude.iterdir())
+        self.assertEqual(left, ['settings.json', 'settings.json.before-agentrc'], 'no sibling left but the backup')
+
+    def test_a_linked_settings_file_keeps_its_link_and_mode(self):
+        self.claude.mkdir()
+        dotfiles = self.home / 'dotfiles'
+        dotfiles.mkdir()
+        (dotfiles / 'settings.json').write_text('{}')
+        os.chmod(dotfiles / 'settings.json', 0o644)
+        os.symlink(dotfiles / 'settings.json', self.claude / 'settings.json')
+        self.ok('install', '--permissions')
+        self.assertTrue((self.claude / 'settings.json').is_symlink())
+        self.assertEqual(self.settings()['permissions']['deny'], list(install.PERMISSIONS))
+        if os.name != 'nt':
+            self.assertEqual((dotfiles / 'settings.json').stat().st_mode & 0o777, 0o644)
+        self.assertEqual(sorted(p.name for p in dotfiles.iterdir()), ['settings.json'], 'no sibling left')
+
     # --- refusals ---------------------------------------------------------------
 
     def test_refuses_before_touching_anything(self):

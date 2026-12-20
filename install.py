@@ -60,6 +60,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -304,6 +305,25 @@ def settings():
     return PROJECT / SETTINGS_LOCAL if PROJECT else Path.home() / '.claude' / 'settings.json'
 
 
+def replace_text(path, text):
+    """Write text to path through a sibling replaced whole, so a write cut short leaves the previous file; a
+    symlinked path keeps its link and the file it points at gets the text, with that file's mode."""
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.agentrc-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        if path.exists():
+            os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
 def read_owned():
     path = settings().with_name(OWNED)
     try:
@@ -318,18 +338,7 @@ def read_owned():
 def write_owned(owned):
     path = settings().with_name(OWNED)
     if owned:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # a sibling replaced whole: a write cut short must not leave a record read_owned() refuses
-        fd, tmp = tempfile.mkstemp(prefix='.agentrc-', dir=path.parent)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as out:
-                out.write(json.dumps(owned, indent=2) + '\n')
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            os.unlink(tmp)
-            raise
+        replace_text(path, json.dumps(owned, indent=2) + '\n')
         print(f'updated {path}')
     elif path.exists():
         path.unlink()
@@ -423,8 +432,7 @@ def write_settings(before, after):
     backup = path.with_name(path.name + '.before-agentrc')
     if before and not backup.exists() and not PROJECT:  # in a work tree it would be one more untracked file
         backup.write_text(before, encoding='utf-8')
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(after, encoding='utf-8')
+    replace_text(path, after)
     print(f'updated {path}')
 
 
