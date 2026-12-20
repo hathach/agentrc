@@ -307,18 +307,19 @@ def settings():
     return PROJECT / SETTINGS_LOCAL if PROJECT else Path.home() / '.claude' / 'settings.json'
 
 
-def replace_text(path, text):
+def replace_text(path, text, like=None):
     """Write text to path through a sibling replaced whole, so a write cut short leaves the previous file; a
-    symlinked path keeps its link and the file it points at gets the text, with that file's access (copy_access)."""
+    symlinked path keeps its link and the file it points at gets the text, with the access (copy_access) of like, by
+    default that file."""
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    like = path if path.exists() else None
+    like = like.resolve() if like else path if path.exists() else None
     tmp = path.with_name(f'.agentrc-{os.urandom(6).hex()}')
     fd = create(tmp, 0o600, like)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as out:
             if like:  # before the text, which may need the group or an ACL to stay private
-                copy_access(path, tmp)
+                copy_access(like, tmp)
             out.write(text)
             out.flush()
             os.fsync(out.fileno())
@@ -493,17 +494,9 @@ def write_settings(before, after):
         print(f'removed {path}')
         return
     backup = path.with_name(path.name + '.before-agentrc')
-    if before and not backup.exists() and not PROJECT:  # in a work tree it would be one more untracked file
-        # owner-only until copy_access: the group's bits wait for the group, and other's for src's ACL, if any
-        mode = stat.S_IMODE(path.stat().st_mode) & stat.S_IRWXU
-        fd = create(backup, mode, path)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as out:
-                copy_access(path, backup)
-                out.write(before)
-        except BaseException:  # an empty or partial backup would stand for the settings in every later run
-            discard(backup)
-            raise
+    # lexists: replace_text would follow a dangling link there; in a work tree it would be one more untracked file
+    if before and not os.path.lexists(backup) and not PROJECT:
+        replace_text(backup, before, like=path)  # whole: a partial backup would stand for the settings in later runs
     replace_text(path, after)
     print(f'updated {path}')
 

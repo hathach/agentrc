@@ -580,6 +580,8 @@ class InstallTest(unittest.TestCase):
         calls, real = [], os.replace
 
         def replace(src, dst):
+            if Path(dst).name != 'settings.json':  # the backup's replace
+                return real(src, dst)
             calls.append(dst)
             if len(calls) <= fails:
                 raise PermissionError(13, 'held open', str(dst))
@@ -808,7 +810,7 @@ class InstallTest(unittest.TestCase):
         path.write_text(before)
 
         def copy_access(src, dst):
-            if Path(dst) == backup:
+            if not backup.exists():  # the backup's sibling
                 os.chmod(dst, stat.S_IREAD)  # as copy_access leaves a read-only settings file's copy on Windows
                 raise OSError('access refused')
             real(src, dst)
@@ -821,6 +823,38 @@ class InstallTest(unittest.TestCase):
             install.write_settings(before, after)
         self.assertEqual((path.read_text(), backup.read_text()), (after, before))
 
+    def test_a_backup_write_killed_before_its_replace_leaves_no_backup(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        backup = self.claude / 'settings.json.before-agentrc'
+        path.write_text(before)
+
+        def killed(src, dst):  # as SIGKILL or a power loss would stop the run there, no handler run
+            raise SystemExit('killed')
+        with mock.patch.object(Path, 'home', return_value=self.home), mock.patch.object(install, 'discard'), \
+                mock.patch.object(install.windows, 'replace', killed), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            install.write_settings(before, after)
+        left = sorted(p.name for p in self.claude.iterdir())
+        self.assertEqual((path.read_text(), left[0][:9], left[1:]), (before, '.agentrc-', ['settings.json']),
+                         'a stray sibling, no backup')
+        with mock.patch.object(Path, 'home', return_value=self.home), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), backup.read_text()), (after, before))
+
+    def test_a_dangling_link_at_the_backup_name_is_left_alone(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        backup, elsewhere = self.claude / 'settings.json.before-agentrc', self.home / 'elsewhere'
+        path.write_text(before)
+        try:
+            backup.symlink_to(elsewhere)
+        except OSError:
+            self.skipTest('no symlinks here')
+        with mock.patch.object(Path, 'home', return_value=self.home), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), backup.is_symlink(), elsewhere.exists()), (after, True, False))
+
     def test_on_windows_the_backup_and_the_sibling_are_born_with_the_settings_dacl(self):
         self.claude.mkdir()
         path, created = self.claude / 'settings.json', []
@@ -828,15 +862,15 @@ class InstallTest(unittest.TestCase):
         path.write_text(before)
 
         def create(name, like=None):  # windows.create stood in for: its DACL is CreateFileW's, tested beside it
-            created.append((name.name if name.name.endswith('agentrc') else name.name[:9], like))
+            created.append((name.name[:9], like))
             return os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         with mock.patch.object(Path, 'home', return_value=self.home), mock.patch.object(install.os, 'name', 'nt'), \
                 mock.patch.object(install.windows, 'create', create), contextlib.redirect_stdout(io.StringIO()):
             install.write_settings(before, after)
             install.write_owned(['Bash(rm:*)'])
         self.assertEqual(path.read_text(), after)
-        self.assertEqual(created, [('settings.json.before-agentrc', path), ('.agentrc-', path),
-                                   ('.agentrc-', None)], 'a first ownership record has no DACL to take')
+        self.assertEqual(created, [('.agentrc-', path), ('.agentrc-', path), ('.agentrc-', None)],
+                         'the backup\'s sibling and the settings\'; a first ownership record has no DACL to take')
 
     def test_a_sibling_already_in_the_settings_mode_is_not_chmodded(self):
         self.claude.mkdir()
