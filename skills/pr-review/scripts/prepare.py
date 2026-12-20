@@ -122,6 +122,7 @@ BULLET = re.compile(r'[-*+](?:\s+(.*))?')
 FENCE = re.compile(r' {0,3}(`{3,}|~{3,})(.*)')
 LIMIT = re.compile(r'[-*+]\s+([^:\s]+):\s*(.*)')
 LIMITS = {'nits': 'nitCap'}
+LIMIT_MAX = 2**53 - 1  # JS Number.MAX_SAFE_INTEGER: the workflow holds a larger cap inexactly or as Infinity
 REGULAR = {'100644', '100755'}
 
 
@@ -420,7 +421,12 @@ def parse_review(text, where):
             raise Unusable(f'{where}: its `## Limits` names {m[1]} twice; {fix}')
         if not re.fullmatch(r'[0-9]+', m[2].strip()):
             raise Unusable(f'{where}: its `## Limits` gives {m[1]} {m[2].strip()!r}, not a nonnegative integer; {fix}')
-        caps[LIMITS[m[1]]] = int(m[2])
+        digits = m[2].strip().lstrip('0') or '0'
+        # The length test first: int() refuses a string past sys.get_int_max_str_digits().
+        if len(digits) > len(str(LIMIT_MAX)) or int(digits) > LIMIT_MAX:
+            raise Unusable(f'{where}: its `## Limits` gives {m[1]} over {LIMIT_MAX}, the largest the workflow holds; '
+                           f'{fix}')
+        caps[LIMITS[m[1]]] = int(digits)
     policy = '\n'.join(line for name, body in sections if name not in ('Dimensions', 'Limits') for line in body).rstrip()
     return {'dimensions': dimensions, 'policy': policy or None, **caps}
 

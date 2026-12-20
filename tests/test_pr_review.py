@@ -841,6 +841,8 @@ class ParseReview(unittest.TestCase):
         self.assertEqual(self.parse('## Dimensions\n\n- only\n'), {'dimensions': ['only'], 'policy': None, 'nitCap': None})
         self.assertEqual(self.parse('# T\r\n## Dimensions\r\n- crlf\r\n## Limits\r\n- nits: 0\r\n')['nitCap'], 0)
         self.assertEqual(self.parse('## Dimensions\n- a\n## Limits\n')['nitCap'], None, 'no nits entry is uncapped')
+        self.assertEqual(self.parse(f'## Dimensions\n- a\n## Limits\n- nits: {"0" * 5000}{prepare.LIMIT_MAX}\n')['nitCap'],
+                         prepare.LIMIT_MAX, 'leading zeros count for nothing')
 
     def test_a_heading_inside_a_fence_is_content(self):
         example = '## Example\n\n````md\n## Dimensions\n```\n- not a dimension\n````\n\n~~~\n## Limits\n~~~\n'
@@ -868,6 +870,9 @@ class ParseReview(unittest.TestCase):
             '## Dimensions\n- a\n## Limits\n- nits: -1\n': "`## Limits` gives nits '-1', not a nonnegative integer",
             '## Dimensions\n- a\n## Limits\n- nits: five\n': "`## Limits` gives nits 'five', not a nonnegative integer",
             '## Dimensions\n- a\n## Limits\n- nits:\n': "`## Limits` gives nits '', not a nonnegative integer",
+            f'## Dimensions\n- a\n## Limits\n- nits: {prepare.LIMIT_MAX + 1}\n': f'`## Limits` gives nits over {prepare.LIMIT_MAX}',
+            '## Dimensions\n- a\n## Limits\n- nits: ' + '9' * 309 + '\n': f'`## Limits` gives nits over {prepare.LIMIT_MAX}',
+            '## Dimensions\n- a\n## Limits\n- nits: ' + '9' * 4301 + '\n': f'`## Limits` gives nits over {prepare.LIMIT_MAX}',
             '## Dimensions\n- a\n' + 'x' * prepare.REVIEW_MAX: f'is {prepare.REVIEW_MAX + 18} bytes, over {prepare.REVIEW_MAX}',
         }
         for text, why in cases.items():
