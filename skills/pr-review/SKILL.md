@@ -213,9 +213,12 @@ recipe does not settle, go to step 7 with their error or `why`.
 3. `review`: the `pr-review` workflow with `{pr, repo, head, mergeBase, scopeBase, mode,
    groups, factsDir: <prepare's facts file's directory>, hil: {choice: 'none'}
    or {choice: 'boards', boards: [rows]}, hardwareRelevant, autoPost,
-   recheckFrom?, dimensions?, shell?}` (`mode: 'discussion'` for prepare's `same`;
-   `recheckFrom` is prepare's, set only on the recheck of step 6.4). `dimensions`
-   comes from the project's instruction file when it names review dimensions.
+   recheckFrom?, shell?}` (`mode: 'discussion'` for prepare's `same`;
+   `recheckFrom` is prepare's, set only on the recheck of step 6.4). The review rules are the base branch's
+   `REVIEW.md` (prepare's `review`), which the workflow reads itself from `--check`'s pins: a PR that edits
+   `REVIEW.md` is reviewed under the base copy, and without one the generic dimensions apply. Its `nitCap` keeps at
+   most N new nit findings per run, before grouping (duplicate scan findings can take more than one slot); it never
+   caps defects, carried findings, other reviewers' claims or nits across reviews.
    `shell: 'powershell'` on a Windows host that runs no bash, as pr-babysit's `ARGUMENTS.md` `shell` describes: its
    relay commands are then Windows PowerShell under `python`; a relay without the launch's shell blocks `check-failed`
    naming the other value.
@@ -245,11 +248,12 @@ recipe does not settle, go to step 7 with their error or `why`.
       from the launcher's checkout top level; its `head` other than that one stops the recheck before anything is
       posted ("head moved after repair"). A base merge prepare refuses is reported with the recheck pending. Steps
       1 to 4 then run on the recheck's head, its hardware rows from runs on that head.
-7. Report the verdict and its reasons, the counts, coverage lost, the CI and
+7. Report the verdict and its reasons, the review rules (`review.source`, or "generic dimensions"), the counts,
+   coverage lost, the CI and
    HIL rows, the receipts, `post.py`'s `firstLineUnchecked`
    and `resolved` (each thread it resolved, deferred, held or found resolved),
-   and the result's `heldThreads`; never the draft's text. A recheck also
-   reports its scope base and `suppressedNits`, the new nits it did not raise.
+   and the result's `heldThreads` and `suppressedNits`, the new nits not raised (on a recheck, or past the nit cap);
+   never the draft's text. A recheck also reports its scope base.
    Under auto-fix also the repair state,
    whether the repair took this run's review or reused submitted review `repair.submittedReview`,
    the answers the closing plain `post.py` skipped as stale and the pending review it left, which blocks
