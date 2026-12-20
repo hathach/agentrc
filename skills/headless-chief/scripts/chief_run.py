@@ -354,7 +354,7 @@ class Denials:
             try:   # one bad entry must not lose the rest
                 self.entry(kind, e, results)
             except Exception:   # noqa: BLE001
-                continue
+                self.unread |= kind != 'assistant'   # a bad tool_use loses a call's name, not a decision
         for call in results:   # no longer in flight
             self.calls.pop(call, None)
 
@@ -714,7 +714,10 @@ def launch(a, task):
                 try:   # its own: a record Tasks cannot read can still carry a denial
                     if isinstance(event, dict):
                         denials.event(event)
+                    else:   # the line may have held a decision
+                        denials.unread = True
                 except Exception as e:   # noqa: BLE001
+                    denials.unread = True
                     unusable(e, raw)
             rc = child.wait()
         except BaseException:   # the exit line must not come while chief still runs in the worktree

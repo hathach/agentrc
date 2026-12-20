@@ -1345,5 +1345,17 @@ class ChiefRun(unittest.TestCase):
                 self.assertEqual(self.run_it().returncode, 0)
                 self.assertIn(' · denied ? · cost ', self.texts()[-1])
 
+    def test_a_record_or_entry_it_cannot_read_leaves_the_count_unverified_after_an_accept(self):
+        accept = {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'a'}]},
+                  'tool_result_meta': [{'id': 'a', 'permission_decision': {'decision': 'accept'}}]}
+        for name, later in (('undecodable line', '{"type": "user", "tool_result_meta": [\n'), ('not an object', '[1]\n'),
+                            ('bad meta entry', {**accept, 'tool_result_meta': [{'id': 'a', 'permission_decision': {'decision': 'accept'}}, None]})):
+            with self.subTest(name):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.stream(init(), accept, later, result())
+                self.assertEqual(self.run_it().returncode, 0)
+                self.assertIn(' · denied ? · cost ', self.texts()[-1])
+                self.assertIsNone(json.loads((self.out / 'run.json').read_text(encoding='utf-8'))['denied'])
+
 if __name__ == '__main__':
     unittest.main()
