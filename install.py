@@ -693,9 +693,8 @@ def main(argv=None):
                     deny = data.get('permissions', {}).get('deny', []) if text or not settings().exists() else None
                 except (OSError, ValueError, AttributeError):
                     deny = None
-                if not isinstance(deny, list):
-                    deny = pending  # unreadable or emptied by the failed write: any of them may be there
-                if (held := [rule for rule in pending if rule in deny]) != pending:
+                # a non-list deny is unreadable or emptied by the failed write: any of them may be there
+                if isinstance(deny, list) and (held := [rule for rule in pending if rule in deny]) != pending:
                     with contextlib.suppress(OSError):  # the record stays pending; the settings error is the one to raise
                         write_owned(held)
             raise
