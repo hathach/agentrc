@@ -389,7 +389,7 @@ class Denials:
             return
         self.seen.add(call)
         name, said = self.calls.get(call, ('?', ''))
-        rec = {'tool': tool or name, 'input': said, 'by': self.BY.get(kind, kind),
+        rec = {'id': call, 'tool': tool or name, 'input': said, 'by': self.BY.get(kind, kind),
                'reason': one_line(reason or 'no reason given', 120)}
         n = len(self.seen)
         if n <= self.KEPT:
