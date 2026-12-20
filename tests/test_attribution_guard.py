@@ -71,6 +71,11 @@ class AttributionGuard(unittest.TestCase):
         self.denied(f"git commit -F - <<'A' <<'B'\nFix\nA\nFix\n\n{T}\nB")
         self.denied(f"git commit -F - <<< Clean <<'A'\nFix\n\n{T}\nA")
 
+    def test_a_redirection_on_another_descriptor_is_not_stdin(self):
+        self.allowed(f"gh pr comment 3 -F - <<'GOOD' 3<<'OTHER'\nClean body\nGOOD\n{GENERATED}\nOTHER")
+        self.denied(f"git commit -F - 0<<'A'\nFix\n\n{T}\nA")
+        self.denied(f"git commit -F - 3<<'A' <<'B' 2>&1\nFix\nA\nFix\n\n{T}\nB")
+
     def test_a_here_document_ends_only_at_its_exact_delimiter(self):
         for command in (f"git commit -F - <<'A'\nFix\nA \n\n{T}\nA", f"git commit -F - <<'A'\nFix\n\tA\n\n{T}\nA",
                         f"git commit -F - <<-'A'\n\tFix\n\n\t{T}\n\tA"):
@@ -123,6 +128,12 @@ class AttributionGuard(unittest.TestCase):
                         f"git commit -m 'Fix' -m '{T}", f"bash -c \"git commit -m 'Fix x' -m '{T}'\"",
                         'gh pr comment 3 --body "$BODY"', "git commit -F \"$(cat <<'EOF'\nFix\nEOF\n)\""):
             self.allowed(command)
+
+    def test_a_help_invocation_is_allowed(self):
+        for command in (f"gh pr comment 3 --body '{GENERATED}' --help", f"gh issue create -h --body '{GENERATED}'",
+                        f"git commit -m Fix -m '{T}' -h", f"git commit --help -m Fix -m '{T}'"):
+            self.allowed(command)
+        self.denied(f"gh pr comment 3 --help; gh pr comment 3 --body 'Summary.\n\n{GENERATED}'", GENERATED)
 
     def test_a_line_with_a_comment_is_allowed(self):
         for command in (f"# example; git commit -m Fix -m '{GENERATED}'", f"git status # then; git commit -m Fix -m '{T}'",

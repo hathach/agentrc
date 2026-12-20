@@ -105,7 +105,10 @@ def commands(toks, bodies):
                 if '<<' in t and t != '<<<' and not (t == '<<' and i + 1 < len(toks) and toks[i + 1] in bodies):
                     return None
                 if t in STDIN:  # the last stdin redirection is what the command reads
-                    stdin = bodies[toks[i + 1]] if t == '<<' else None
+                    # shlex splits `3<<` into `3` and `<<`: after a non-zero number, which fd it redirects is unknown
+                    fd = toks[i - 1] if words and words[-1] == i - 1 else ''
+                    other = fd.isdigit() and fd.strip('0')
+                    stdin = bodies[toks[i + 1]] if t == '<<' and not other else None
                 i += 1
             else:
                 found.append((words, stdin))
@@ -196,6 +199,8 @@ def texts(command, cwd):
                 any(x.startswith('-C') for x in words[1:1 + git_globals(words[1:])]) for words, _, _ in line)
     out = []
     for words, where, stdin in line:
+        if '-h' in words or '--help' in words:  # git and gh print usage and publish nothing
+            continue
         if words[0] == 'git':
             n = 1 + git_globals(words[1:])
             if words[n:n + 1] != ['commit']:
