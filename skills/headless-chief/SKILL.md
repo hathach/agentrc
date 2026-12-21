@@ -24,6 +24,12 @@ denied. The Workflow tool loads a script only from a path chief may read without
 script passes Read allow rules, never a writable `--add-dir`, for the installed workflows, the directories their links
 resolve to and `agentrc-emit` in the worktree's git common dir.
 
+In every mode the script also passes `--disallowedTools` with its `CHIEF_DENY` rules: merging a PR, approving one and
+dismissing a review through `gh`, typed directly. They are session rules, so chief, its units and a workflow's agents
+are all refused those, each refusal counted in `denied`; pr-babysit's `merge.py` runs `gh` itself and still merges
+under a merge grant.
+These are mistake guards; see [README](../../README.md)'s `--permissions` limitations.
+
 **Auto-mode pilot.** Bypass stays the documented default until a pilot record shows chief runs in auto mode
 unattended: three consecutive clean runs each of a full pr-babysit and a full HIL run, clean meaning no denial of an
 action the task was entitled to (the exit line's `denied` count and `run.json`'s `denials` name each) and no turn ended

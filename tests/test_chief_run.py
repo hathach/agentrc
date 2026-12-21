@@ -191,6 +191,9 @@ class ChiefRun(unittest.TestCase):
         self.assertEqual(Path((self.fake / 'cwd').read_text()).resolve(), self.worktree.resolve())
         self.assertEqual(json.loads((self.fake / 'argv.json').read_text()),
                          ['-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose',
+                          '--disallowedTools', 'Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)',
+                          'Bash(gh pr review *--approve*)', 'Bash(gh pr review -a*)', 'Bash(gh pr review * -a*)',
+                          'Bash(gh api *reviews/*/dismissals*)', 'Bash(gh api *event=APPROVE*)',
                           '--permission-mode', 'bypassPermissions'])
         env = json.loads((self.fake / 'env.json').read_text())
         self.assertNotIn('CLAUDECODE', env)
@@ -1248,6 +1251,8 @@ class ChiefRun(unittest.TestCase):
         self.assertEqual(self.run_it('--permission-mode', 'auto').returncode, 0)
         argv = json.loads((self.fake / 'argv.json').read_text())
         self.assertEqual(argv[argv.index('--permission-mode'):], ['--permission-mode', 'auto', '--settings', str(chief_run.PROFILE)])
+        deny = ['--disallowedTools', *chief_run.CHIEF_DENY]
+        self.assertEqual(argv[argv.index(deny[0]):][:len(deny)], deny)
         self.assertEqual(chief_run.PROFILE, SCRIPT.resolve().parents[1] / 'auto-profile.json')
         self.assertFalse([t for t in self.texts() if t.startswith('launcher: denied')])
         self.assertIn(' · denied 0 · cost ', self.texts()[-1])
@@ -1257,7 +1262,9 @@ class ChiefRun(unittest.TestCase):
             with self.subTest(mode):
                 shutil.rmtree(self.out)
                 self.assertEqual(self.run_it(*(['--permission-mode', mode] if mode else [])).returncode, 0)
-                self.assertNotIn('--settings', json.loads((self.fake / 'argv.json').read_text()))
+                argv = json.loads((self.fake / 'argv.json').read_text())
+                self.assertNotIn('--settings', argv)
+                self.assertEqual(argv[argv.index(deny[0]):][:len(deny)], deny)
 
     def test_the_tracked_profile_adds_to_the_default_environment_and_never_waits_on_a_prompt(self):
         profile = json.loads(self.module().PROFILE.read_text(encoding='utf-8'))
