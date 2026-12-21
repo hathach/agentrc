@@ -78,15 +78,16 @@ def inner(cols, item):
     return [j for j in range(item.end(1), item.end()) if cols[j] != ' ' and cols[j - 1] == ' ']
 
 
-def held(depth, items):
-    """The quote's state after a line that leaves items, list items' content indents, open at depth: None for none."""
-    return (None, depth, 0, items) if items else None
+def held(depth, items, empty=False):
+    """The quote's state after a line that leaves items, list items' content indents, open at depth, the innermost one
+    empty if it opened on that line with no text: None for none."""
+    return (None, depth, 0, items, empty) if items else None
 
 
 def quoted_line(line, fence, para):
     """(the paragraph text a quote's line leaves open, (quote depth, its text's indent) or None, the quote's state after
     it: (the fence open in it or None, quote depth, the fence's content indent, its open list items' content indents,
-    innermost last) or None).
+    innermost last, whether that innermost item opened empty on this line) or None).
     para is that paragraph before the line: a line quoted less continues it lazily, and an underline is setext only at
     its depth and indent. The fence closes with its quote or item, at a line quoted less or indented less. A line
     indents from the content of the innermost item it reaches and closes those it is left of, unless it continues the
@@ -97,6 +98,8 @@ def quoted_line(line, fence, para):
     rest, depth = line[marks.end():], marks[0].count('>')
     lead = len(rest) - len(rest.lstrip(' '))
     items = fence[3] if fence and depth == fence[1] else ()
+    if items and fence[4] and not rest.strip():  # an item begins with at most one blank line: this one ends it empty
+        items = items[:-1]
     reached = tuple(i for i in items if i <= lead) if rest.strip() else items
     if fence and fence[0] and (depth < fence[1] or rest.strip() and lead < fence[2]):
         fence = None
@@ -117,7 +120,7 @@ def quoted_line(line, fence, para):
     left = held(depth, reached)  # any other block closes the items the line is left of
     if m and not (m[1][0] == '`' and '`' in rest[m.end():]):
         stack = (*reached, *inner(rest, item), item.end()) if item else reached
-        return None, (m[1], depth, item.end() if item else base, stack)
+        return None, (m[1], depth, item.end() if item else base, stack, False)
     if not rest.strip() or BREAK.match(rest, base):
         return None, left
     if para and depth < para[0] and not LIST_ITEM.match(rest):
@@ -130,8 +133,11 @@ def quoted_line(line, fence, para):
     if opened:  # indented code opens no paragraph; the next line in its item indents from the item's content
         return None, held(depth, (*reached, *inner(rest, opened), opened.end()))
     # an item that cannot interrupt the paragraph in its own container is paragraph text
-    if EMPTY_ITEM.match(rest, base):
-        return (para, inside) if same and not rest[:para[1]].strip() and not interrupting(rest) else (None, left)
+    empty = EMPTY_ITEM.match(rest, base)
+    if empty and same and not rest[:para[1]].strip() and not interrupting(rest):
+        return para, inside
+    if empty:  # an item that starts with a blank line: its content one past its last marker, whatever spaces follow
+        return None, held(depth, (*reached, *inner(rest, empty), len(rest.rstrip(' ')) + 1), True)
     nested = LIST_TEXT.match(rest, base)
     if nested and not (same and not item_after_text(rest, lead, para[1])):
         return (depth, nested.end()), held(depth, (*reached, *inner(rest, nested), nested.end()))
