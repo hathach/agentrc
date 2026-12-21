@@ -121,8 +121,9 @@ the launcher keeps that line in a file for `ci_approval.py report --step-result`
 withheld (§4 step 7). An `approve` that ends with no output line (killed or crashed) leaves no line to keep: the
 launcher runs `report` without `--step-result`, which reads the inspection no approve record read as `not-approved`,
 each inspected run `not-processed` unless an earlier approve settled it, or `uncertain` when an earlier POST was sent
-and never settled, and earlier approves apart; an approve that recorded before dying reads `approve` with `coverage`
-`incomplete`. An approval is never a HIL row or green CI: the run reads CI as it stands after it (§4 step 1).
+and never settled, and earlier approves apart; an approve that recorded before dying reads `approve`, with `coverage`
+`incomplete` when it stopped before some runs. An approval is never a HIL row or green CI: the run reads CI as it
+stands after it (§4 step 1).
 
 ## 2. Read the choices
 
@@ -319,11 +320,8 @@ recipe does not settle, go to step 7 with their error or `why`.
    prints (the head the approval step ran on: a recheck's head gets no approval of its own, and this outcome stays
    under the task's head, apart from the recheck's verdict), with `--step-result` a file holding the handed-in
    `held: []` or `{"error"}` when there is one: its
-   `result` (`not-inspected`: that approval was not inspected for the head; `not-approved`: inspected, and no approve
-   recorded after the inspection, as when the approve ended before recording (§1), its runs listed `not-processed`, or
-   `uncertain` when an earlier POST was sent and never settled; an approve that recorded and then died reads `approve`
-   with `coverage` `incomplete`),
-   `refused` or `error`, `coverage` (`incomplete`: the approve stopped before some runs, listed `not-processed`;
+   `result` (as defined by the `report` contract in `ci_approval.py`'s module docstring), `refused` or `error`,
+   `coverage` (`incomplete`: the approve stopped before some runs, listed `not-processed`;
    `unknown`: the inspection it read can no longer be read), the runs approved, failed with their reasons, no longer
    held (never counted as approved), withheld with their reasons, not processed, and uncertain,
    and its `earlier` launches' outcomes apart, never as this launch's; its own `{"error"}` is reported verbatim with
