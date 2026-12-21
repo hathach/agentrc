@@ -59,6 +59,8 @@ credit_guard = importlib.util.module_from_spec(spec)   # its waiting hooks' reco
 spec.loader.exec_module(credit_guard)
 
 PROFILE = Path(__file__).resolve().parents[1] / 'auto-profile.json'
+# a merge chief or an agent it starts types; pr-babysit's merge.py, a script, runs its own
+MERGE_DENY = ('Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)')
 MARKER = 'chief: '
 TASK_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/#-]{0,159}')
 RELAUNCH = [sys.executable, *sys.orig_argv[1:], '--_detached']   # this command again, as the launcher
@@ -646,7 +648,8 @@ def chief_reads(worktree):
 def launch(a, task):
     # Windows: CreateProcess would try only claude.exe, and the working directory and System32 before PATH
     claude = on_path('claude', ('.exe', '.cmd', '.bat'))
-    cmd = [claude, '-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose']
+    cmd = [claude, '-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose',
+           '--disallowedTools', *MERGE_DENY]
     if reads := chief_reads(a.worktree):
         cmd += ['--allowedTools', *reads]
     if a.permission_mode:
