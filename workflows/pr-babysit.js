@@ -1151,6 +1151,10 @@ const relayOnce = async (prompt, opts, retryPrompt = prompt) => {
   const r = await relayRun(prompt, opts)
   return retriable(r) ? (await relayRetry(retryPrompt, opts)) ?? r : r
 }
+// reply.py's refusal of a body carrying attribution, made before any call: lib/attribution.py's refusal() and RULE. The
+// line it quotes can name a rate limit.
+const ATTRIBUTION_REFUSAL = /^body carries .+: never add AI-agent attribution or session trailers; the user is the sole author$/
+const refusedBody = (r) => !r.sent && !r.posted && ATTRIBUTION_REFUSAL.test(r.error || '')
 const settles = (r) => r.verified === true && r.replyId !== null &&
   (r.kind === 'issue' || r.kind === 'review-body' || (r.kind === 'review' && r.resolved === true))
 // A rerun is safe: reply.py reuses a reply of ours rather than post again, and a rerun of the same request replays
@@ -1172,7 +1176,7 @@ const runReplyScript = (label, mode, task, rules, payload) => {
   }
   return run(label, task).then(async out => out && !out.transport ? out : (await replayed()) ?? out).then(out => {
     // reply.py names a rate limit only in error text: the line's, or a sealed receipt's when it struck mid-batch.
-    const said = !out ? undefined : (out.error ? [out.error] : out.receipts.map(r => r.error)).find(e => e && /rate limit|HTTP 429/i.test(e))
+    const said = !out ? undefined : (out.error ? [out.error] : out.receipts.filter(r => !refusedBody(r)).map(r => r.error)).find(e => e && /rate limit|HTTP 429/i.test(e))
     if (said) noteLimit({ error: `reply.py: ${said}`, observedAt: null, resetAt: null, secondary: /secondary/i.test(said) })
     if (out && out.error && out.pendingReview && !pendingReview) pendingReview = { review: out.pendingReview.id, login: out.pendingReview.login, detail: out.error }
     return out
@@ -2423,6 +2427,8 @@ const publishReplies = async (label, drafts, how, cycle, digestOf) => {
       else log(`cycle ${cycle}: ${label} receipt for comment ${commentId} says none and a POST — not trusted`)
       continue
     }
+    // The body offered is unpostable: the caller's, since an earlier offer of it may still have landed.
+    if (r.replyId === null && r.kind === null && refusedBody(r)) { repair(commentId, null, r.error); continue }
     if (settles(r)) { pay(commentId, how, digestOf.get(commentId), sonarNotes.get(commentId)); settled.add(commentId); replied.push(commentId) }
     else if (r.verified === false && r.replyId !== null) repair(commentId, r.replyId, r.error || 'read-back mismatch')
     else if (r.verified === null && r.replyId !== null) log(`cycle ${cycle}: reply ${r.replyId} to comment ${commentId} could not be read back (${r.error}) — retried next cycle`)

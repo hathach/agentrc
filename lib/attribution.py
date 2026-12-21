@@ -92,10 +92,14 @@ def quoted_line(line, fence, para):
     same = bool(para) and depth == para[0]
     if same and not rest[:para[1]].strip() and BLOCK.match(rest, para[1]):
         return None, None
-    if EMPTY_ITEM.match(rest):  # a lone marker in the paragraph's own container cannot interrupt it: paragraph text
-        return para if same and not rest[:para[1]].strip() and len(rest.split()) == 1 else None, None
+    if EMPTY_ITEM.match(rest):  # an item that cannot interrupt the paragraph in its own container is paragraph text
+        return para if same and not rest[:para[1]].strip() and not interrupting(rest) else None, None
     items = LIST_TEXT.match(rest)
-    return (depth, items.end()) if items else para if same else (depth, 0), None
+    if items:
+        return (depth, items.end()), None
+    if same:
+        return para, None
+    return None if len(rest) - len(rest.lstrip(' ')) >= 4 else (depth, 0), None  # indented code opens no paragraph
 
 
 def lines_of(text):
