@@ -21,9 +21,10 @@ mechanics, each with its usage at the top. This page is what to decide around th
   change needs, is the user's call.
 - **A shared host is its owner's machine.** Install or update there only with the owner's agreement, and never change
   what the README says stays the owner's.
-- **A listed rig is its owner's.** On a rig the hil skill's Rig owners lists ([../hil/SKILL.md](../hil/SKILL.md)),
-  only the session that section makes its owner operates it (any setup, update, runner or `verify.sh` work, and
-  investigating or clearing a runner hold); any other session leaves it alone and reports it for the owner.
+- **A listed rig is its owner's.** On a rig listed in Rig owners of the shared `hil` page, read by path
+  (`../hil/SKILL.md` from this skill's directory, its symlink resolved first), only the session that section makes its
+  owner operates it (any setup, update, runner or `verify.sh` work, and investigating or clearing a runner hold); any
+  other session leaves it alone and reports it for the owner.
 - **A host's settings are its file in `hosts/`.** Change them, or add a new host, by a commit; setup takes no other
   file. Check a draft with `python3 scripts/farm.py validate --host FILE`.
 - **Root runs the checkout.** Deploy from a root-owned clone at a reviewed commit, never from a user's checkout or a

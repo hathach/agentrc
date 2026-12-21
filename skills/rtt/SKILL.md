@@ -49,10 +49,11 @@ the build system's equivalent. Keep unattended console builds quiet (RTT
 logging WITHOUT verbose log levels): reset-then-attach only preserves what
 fits the up-buffer (stock 1 KB, NO_BLOCK_SKIP), and a chatty boot burst
 truncates at the ring boundary before the drain attaches. `BUFFER_SIZE_UP` is
-the knob when verbose logs are really needed. Shared rig boards: hold the
-project's board lock first, and touch none on a rig another account owns (Rig
-owners of the shared `hil` page, read by path: `../hil/SKILL.md` from this
-skill's directory, its symlink resolved first).
+the knob when verbose logs are really needed. Shared rig boards: on a rig
+another account owns (Rig owners of the shared `hil` page, read by path:
+`../hil/SKILL.md` from this skill's directory, its symlink resolved first),
+take no lock and touch nothing; on any other, hold the project's board lock
+first.
 
 To validate bidirectionality end-to-end you need firmware that both polls
 the console AND replies through the RTT-routed printf; an echo that goes
