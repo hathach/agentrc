@@ -309,8 +309,10 @@ recipe does not settle, go to step 7 with their error or `why`.
       1 to 4 then run on the recheck's head, its hardware rows from runs on that head.
 7. Report the verdict and its reasons, the review rules (`review.source`, or "generic dimensions"), the counts,
    coverage lost, the CI and
-   HIL rows, the receipts, under `approve-ci` what `ci_approval.py report --pr N --expected-head <reviewed head>`
-   prints, with `--step-result` a file holding the handed-in `held: []` or `{"error"}` when there is one: its
+   HIL rows, the receipts, under `approve-ci` what `ci_approval.py report --pr N --expected-head <the task's head>`
+   prints (the head the approval step ran on: a recheck's head gets no approval of its own, and this outcome stays
+   under the task's head, apart from the recheck's verdict), with `--step-result` a file holding the handed-in
+   `held: []` or `{"error"}` when there is one: its
    `result` (`not-inspected`: that approval was not inspected for the head), `refused` or `error`, the runs approved,
    failed with their reasons, no longer held (never counted as approved), withheld with their reasons, and uncertain,
    and its `earlier` launches' outcomes apart, never as this launch's; its own `{"error"}` is reported verbatim with
