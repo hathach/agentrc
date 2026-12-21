@@ -4579,6 +4579,10 @@ class CiApproval(Case):
         self.assertEqual(self.inspect()['digest'], insp['digest'], 'the same facts read again are the same inspection')
         got = self.approve(self.inputs(insp))
         self.assertEqual((got['status'], self.outcomes(got)), ('approved', [(A, 'approved', True), (B, 'approved', True)]))
+        self.assertEqual([(self.gh.runs[r]['run_attempt'], self.gh.runs[r]['status']) for r in (A, B)], [(2, 'queued')] * 2)
+        records = [json.loads(line) for line in Path(got['receipts']).read_text().splitlines()]
+        self.assertEqual([(r['run'], r['attempt']) for r in records if r['kind'] == 'outcome'], [(A, 1), (B, 1)],
+                         'the outcome is the assessed attempt\'s')
         again = self.approve(self.inputs(insp))
         self.assertEqual((again['status'], self.outcomes(again)), ('approved', [(A, 'approved', False), (B, 'approved', False)]))
         self.assertEqual(self.gh.approves, [A, B], 'a run approved is never sent again')
@@ -4926,17 +4930,6 @@ class CiApproval(Case):
         third = self.approve(paths)
         self.assertEqual(self.outcomes(third), [(A, 'no-longer-held', False), (B, 'approved', False)])
         self.assertEqual(self.gh.approves, [A, B], 'a 2xx never confirmed is read again, never sent again')
-
-    def test_a_2xx_post_is_approved_on_the_new_attempt_it_starts(self):
-        paths = self.inputs(self.inspect())
-        got = self.approve(paths)
-        self.assertEqual(self.outcomes(got), [(A, 'approved', True), (B, 'approved', True)])
-        self.assertEqual([(self.gh.runs[r]['run_attempt'], self.gh.runs[r]['status']) for r in (A, B)], [(2, 'queued')] * 2)
-        records = [json.loads(line) for line in Path(got['receipts']).read_text().splitlines()]
-        self.assertEqual([(r['run'], r['attempt']) for r in records if r['kind'] == 'outcome'], [(A, 1), (B, 1)],
-                         'the outcome is the assessed attempt\'s')
-        self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'approved', False), (B, 'approved', False)])
-        self.assertEqual(self.gh.approves, [A, B])
 
     def test_a_later_attempt_before_the_post_withholds_the_run(self):
         paths = self.inputs(self.inspect())
