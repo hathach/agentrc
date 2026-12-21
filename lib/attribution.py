@@ -60,6 +60,7 @@ def quoted_line(line, fence, quote):
     after it: (fence, quote depth, list item's content indent)). quote is that depth before the line: an underline is
     setext only under paragraph text at its own depth. The fence closes with its quote or item, at a line quoted less
     or indented less."""
+    line = line.expandtabs(4)  # columns: a tab after `>` gives one to the marker's optional space, the rest indent
     marks = QUOTE_MARKS.match(line)
     rest, depth = line[marks.end():], marks[0].count('>')
     if fence and (depth < fence[1] or rest.strip() and len(rest) - len(rest.lstrip(' ')) < fence[2]):
@@ -81,15 +82,16 @@ def lines_of(text):
     closes at the item's content indent, or with the item at a line indented less."""
     lines, code, fence, indent, quote, quote_fence, after_text = [], [], None, 0, 0, None, False
     for line in text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
-        if fence and line.strip() and len(line) - len(line.lstrip(' ')) < indent:
+        cols = line.expandtabs(4)  # indents and the item's content indent count columns, to CommonMark's tab stops
+        if fence and cols.strip() and len(cols) - len(cols.lstrip(' ')) < indent:
             fence = None
-        item = None if fence else LIST_FENCE.match(line)
-        m = FENCE.match(line, indent if fence else item.end() if item else 0)
+        item = None if fence else LIST_FENCE.match(cols)
+        m = FENCE.match(cols, indent if fence else item.end() if item else 0)
         if fence:
-            if m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not line[m.end():].strip():
+            if m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not cols[m.end():].strip():
                 fence = None
             quoted = True
-        elif m and not (m[1][0] == '`' and '`' in line[m.end():]):
+        elif m and not (m[1][0] == '`' and '`' in cols[m.end():]):
             fence, indent, quoted, quote = m[1], item.end() if item else 0, True, 0  # a fence ends the quote
         elif QUOTE_MARKS.match(line):
             quoted = True
