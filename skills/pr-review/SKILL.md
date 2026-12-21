@@ -120,8 +120,9 @@ grant or assessment of this PR and head to record, or with an unreadable receipt
 the launcher keeps that line in a file for `ci_approval.py report --step-result`, which gives it as why each run is
 withheld (§4 step 7). An `approve` that ends with no output line (killed or crashed) leaves no line to keep: the
 launcher runs `report` without `--step-result`, which reads the inspection no approve record read as `not-approved`,
-each inspected run `not-processed` unless an earlier approve settled it, and earlier approves apart. An approval is
-never a HIL row or green CI: the run reads CI as it stands after it (§4 step 1).
+each inspected run `not-processed` unless an earlier approve settled it, or `uncertain` when an earlier POST was sent
+and never settled, and earlier approves apart; an approve that recorded before dying reads `approve` with `coverage`
+`incomplete`. An approval is never a HIL row or green CI: the run reads CI as it stands after it (§4 step 1).
 
 ## 2. Read the choices
 
@@ -172,8 +173,8 @@ Before launching, report once, without waiting: the PR, the mode, the
 publishing choice, the boards with the warning that they build the
 contributor's code on this machine and flash it on them, the tooling summary,
 under `approve-ci` what `ci_approval.py report` prints, with `--step-result` when the step ended in an `{"error"}` or
-`held: []`: its `result` (`not-approved` when the approve ended with no output, §1), `refused` or `error`, `coverage`
-when present, the runs approved, failed with their reasons,
+`held: []`: its `result` (`not-approved` when no approve record read the inspection, §1), `refused` or `error`,
+`coverage` when present, the runs approved, failed with their reasons,
 no longer held (never counted as approved), withheld with their reasons, not processed, and uncertain, and any
 `earlier` launch's outcomes apart (§1),
 and, when no boards were chosen and the selector names some, those candidates
@@ -319,7 +320,9 @@ recipe does not settle, go to step 7 with their error or `why`.
    under the task's head, apart from the recheck's verdict), with `--step-result` a file holding the handed-in
    `held: []` or `{"error"}` when there is one: its
    `result` (`not-inspected`: that approval was not inspected for the head; `not-approved`: inspected, and no approve
-   recorded after the inspection, as when the approve ended with no output (§1), its runs listed `not-processed`),
+   recorded after the inspection, as when the approve ended before recording (§1), its runs listed `not-processed`, or
+   `uncertain` when an earlier POST was sent and never settled; an approve that recorded and then died reads `approve`
+   with `coverage` `incomplete`),
    `refused` or `error`, `coverage` (`incomplete`: the approve stopped before some runs, listed `not-processed`;
    `unknown`: the inspection it read can no longer be read), the runs approved, failed with their reasons, no longer
    held (never counted as approved), withheld with their reasons, not processed, and uncertain,
