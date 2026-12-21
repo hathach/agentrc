@@ -74,11 +74,9 @@ KINDS = ('skill', 'agent', 'hook', 'workflow', 'bin')
 FLAGS = ('skill', 'agent', 'workflow', 'bin')  # hooks come with the skill of the same name, RULE_HOOK with --claude-md
 RULE_HOOK = 'attribution-guard'  # enforces instructions/user.md's authorship rule
 STATUSLINE = {'type': 'command', 'command': 'bash "$HOME/.claude/statusline.sh"'}
-# a `*` matches empty text too; -a keeps its space, or `*-a*` would match --attach
-# no merge rule: an interactive session may merge on the user's word; a headless chief's are chief_run.py's MERGE_DENY
-PERMISSIONS = ('Bash(gh pr review *--approve*)', 'Bash(gh pr review -a*)', 'Bash(gh pr review * -a*)',
-               'Bash(gh api *reviews/*/dismissals*)', 'Bash(gh api *event=APPROVE*)',
-               'Read(~/.ssh/id_*)', 'Read(~/.claude/.credentials.json)')
+# no merge, approve or dismiss rule: an interactive session may do each on the user's word; a headless chief's are
+# chief_run.py's CHIEF_DENY
+PERMISSIONS = ('Read(~/.ssh/id_*)', 'Read(~/.claude/.credentials.json)')
 OWNED = '.agentrc-permissions.json'  # beside settings.json: the rules install added, so remove leaves the user's own
 PROJECT = None  # --project: the work tree whose .claude takes the Claude entries
 ICASE = False  # --project: git matches PROJECT's names case-insensitively, as on a Windows or macOS file system

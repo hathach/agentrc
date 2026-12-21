@@ -63,22 +63,21 @@ every session's instructions:
   command names `$HOME/.claude`, so another `CLAUDE_CONFIG_DIR` can reuse it.
 - `--permissions`: `install.py`'s `PERMISSIONS` rules into `permissions.deny`
   of `~/.claude/settings.json`, after the user's own, which Claude Code refuses
-  in every permission mode, `bypassPermissions` too: approving a PR and
-  dismissing a review through `gh`, typed directly, and reading SSH private
-  keys and Claude's credentials. A typed merge is not among them, so an
-  interactive session may merge on the user's word. Only a chief that
-  `chief_run.py` launches, with the agents it starts, is denied one, by its
-  `MERGE_DENY` session rules
+  in every permission mode, `bypassPermissions` too: reading SSH private keys
+  and Claude's credentials. `~/.claude/.agentrc-permissions.json` names the
+  rules `install` added: `install` takes out one that has left `PERMISSIONS`,
+  and `remove` takes out only those, never an identical one the user had.
+  Merging a PR, approving one and dismissing a review through `gh` are not
+  among them, so an interactive session may do each on the user's word. A
+  chief that `chief_run.py` launches, with the agents it starts, is denied
+  them typed directly, by its `CHIEF_DENY` session rules
   ([headless-chief](skills/headless-chief/SKILL.md)). These session rules do
   not cover an interactive session's subagents and workflows or another
   headless launch (a `cowork` lane); for interactive `claude --agent chief`,
-  `chief_guard.py` guards only chief's own calls.
-  `~/.claude/.agentrc-permissions.json` names the rules `install` added:
-  `install` takes out one that has left `PERMISSIONS`, and `remove` takes out
-  only those, never an identical one the user had. A mistake guard with the
-  standing of `chief_guard.py`, not isolation: a rule matches the command
-  text, so a script, `bash -c`, a reordered command line (`gh pr -R o/r review
-  --approve`), a GraphQL mutation, a hook and Codex all pass.
+  `chief_guard.py` guards only chief's own calls. They are mistake guards
+  with the standing of `chief_guard.py`, not isolation: a Bash rule matches
+  the command text, so a script, `bash -c`, a reordered command line (`gh pr
+  -R o/r merge`), a GraphQL mutation, a hook and Codex all pass.
 
 The target directories stay real, so local entries sit beside the links.
 `install` refuses before touching anything if a target is a file or a

@@ -425,9 +425,9 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.ok('install', '--permissions'), '', 'a rerun is silent')
         self.assertEqual((self.claude / 'settings.json').read_bytes(), text, 'and rewrites nothing')
 
-    def test_an_upgrade_retires_the_merge_rule_install_added_and_keeps_the_users_own(self):
+    def test_an_upgrade_retires_the_publishing_rule_install_added_and_keeps_the_users_own(self):
         self.claude.mkdir()
-        (ours, users), kept = ('Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)'), list(install.PERMISSIONS)
+        (ours, users), kept = ('Bash(gh pr merge *)', 'Bash(gh pr review *--approve*)'), list(install.PERMISSIONS)
         self.assertFalse({ours, users} & set(kept), 'a headless chief\'s alone now')
         (self.claude / 'settings.json').write_text(json.dumps({'permissions': {'deny': [ours, users] + kept}}))
         (self.claude / install.OWNED).write_text(json.dumps([ours] + kept))
