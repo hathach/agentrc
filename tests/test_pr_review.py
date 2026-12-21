@@ -5074,7 +5074,8 @@ class CiApproval(Case):
 
 
     def test_report_reads_the_last_approve_of_the_head_and_its_refusal(self):
-        self.assertEqual((self.report()['result'], self.report()['runs'], self.report()['receipts']), ('not-inspected', [], None))
+        got = self.report()
+        self.assertEqual((got['result'], got['runs'], got['receipts']), ('not-inspected', [], None))
         paths = self.inputs(self.inspect())
         self.gh.approve_fails = {A: 'refused'}
         self.approve(paths)
