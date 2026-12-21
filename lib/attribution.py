@@ -59,6 +59,12 @@ def credits(line):
     return any(p.search(line) for p in LINES[1:3]) or bool(ALONE.fullmatch(line.strip()))
 
 
+def interrupting(cols, at=0):
+    """LIST_TEXT's match at column at if its item can interrupt paragraph text: not empty, and ordered only from 1."""
+    m = LIST_TEXT.match(cols, at)
+    return m if m and len(cols.split()) > 1 and (m[1] in ('-', '*', '+') or int(m[1][:-1]) == 1) else None
+
+
 def quoted_line(line, fence, para):
     """(the paragraph text a quote's line leaves open, (quote depth, list item's content indent) or None, the fence open
     in the quote after it: (fence, quote depth, list item's content indent)). para is that paragraph before the line: a
@@ -97,12 +103,14 @@ def lines_of(text):
     outside code, is joined to the prose line before it, as git prints a folded trailer, unless it credits on its own.
     An indented line is code unless it follows paragraph text, as in Markdown. A fence opened on a list item's line
     closes at the item's content indent, or with the item at a line indented less."""
-    lines, code, fence, indent, quote, quote_fence, after_text, text_indent = [], [], None, 0, None, None, False, 0
+    lines, code, quote, quote_fence, after_text, text_indent = [], [], None, None, False, 0
+    fence, indent, outer = None, 0, 0  # the open fence, its content indent, and its item's container's
     for line in text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
         cols = line.expandtabs(4)  # indents and the item's content indent count columns, to CommonMark's tab stops
-        if fence and cols.strip() and len(cols) - len(cols.lstrip(' ')) < indent:
-            fence = None
-        continues = after_text and len(cols) - len(cols.lstrip(' ')) >= text_indent + 4  # as in a quote
+        lead, floor = len(cols) - len(cols.lstrip(' ')), 0
+        if fence and cols.strip() and lead < indent:
+            fence, floor = None, outer  # the line lands in the item's container: code only 4 past its content
+        continues = after_text and lead >= text_indent + 4  # as in a quote
         item = None if fence or continues else LIST_FENCE.match(cols)
         m = FENCE.match(cols, indent if fence else item.end() if item else 0)
         if fence:
@@ -111,6 +119,8 @@ def lines_of(text):
             quoted = True
         elif m and not (m[1][0] == '`' and '`' in cols[m.end():]):
             fence, indent, quoted, quote = m[1], item.end() if item else 0, True, None  # a fence ends the quote
+            if item:  # the content indent of the item's container: an inner marker's column, else the paragraph's
+                outer = item.start(3) if item[3] else min(item.start(1), text_indent if after_text else 0)
         elif QUOTE_MARKS.match(line):
             quoted = True
             quote, quote_fence = quoted_line(line, quote_fence, quote)
@@ -118,16 +128,16 @@ def lines_of(text):
             quoted = True   # a quote's paragraph runs on: Markdown's lazy continuation
         elif line[:1] in (' ', '\t') and line.strip() and after_text and not credits(line):
             lines[-1] += ' ' + line.strip()
-            nested = not continues and LIST_TEXT.match(cols, len(cols) - len(cols.lstrip(' ')))
+            nested = not continues and interrupting(cols, lead)
             text_indent = nested.end() if nested else text_indent  # a nested item: later lines indent from its text
             continue
         else:
-            quoted = line.startswith(('    ', '\t')) and bool(line.strip()) and not after_text
+            quoted = line.startswith(('    ', '\t')) and lead >= floor + 4 and bool(line.strip()) and not after_text
         quote = quote if quoted and line.strip() else None
         quote_fence = quote_fence if QUOTE_MARKS.match(line) else None
         underline = after_text and not cols[:text_indent].strip() and BLOCK.match(cols, text_indent)
         text = not quoted and bool(line.strip()) and not (BREAK.match(line) or underline)
-        items = text and LIST_TEXT.match(cols)
+        items = text and (interrupting(cols) if after_text else LIST_TEXT.match(cols))
         text_indent, after_text = items.end() if items else text_indent if after_text else 0, text
         lines.append(line)
         code.append(quoted)
