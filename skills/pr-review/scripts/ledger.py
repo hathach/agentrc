@@ -4,6 +4,7 @@
   ledger.py show --pr N [--repo OWNER/NAME] [--finding ID | --draft | --pending | --threads FILE [--head SHA [--view]]]
   ledger.py show --pr N --fixable --threads FILE --head SHA [--repo OWNER/NAME]
   ledger.py save --pr N --output FILE [--repo OWNER/NAME] [--reason TEXT]
+  ledger.py withdraw --pr N --head SHA --reason TEXT [--repo OWNER/NAME]
   ledger.py next --pr N --head SHA --publish pending|auto-post|auto-fix [--repo OWNER/NAME] [--token T]
                  [--review-output FILE] [--manifest FILE] [--babysit-reading FILE]
 
@@ -74,9 +75,14 @@ review, no findings) that post.py publishes the new answers through. save reads 
 checks it is a result for this PR, and appends it as a review whose draft is
 `pending`: each comment anchored on a line the PR diff adds or keeps, else
 moved into the body, and the draft's digest fixed before anything is posted.
-A pending draft already on the ledger for that head is refused: post it
-or say why a second review is due (--reason). A review records the output file it was saved from (`output`), and a
+A pending draft already on the ledger for that head is refused, --reason or not: post it, or withdraw it; a head
+already posted needs --reason, why a second review is due. A review records the output file it was saved from (`output`), and a
 discussion's in its review's `discussions` and on its answer publication, the launch next asks after.
+
+withdraw marks the pending review saved on --head, never sent (no POST stored), `withdrawn` with --reason, and the
+answer publications it carries, none sent either: a draft post.py refuses for its text (attribution) stays unsent,
+and is never posted, so prepare and save take the head again. Anything sent or drafted is refused: post.py and
+GitHub settle it.
 
 next prints the run's next step after a prepare on --head (its facts file names the mode, recheckFrom and repair):
 {step, argv, postMode, why}, step one of review, post, repair, babysit, fixed, publish-answers, recheck, report or
@@ -269,8 +275,34 @@ def answers_of(led, pub):
 def refuse_unsettled(led, head, statuses=UNSETTLED):
     got = [p for p, _ in publications(led) if p['head'] == head and p['status'] in statuses]
     if got:
+        out = (f"; never sent, it may be withdrawn instead: ledger.py withdraw --pr {led['pr']} --head {head} --reason TEXT"
+               if unsent(owner_of(led, got[-1])) else '')
         raise Unusable(f"a {got[-1]['status']} draft {got[-1]['draft']['digest']} for {head} is on the ledger: "
-                       'post or reconcile it first')
+                       f'post or reconcile it first{out}')
+
+
+def unsent(rev):
+    """Whether review `rev` is pending with no POST stored, for itself or an answer publication on it."""
+    return all(
+        p['status'] == 'pending' and not ((p.get('receipts') or {}).get('review') or {}).get('sent')
+        for p in (rev, *rev.get('answerPublications', [])))
+
+
+def withdraw(led, head, reason):
+    """Withdraw the unsent pending review on `head` with its answer publications: never posted, it holds the head no
+    longer."""
+    if not str(reason or '').strip():
+        raise Unusable('withdraw needs --reason: why the draft never goes out')
+    got = [r for r in led['reviews'] if r['head'] == head and r['status'] == 'pending']
+    if not got:
+        raise Unusable(f'no pending draft for {head} on the ledger')
+    if not unsent(got[-1]):
+        raise Unusable(f"the draft {got[-1]['draft']['digest']} for {head} or an answer publication on it was sent: "
+                       'post.py settles it, not withdraw')
+    pubs = (got[-1], *got[-1].get('answerPublications', []))
+    for p in pubs:
+        p.update(status='withdrawn', withdrawReason=reason, withdrawnAt=now())
+    return {'withdrawn': True, 'head': head, 'draftDigest': got[-1]['draft']['digest'], 'answerPublications': len(pubs) - 1}
 
 
 def last(led):
@@ -860,8 +892,8 @@ def step(name, why, argv=None, post=None):
 
 
 def post_outcome(pub):
-    """What post.py left of a publication: unposted (never tried), failed, uncertain, handed over, drafted, posted or
-    declined."""
+    """What post.py left of a publication: unposted (never tried), failed, uncertain, handed over, drafted, posted,
+    declined or withdrawn (ledger.py withdraw)."""
     got = (pub.get('receipts') or {}).get('review') or {}
     if pub['status'] == 'pending':
         return 'failed' if got else 'unposted'
@@ -883,7 +915,7 @@ def deferred_bundle(rev):
 
 def bundle_sent(rev):
     """Whether this run published the deferred answers: prepare refuses while a publication of ours is online."""
-    return any(a.get('auto') and a['head'] == rev['head'] and post_outcome(a) not in ('unposted', 'posted', 'declined')
+    return any(a.get('auto') and a['head'] == rev['head'] and post_outcome(a) not in ('unposted', 'posted', 'declined', 'withdrawn')
                for a in rev.get('answerPublications', []))
 
 
@@ -1110,7 +1142,7 @@ def next_of(a, repo):
 def collect(argv):
     p = Parser(prog='ledger.py')
     sub = p.add_subparsers(dest='cmd', required=True)
-    for name in ('show', 'save', 'next'):
+    for name in ('show', 'save', 'next', 'withdraw'):
         s = sub.add_parser(name)
         s.add_argument('--pr', type=int, required=True)
         s.add_argument('--repo')
@@ -1124,6 +1156,8 @@ def collect(argv):
     sub.choices['show'].add_argument('--view', action='store_true')
     sub.choices['save'].add_argument('--output', required=True)
     sub.choices['save'].add_argument('--reason')
+    sub.choices['withdraw'].add_argument('--head', required=True)
+    sub.choices['withdraw'].add_argument('--reason', required=True)
     nxt = sub.choices['next']
     nxt.add_argument('--head', required=True)
     nxt.add_argument('--publish', required=True, choices=tuple(POST_MODE))
@@ -1136,6 +1170,14 @@ def collect(argv):
             raise Unusable('--head must be a full SHA')
         return next_of(a, repo)
     path = ledger_path(repo, a.pr)
+    if a.cmd == 'withdraw':
+        if not FULL_SHA.match(a.head):
+            raise Unusable('--head must be a full SHA')
+        with locked(path):
+            led = load(path, repo, a.pr)
+            out = withdraw(led, a.head, a.reason)
+            store(path, led)
+        return {'ledger': path.as_posix(), **out}
     if a.cmd == 'show' and a.fixable and not (a.threads and a.head):
         p.error('--fixable needs --threads and --head')
     if a.cmd == 'show' and a.view and (a.fixable or not a.head):

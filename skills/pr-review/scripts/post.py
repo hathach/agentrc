@@ -99,7 +99,8 @@ one JSON line; exit 0 when drafted, posted, declined (by the human, as above), s
 
 No text that carries AI-agent attribution or a session link in its footer (lib/attribution.py) is sent: a review
 summary, moved or inline comment refuses the review before its POST (exit 2), each judged as written, an answer is
-skipped with the line as its error, and a fix note refuses the --fixed file.
+skipped with the line as its error, and a fix note refuses the --fixed file. A refused review stays pending and unsent,
+refused again on every retry: `ledger.py withdraw`, which the error names, frees its head for a review saved anew.
 """
 
 import json
@@ -222,7 +223,9 @@ def post_review(repo, pr, review, login, recover_only, persist):
         raise Unusable(f"your pending review {others[0]['id']} is open on the PR: submit or delete it on GitHub first")
     why = draft_refusal(review['draft'])
     if why:
-        raise Unusable(why)
+        # Refused on every retry, as the saved text never changes: only a withdraw frees the head for a new review.
+        raise Unusable(f"{why}; nothing was sent: withdraw the draft (ledger.py withdraw --pr {pr} --repo {repo} "
+                       f"--head {review['head']} --reason TEXT), then review the head again")
     payload = {'commit_id': review['head'], 'body': body_of(review),
                'comments': [{'path': c['path'], 'line': c['line'], 'side': 'RIGHT', 'body': c['body']}
                             for c in review['draft']['comments']]}

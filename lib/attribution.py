@@ -40,6 +40,8 @@ QUOTE_MARKS = re.compile(r' {0,3}>([ \t]*>)* ?')
 # The list markers before a fence opened on an item's line; their end is the item's content indent. Spelled so no space
 # can fall to two repetitions: a line of markers with no fence after them fails in linear time, not exponential.
 LIST_FENCE = re.compile(r' *([-*+]|\d{1,9}[.)])( +([-*+]|\d{1,9}[.)]))* {1,4}(?=`{3}|~{3})')
+# An item's markers before its paragraph text: an underline indented less than their end is lazy text, never setext.
+LIST_TEXT = re.compile(r' {0,3}([-*+]|\d{1,9}[.)])( +([-*+]|\d{1,9}[.)]))* {1,4}')
 
 
 def attribution_in(text):
@@ -55,11 +57,11 @@ def credits(line):
     return any(p.search(line) for p in LINES[1:3]) or bool(ALONE.fullmatch(line.strip()))
 
 
-def quoted_line(line, fence, quote):
-    """(the depth of the quote whose paragraph text a quote's line leaves open, 0 for none, the fence open in the quote
-    after it: (fence, quote depth, list item's content indent)). quote is that depth before the line: an underline is
-    setext only under paragraph text at its own depth. The fence closes with its quote or item, at a line quoted less
-    or indented less."""
+def quoted_line(line, fence, para):
+    """(the paragraph text a quote's line leaves open, (quote depth, list item's content indent) or None, the fence open
+    in the quote after it: (fence, quote depth, list item's content indent)). para is that paragraph before the line: a
+    line quoted less continues it lazily, and an underline is setext only at its depth and indent. The fence closes
+    with its quote or item, at a line quoted less or indented less."""
     line = line.expandtabs(4)  # columns: a tab after `>` gives one to the marker's optional space, the rest indent
     marks = QUOTE_MARKS.match(line)
     rest, depth = line[marks.end():], marks[0].count('>')
@@ -69,10 +71,18 @@ def quoted_line(line, fence, quote):
     m = FENCE.match(rest, fence[2] if fence else item.end() if item else 0)
     if fence:
         closed = m and m[1][0] == fence[0][0] and len(m[1]) >= len(fence[0]) and not rest[m.end():].strip()
-        return 0, None if closed else fence
+        return None, None if closed else fence
     if m and not (m[1][0] == '`' and '`' in rest[m.end():]):
-        return 0, (m[1], depth, item.end() if item else 0)
-    return depth if rest.strip() and not (BLOCK if quote == depth else BREAK).match(rest) else 0, None
+        return None, (m[1], depth, item.end() if item else 0)
+    if not rest.strip() or BREAK.match(rest):
+        return None, None
+    if para and depth < para[0] and not LIST_ITEM.match(rest):
+        return para, None
+    same = bool(para) and depth == para[0]
+    if same and not rest[:para[1]].strip() and BLOCK.match(rest, para[1]):
+        return None, None
+    items = LIST_TEXT.match(rest)
+    return (depth, items.end()) if items else para if same else (depth, 0), None
 
 
 def lines_of(text):
@@ -80,7 +90,7 @@ def lines_of(text):
     outside code, is joined to the prose line before it, as git prints a folded trailer, unless it credits on its own.
     An indented line is code unless it follows paragraph text, as in Markdown. A fence opened on a list item's line
     closes at the item's content indent, or with the item at a line indented less."""
-    lines, code, fence, indent, quote, quote_fence, after_text = [], [], None, 0, 0, None, False
+    lines, code, fence, indent, quote, quote_fence, after_text, text_indent = [], [], None, 0, None, None, False, 0
     for line in text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
         cols = line.expandtabs(4)  # indents and the item's content indent count columns, to CommonMark's tab stops
         if fence and cols.strip() and len(cols) - len(cols.lstrip(' ')) < indent:
@@ -92,7 +102,7 @@ def lines_of(text):
                 fence = None
             quoted = True
         elif m and not (m[1][0] == '`' and '`' in cols[m.end():]):
-            fence, indent, quoted, quote = m[1], item.end() if item else 0, True, 0  # a fence ends the quote
+            fence, indent, quoted, quote = m[1], item.end() if item else 0, True, None  # a fence ends the quote
         elif QUOTE_MARKS.match(line):
             quoted = True
             quote, quote_fence = quoted_line(line, quote_fence, quote)
@@ -103,9 +113,12 @@ def lines_of(text):
             continue
         else:
             quoted = line.startswith(('    ', '\t')) and bool(line.strip()) and not after_text
-        quote = quote if quoted and line.strip() else 0
+        quote = quote if quoted and line.strip() else None
         quote_fence = quote_fence if QUOTE_MARKS.match(line) else None
-        after_text = not quoted and bool(line.strip()) and not (BLOCK if after_text else BREAK).match(line)
+        underline = after_text and not cols[:text_indent].strip() and BLOCK.match(cols, text_indent)
+        text = not quoted and bool(line.strip()) and not (BREAK.match(line) or underline)
+        items = text and LIST_TEXT.match(cols)
+        text_indent, after_text = items.end() if items else text_indent if after_text else 0, text
         lines.append(line)
         code.append(quoted)
     return lines, code

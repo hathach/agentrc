@@ -157,6 +157,8 @@ class AttributionGuard(unittest.TestCase):
                         f"command -p env git commit -m Fix -m '{T}'"):
             self.denied(command)
         self.denied(f"command gh pr create -b 'Summary.\n\n{GENERATED}'", GENERATED)
+        self.denied(f"/usr/bin/env git commit -m Fix -m '{T}'")
+        self.denied(f"/usr/bin/env -i gh pr create -b 'Summary.\n\n{GENERATED}'", GENERATED)
         self.allowed(f"command -v git commit -m Fix -m '{T}'")
         self.allowed('env git -C sub commit -F msg')
 
@@ -164,6 +166,9 @@ class AttributionGuard(unittest.TestCase):
         self.denied(f"git 2>/dev/null commit -m Fix -m '{GENERATED}'", GENERATED)
         self.denied(f"git commit -m Fix -m 2>/dev/null '{GENERATED}'", GENERATED)
         self.denied(f"git commit -m Fix -m \"x 2>y\" -m '{T}'")
+        for op in (';', '&&', '|', '\n'):
+            self.denied(f"true{op}2>/dev/null gh pr comment 3 -b '{GENERATED}'", GENERATED)
+        self.denied(f"git commit -m Fix -m \"x;2>y\" -m '{T}'")
 
     def test_text_it_cannot_read_is_allowed(self):
         for command in ('git commit -m "$MSG"', 'git commit -m "Fix x" -m "$T"', 'git commit -m "$(./message.sh)"',

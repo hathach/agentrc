@@ -22,6 +22,7 @@ python3 "$S/threads.py" --pr N --out FILE                         # every commen
 python3 "$S/ledger.py" show --pr N [--finding ID | --draft | --pending | --threads FILE [--head SHA [--view]]]  # standing findings, unpublished answers; --draft: the saved review; --pending: the newest one not yet submitted or confirmed, which plain show never lists; --head: replies on our threads still to judge; --view: that answer as the workflow reads it, bound to repo, PR and head
 python3 "$S/ledger.py" show --pr N --fixable --threads FILE --head SHA  # what an auto-fix repair may take from the review submitted on SHA, each with its claimDigest
 python3 "$S/ledger.py" save --pr N --output FILE [--reason TEXT]  # a finished launch's result, as a pending draft
+python3 "$S/ledger.py" withdraw --pr N --head SHA --reason TEXT    # a pending draft never sent (post.py refused its text): never posted, it frees the head
 python3 "$S/ledger.py" next --pr N --head SHA --publish WORDS [--token T] [--review-output FILE] [--manifest FILE] [--babysit-reading FILE]  # §4: the run's next step
 python3 "$S/post.py" --pr N --expected-head SHA [--auto [--defer-answers]]  # a pending GitHub review, and the resolves of threads its recheck found settled; --auto: submit it; --defer-answers: keep its answers for a later plain run
 python3 "$S/post.py" --pr N --expected-head SHA --fixed FILE [--launch ID]  # auto-fix: a fix note and a resolve on each repaired finding's thread
@@ -318,7 +319,8 @@ carries the earlier findings, replies and receipts.
   and hardware covered when the
   change touches it. On a pending review the human picks the event; auto-post
   never approves.
-- Review comments carry no footer or attribution.
+- Review comments carry no footer or attribution. `post.py` refuses a draft whose text does before anything is
+  sent, again on every retry: `ledger.py withdraw` it with why, then review the head again (prepare and a new save).
 - The review body repeats no inline comment: at most one direction bullet,
   blocker and dispute places, other reviewers' claims we confirmed by link or
   place, the failed CI checks by name and link (the first ten, then

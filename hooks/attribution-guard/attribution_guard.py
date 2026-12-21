@@ -116,7 +116,7 @@ def tokens(command):
     text = joined(command)
     if QUOTED_OP.search(text):
         raise ValueError('a quoted operator')
-    text = re.sub(r'(?<!\S)(\d+)(?=[<>])', r'@@fd\1@@', text)
+    text = re.sub(r'(?<![^\s;&|()<>])(\d+)(?=[<>])', r'@@fd\1@@', text)  # bash reads one after an operator too
     lex = shlex.shlex(text, posix=True, punctuation_chars=''.join(OPS))
     lex.whitespace, lex.whitespace_split, lex.commenters = ' \t', True, ''
     toks = (t if IO_NUMBER.fullmatch(t) else IO_NUMBER.sub(r'\1', t) for t in lex)  # a quoted one stays literal
@@ -218,13 +218,13 @@ def gh_parts(args, flags):
 def unwrapped(words):
     """words without the `command` and `env` wrappers leading them and their options; from an option it does not model
     on, as given."""
-    while words and words[0] in ('command', 'env'):
+    while words and (wrapper := os.path.basename(words[0])) in ('command', 'env'):
         n = 1
         while n < len(words):
             w = words[n]
-            if words[0] == 'env' and w in ENV_VALUED:
+            if wrapper == 'env' and w in ENV_VALUED:
                 n += 2
-            elif words[0] == 'command' and w == '-p' or words[0] == 'env' and (
+            elif wrapper == 'command' and w == '-p' or wrapper == 'env' and (
                     w in ('-i', '-', '--ignore-environment') or w.startswith('--unset=') or ASSIGNMENT.match(w)):
                 n += 1
             else:
