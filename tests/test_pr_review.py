@@ -1347,6 +1347,25 @@ class Post(PostCase):
                 self.assertIn('the user is the sole author', str(e.exception))
             self.assertEqual(self.gh.posts, [])
 
+    def test_a_draft_saved_before_rendered_line_is_judged_and_posted(self):
+        line = '\U0001f916 Generated with [Claude Code](https://claude.com/claude-code)'
+        for summary, said in (('Summary.', None), (f'Summary.\n\n{line}', f'the review body carries {line!r}')):
+            self.setUp()
+            self.save(self.result_for(self.p, draft={**self.result_for(self.p)['draft'], 'body': summary}))
+            led = json.loads(Path(self.p['ledger']).read_text())
+            del led['reviews'][-1]['draft']['moved'][0]['renderedLine']
+            Path(self.p['ledger']).write_text(json.dumps(led))
+            draft = self.review()['draft']
+            if said:
+                with self.assertRaises(facts.Unusable) as e:
+                    self.post('--auto')
+                self.assertIn(said, str(e.exception), 'its summary is still judged apart from the moved line')
+                self.assertEqual(self.gh.posts, [])
+                continue
+            self.assertEqual(self.post('--auto')['status'], 'posted')
+            self.assertEqual(self.gh.posts[0]['body'], f"{draft['body']}\n\n<!-- agentrc-pr-review:{self.head}:{draft['digest']} -->",
+                             'the saved body and digest go out as stored')
+
     def test_posts_the_saved_draft_once_with_its_marker_and_verifies_it(self):
         self.save(self.result_for(self.p))
         first = self.post('--auto')

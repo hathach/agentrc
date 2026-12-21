@@ -579,6 +579,11 @@ def handle(poster, item):
     return rc
 
 
+def refused(item, error):
+    """Whether error is item's attribution refusal, made before any call: the line it quotes can name a rate limit."""
+    return isinstance(item.get('body'), str) and error == attribution.refusal('body', item['body'])
+
+
 def settle_all(items, settle, untried):
     """settle(item) for each item until one meets a GitHub rate limit; every later item gets untried(item), no call made."""
     receipts, limited = [], False
@@ -588,7 +593,7 @@ def settle_all(items, settle, untried):
             rc['error'] = 'not tried: GitHub refused an earlier call in this batch for a rate limit'
         else:
             rc = settle(item)
-            limited = bool(RATE_LIMITED.search(rc['error'] or ''))
+            limited = bool(RATE_LIMITED.search(rc['error'] or '')) and not refused(item, rc['error'])
         receipts.append(rc)
     return receipts
 

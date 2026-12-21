@@ -22,14 +22,16 @@ LINES = (
     re.compile(SESSION_LINK, FLAGS),
 )
 # Co-authors offending() refuses: an agent's own address or product name, never a person's name or employer's domain.
-AGENT_ADDRESS = re.compile(r'<(noreply@(anthropic|openai)\.com|[^>]*(\b(claude|codex|chatgpt|copilot|openai|anthropic)\b|\[bot\])'
-                           r'[^>]*@users\.noreply\.github\.com)>', FLAGS)
+# The lookahead pins the address before the name is sought, so neither scan backtracks: linear on any line.
+AGENT_ADDRESS = re.compile(r'<(noreply@(anthropic|openai)\.com>|(?=[^<>]*@users\.noreply\.github\.com>)'
+                           r'[^<>]*?(\b(claude|codex|chatgpt|copilot|openai|anthropic)\b|\[bot\]))', FLAGS)
 AGENT_NAME = re.compile(r'(claude code|claude ([\d.]+ )?(opus|sonnet|haiku|fable)\b.*|(openai )?codex|(github )?copilot|chatgpt|'
                         r'gpt-?\d.*)', FLAGS)
 # offending() counts a session link only alone on its line: bare, in <>, or as a bare Markdown link
 ALONE = re.compile(rf'<?(https?://)?({SESSION_LINK})[^\s<>]*>?|\[[^\]]*\]\((https?://)?({SESSION_LINK})[^\s)]*\)', FLAGS)
 KEY = re.compile(r'[A-Za-z0-9-]+[ \t]*:')
 FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
+HEADING = re.compile(r' {0,3}#{1,6}([ \t]|$)')  # ATX: never a lazy continuation of a quote
 # The list markers before a fence opened on an item's line; their end is the item's content indent. Spelled so no space
 # can fall to two repetitions: a line of markers with no fence after them fails in linear time, not exponential.
 LIST_FENCE = re.compile(r' *([-*+]|\d{1,9}[.)])( +([-*+]|\d{1,9}[.)]))* {1,4}(?=`{3}|~{3})')
@@ -50,9 +52,9 @@ def credits(line):
 
 def lines_of(text):
     """(text's lines, whether each is code or a quote), judged on the raw lines before a line that starts with a blank,
-    outside code, is joined to the prose line before it, as git prints a folded trailer. An indented line is code only
-    after a blank line or more code, as in Markdown. A fence opened on a list item's line closes at the item's content
-    indent, or with the item at a line indented less."""
+    outside code, is joined to the prose line before it, as git prints a folded trailer, unless it credits on its own.
+    An indented line is code only after a blank line or more code, as in Markdown. A fence opened on a list item's line
+    closes at the item's content indent, or with the item at a line indented less."""
     lines, code, fence, indent, quote = [], [], None, 0, False
     for line in text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
         if fence and line.strip() and len(line) - len(line.lstrip(' ')) < indent:
@@ -66,13 +68,14 @@ def lines_of(text):
             quoted = True
         elif m and not (m[1][0] == '`' and '`' in line[m.end():]):
             fence, indent, quoted = m[1], item.end() if item else 0, True
-        elif line.lstrip().startswith('>') or (line.strip() and lines and lines[-1].strip() and quote):
+        elif line.lstrip().startswith('>') or (line.strip() and lines and lines[-1].strip() and quote
+                                               and not HEADING.match(line)):
             quoted = quote = True   # a quote runs on through its paragraph: Markdown's lazy continuation
-        elif line[:1] in (' ', '\t') and line.strip() and after_text:
+        elif line[:1] in (' ', '\t') and line.strip() and after_text and not credits(line):
             lines[-1] += ' ' + line.strip()
             continue
         else:
-            quoted = line.startswith(('    ', '\t')) and bool(line.strip())
+            quoted = line.startswith(('    ', '\t')) and bool(line.strip()) and not after_text
         quote = quote and quoted and bool(line.strip())
         lines.append(line)
         code.append(quoted)

@@ -524,6 +524,22 @@ class ReplyTest(ReplyCase):
         self.assertIn("body carries 'Claude-Session: abc'", receipts[0]['error'])
         self.assertEqual(self.gh.mutations, [])
 
+    def test_a_refused_footer_naming_a_rate_limit_does_not_end_the_batch(self):
+        # The refusal quotes the line; it made no call, so GitHub limited nothing.
+        footer = 'Generated with Claude Code after a rate limit'
+        self.gh.review_comment(10, 'two points')
+        self.gh.review_comment(11)
+        self.gh.review_comment(55, 'deliberately', ME, thread='T10', parent=10)
+        rc, receipts = self.run_script([{'commentId': 10, 'body': f'not so\n\n{footer}'}, {'commentId': 11, 'body': 'ok'}])
+        self.assertEqual(rc, 1)
+        self.assertIn(f'body carries {footer!r}', receipts[0]['error'])
+        self.assertEqual((receipts[1]['verified'], receipts[1]['error']), (True, None))
+        rc, receipts = self.edit({'commentId': 10, 'replyId': 55, 'body': f'precisely\n\n{footer}', 'bodyDigest': reply.fnv1a('deliberately'),
+                                  'originalDigest': reply.comment_digest.sha12('two points')},
+                                 {'commentId': 11, 'replyId': 56, 'body': 'x', 'bodyDigest': reply.fnv1a('y'), 'originalDigest': 'z'})
+        self.assertIn(f'body carries {footer!r}', receipts[0]['error'])
+        self.assertNotIn('not tried', receipts[1]['error'])
+
     def test_matching_digest_is_echoed_in_the_receipt(self):
         self.gh.review_comment(10)
         d = reply.fnv1a('right')

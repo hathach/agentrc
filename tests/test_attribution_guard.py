@@ -76,6 +76,7 @@ class AttributionGuard(unittest.TestCase):
         self.allowed(f"gh pr comment 3 -F - <<'GOOD' 3<<'OTHER'\nClean body\nGOOD\n{GENERATED}\nOTHER")
         self.denied(f"git commit -F - 0<<'A'\nFix\n\n{T}\nA")
         self.denied(f"git commit -F - 3<<'A' <<'B' 2>&1\nFix\nA\nFix\n\n{T}\nB")
+        self.denied(f"gh pr comment 3 -F - <<'BODY' 3<<'OTHER'\nSummary.\n\n{GENERATED}\nBODY\nClean body\nOTHER", GENERATED)
         for command in (f"gh pr comment --body-file - 42 <<'EOF'\nSummary.\n\n{GENERATED}\nEOF",
                         f"gh issue comment -F - 17 <<'EOF'\nSummary.\n\n{GENERATED}\nEOF",
                         f"gh pr review --comment -F - 42 <<'EOF'\nSummary.\n\n{GENERATED}\nEOF"):
@@ -93,6 +94,11 @@ class AttributionGuard(unittest.TestCase):
                         f"git commit -F - <<-'A'\n\tFix\n\n\t{T}\n\tA"):
             self.denied(command)
         self.allowed(f"git commit -F - <<-'A'\n\tFix\n\tA\n\n{T}\n")
+
+    def test_a_here_document_marker_inside_quotes_is_text(self):
+        self.denied(f"gh pr comment 3 -b \"Summary <<'A'\n\n{GENERATED}\nA\n\"", GENERATED)
+        self.denied(f"gh pr comment 3 -b 'Summary.\n\n<<\"A\"\n{GENERATED}\nA\n'", GENERATED)
+        self.denied(f"git commit -m Fix -m \"x <<'A'\n\n{T}\nA\n\"")
 
     def test_a_here_document_it_does_not_cut_is_allowed(self):
         for command in (f"cat <<EOF\ngit commit -m Fix -m '{T}'\nEOF", f"cat <<'E-OF'\ngit commit -m Fix -m '{T}'\nE-OF",
@@ -163,8 +169,14 @@ class AttributionGuard(unittest.TestCase):
 
     def test_a_line_with_a_comment_is_allowed(self):
         for command in (f"# example; git commit -m Fix -m '{GENERATED}'", f"git status # then; git commit -m Fix -m '{T}'",
-                        f"echo '#1'; git commit -m Fix -m '{T}'"):
+                        f"git status;# then\ngit commit -m Fix -m '{T}'"):
             self.allowed(command)
+
+    def test_a_quoted_word_starting_with_a_hash_is_no_comment(self):
+        self.denied(f"echo '#1'; git commit -m Fix -m '{T}'")
+        self.denied(f"gh pr create --title t -b '## Summary\n\nWhy.\n\n{GENERATED}'", GENERATED)
+        self.denied(f"git commit -m '#12 fix' -m '{T}'")
+        self.denied(f"git commit -m Fix -m \"$(cat <<'EOF'\n# Why\n\n{T}\nEOF\n)\"")
 
     def test_a_relative_file_is_unread_once_the_line_may_change_directory(self):
         for command in ('(cd sub); git commit -F msg', 'cd sub | cat; git commit -F msg', 'git -Csub commit -F msg',

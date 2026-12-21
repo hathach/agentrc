@@ -133,7 +133,9 @@ def draft_refusal(draft):
     """Why the draft may not go out: its summary, a comment moved into the body or an inline comment carrying
     attribution (lib/attribution.py), each judged as written, before the moved ones followed the summary."""
     moved = draft.get('moved', [])
-    summary = draft['body'].removesuffix(moved_section(moved)).removesuffix('\n\n')
+    # A draft saved before renderedLine was stored gets anchor()'s line rebuilt from its comment.
+    lines = [{'renderedLine': f"- `{c['path']}:{c['line']}` {c['body'].split(chr(10))[0]}"} | c for c in moved]
+    summary = draft['body'].removesuffix(moved_section(lines)).removesuffix('\n\n')
     texts = [('the review body', summary)] + [(f"the comment on {c['path']}:{c['line']}", c['body'])
                                                for c in moved + draft['comments']]
     return next(filter(None, (attribution.refusal(what, text) for what, text in texts)), None)

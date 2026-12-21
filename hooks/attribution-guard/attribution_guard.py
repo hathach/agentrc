@@ -65,19 +65,50 @@ def joined(text):
     return ''.join(out)
 
 
+def cut(command):
+    """(command with each quoted-delimiter here-document whose `<<` stands outside quotes cut to a placeholder,
+    {placeholder: its body}); ValueError at a comment."""
+    bodies, quote, outer, start, dollar, i = {}, None, [], True, False, 0
+    while i < len(command):
+        c = command[i]
+        if c == '\\' and quote != "'":
+            start, dollar = start and command[i + 1:i + 2] == '\n', False  # a backslash-newline joins the word around it
+            i += 2
+            continue
+        if quote is None and command.startswith('<<<', i):  # a here-string, not a here-document
+            start, dollar = True, False
+            i += 3
+            continue
+        m = quote is None and command.startswith('<<', i) and HEREDOC.match(command, i)
+        if m:
+            key = f'@@heredoc{len(bodies)}@@'
+            bodies[key] = re.sub(r'(?m)^\t+', '', m[5]) if m[1] else m[5]
+            # the rest of its line stays to be read, and may open the next here-document, whose body follows this one's
+            command = f'{command[:i]}<< {key}{m[4]}{command[m.end():]}'
+            start, dollar = False, False
+            i += len(key) + 3
+            continue
+        if quote is None and start and c == '#':
+            raise ValueError('a comment')
+        if c in '\'"' and quote in (None, c):
+            quote = None if quote else c
+        elif c == '(' and (quote is None or quote == '"' and dollar):  # a `$(` reads its own quotes, even inside "
+            outer.append(quote)
+            quote = None
+        elif c == ')' and quote is None and outer:
+            quote = outer.pop()
+        start, dollar = quote is None and c in ' \t\n;&|()<>', c == '$'
+        i += 1
+    return command, bodies
+
+
 def tokens(command):
-    """(the command line's tokens, {placeholder: the here-document body it stands for}); ValueError when shlex cannot
-    split it as bash would."""
-    bodies, command = {}, command.replace('\r\n', '\n')
+    """(the command line's tokens, {placeholder: the here-document body it stands for}); ValueError at a comment, or
+    when shlex cannot split it as bash would."""
+    command = command.replace('\r\n', '\n')
     if '@@fd' in command or '@@heredoc' in command:  # the caller's own would read as a placeholder
         raise ValueError('a placeholder in the command')
-
-    def cut(m):
-        key = f'@@heredoc{len(bodies)}@@'
-        bodies[key] = re.sub(r'(?m)^\t+', '', m[5]) if m[1] else m[5]
-        return f'<< {key}{m[4]}'
-    while (cut_once := HEREDOC.sub(cut, command, count=1)) != command:  # one at a time: a body follows the one before it
-        command = cut_once
+    command, bodies = cut(command)
     text = joined(command)
     if QUOTED_OP.search(text):
         raise ValueError('a quoted operator')
@@ -97,24 +128,20 @@ def value(word, bodies):
 
 
 def commands(toks, bodies):
-    """[(token indices of its words, stdin)] of the simple commands; None when the line holds a comment, a here-document
-    HEREDOC did not cut (its body would read as commands) or a construct this does not model."""
+    """[(token indices of its words, stdin)] of the simple commands; None when the line holds a here-document HEREDOC
+    did not cut (its body would read as commands) or a construct this does not model."""
     found, words, stdin, i = [], [], None, 0
     while i < len(toks):
         t = toks[i]
-        if t.startswith('#'):  # a comment, or a quoted word shlex cannot tell from one
-            return None
         if t and set(t) <= OPS:
             if '(' in t or ')' in t:
                 return None
             if '<' in t or '>' in t:
                 if '<<' in t and t != '<<<' and not (t == '<<' and i + 1 < len(toks) and toks[i + 1] in bodies):
                     return None
-                if t in STDIN:  # the last stdin redirection is what the command reads
-                    # after a non-zero descriptor, which fd it redirects is unknown
-                    fd = IO_NUMBER.fullmatch(toks[i - 1]) if words and words[-1] == i - 1 else None
-                    other = fd and fd[1].strip('0')
-                    stdin = bodies[toks[i + 1]] if t == '<<' and not other else None
+                fd = IO_NUMBER.fullmatch(toks[i - 1]) if words and words[-1] == i - 1 else None
+                if t in STDIN and not (fd and fd[1].strip('0')):  # the last stdin redirection is what the command reads
+                    stdin = bodies[toks[i + 1]] if t == '<<' else None
                 i += 1
             else:
                 found.append((words, stdin))
