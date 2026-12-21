@@ -788,7 +788,7 @@ def read_manifest(path, head):
                'it names no claimDigest' if not r.get('claimDigest') else
                'its note is not one nonempty line' if not isinstance(note, str) or not note.strip() or '\n' in note.strip() else
                f"its evidence {r.get('evidence')!r} is not a file" if not isinstance(r.get('evidence'), str) or not Path(r['evidence']).is_file()
-               else None) or attribution.refusal('its note', note)
+               else None) or attribution.refusal('its note', note.strip())
         if why:
             raise Unusable(f"{r['id']}: {why}")
     return m
