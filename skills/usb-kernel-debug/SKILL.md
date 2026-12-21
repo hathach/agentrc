@@ -16,6 +16,9 @@ Neither sees inside the device's firmware or the wire itself: pair this
 with a wire sniffer (the `usb-sniffer` skill, if installed) and target-side
 debugging (GDB on the MCU) for those.
 
+On the host of a rig another account owns (the `hil` skill's Rig owners), run
+neither: both are debugging on that rig.
+
 ## usbmon — capture (host role)
 
 `usbmon` records host-side **URBs** — control / bulk / interrupt / isochronous transfers, descriptors, class requests, STALLs, short packets — i.e. exactly what the host exchanged with a device.

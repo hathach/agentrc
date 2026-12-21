@@ -41,7 +41,8 @@ $S config --chip CH582 --set CFG_RESET_EN=1 --wait 60
   tools, so the patched builds run from a copy staged in a temporary directory
   there, this skill and `hil/scripts/usb_observe.py` beside them, never
   installed over the pinned ones. Bench probes on this PC are temporary; there
-  is no lock.
+  is no lock. A probe on a rig another account owns (the `hil` skill's Rig
+  owners) is not touched.
 - **Config writes**: read, change only the named fields `probe.py` allows for
   that chip, never clear boot-enable, never set read protection, read back,
   then power-cycle out of the bootloader and check the feature itself (press

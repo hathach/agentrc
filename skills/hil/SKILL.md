@@ -35,7 +35,7 @@ and never pick a rig or host other than its Hosts/rosters gives.
 ## Rig owners
 
 A farm rig is one person's, and only that person operates it (a hold, run,
-remote run, farm check, debugging or recovery):
+remote run, farm check, debugging, recovery or clearing a held runner):
 
 | Rig | Owner (GitHub login) | Host file |
 |---|---|---|
@@ -48,9 +48,8 @@ A lookup that fails or names no login makes every listed rig another account's:
 the session triages from CI evidence alone and its report says ownership could
 not be verified. On a rig the session owns, this page applies as written. On a
 rig another account owns, the session operates nothing, whatever task scope or
-a contract's remote mode says: no hold, run, remote run, farm check or
-recovery, and no clearing of a held runner. CI still runs HIL there. A blocker
-that rig raises for the session's work is skipped: a runner refusing the job
+a contract's remote mode says. CI still runs HIL there. A blocker that rig
+raises for the session's work is skipped: a runner refusing the job
 because the farm is held, a rig-side cell, or a cell only a run on that rig
 could place. It is reported as skipped, for the owner to act on, naming the
 rig, the run and the cell or job, and is never a repair, a hardware-scope

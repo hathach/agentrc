@@ -35,7 +35,8 @@ fact to confirm every session, not assume: capture, provoke known control
 traffic to a candidate (`lsusb -v -s <bus>:<dev> >/dev/null`), and see whether
 those requests appear on the wire. If the tapped board is shared rig hardware,
 hold whatever lock the project uses for anything that resets or reflashes it;
-capturing alone perturbs nothing and the sniffer itself needs no lock.
+capturing alone perturbs nothing and the sniffer itself needs no lock. On a rig
+another account owns (the `hil` skill's Rig owners), capture nothing.
 
 ## Capture
 

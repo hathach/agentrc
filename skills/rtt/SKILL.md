@@ -50,7 +50,8 @@ logging WITHOUT verbose log levels): reset-then-attach only preserves what
 fits the up-buffer (stock 1 KB, NO_BLOCK_SKIP), and a chatty boot burst
 truncates at the ring boundary before the drain attaches. `BUFFER_SIZE_UP` is
 the knob when verbose logs are really needed. Shared rig boards: hold the
-project's board lock first.
+project's board lock first, and touch none on a rig another account owns (the
+`hil` skill's Rig owners).
 
 To validate bidirectionality end-to-end you need firmware that both polls
 the console AND replies through the RTT-routed printf; an echo that goes

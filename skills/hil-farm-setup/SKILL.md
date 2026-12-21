@@ -22,8 +22,8 @@ mechanics, each with its usage at the top. This page is what to decide around th
 - **A shared host is its owner's machine.** Install or update there only with the owner's agreement, and never change
   what the README says stays the owner's.
 - **A listed rig is its owner's.** On a rig the hil skill's Rig owners lists ([../hil/SKILL.md](../hil/SKILL.md)),
-  only a session whose `gh api user --jq .login` succeeds and names that rig's owner operates it (any setup, update,
-  runner or `verify.sh` work); any other session leaves it alone and reports it for the owner.
+  only the session that section makes its owner operates it (any setup, update, runner or `verify.sh` work, and
+  investigating or clearing a runner hold); any other session leaves it alone and reports it for the owner.
 - **A host's settings are its file in `hosts/`.** Change them, or add a new host, by a commit; setup takes no other
   file. Check a draft with `python3 scripts/farm.py validate --host FILE`.
 - **Root runs the checkout.** Deploy from a root-owned clone at a reviewed commit, never from a user's checkout or a
@@ -42,8 +42,7 @@ mechanics, each with its usage at the top. This page is what to decide around th
   outside this procedure first. It leaves the new unit disabled, including after registration, until its hardware
   proof. A failed addition keeps the installed host file, so retry the same command.
 - A runner held by `job_hook.py` stays held while a failed job's processes are left; clear it by the README's steps,
-  not by restarting the unit. The rule above that a listed rig is its owner's, its login check and its report for the
-  owner included, also covers investigating or clearing the hold.
+  not by restarting the unit.
 - `job_hook.py`'s `/tmp sweep skipped: <why>` is not a hold: the job ran. The sweep runs again only at a later job's
   start, once the named record is readable again or the named cause is fixed. An entry it kept is cleanup evidence,
   cleared only by the owning project's recovery, never by hand.
