@@ -16,8 +16,9 @@ Neither sees inside the device's firmware or the wire itself: pair this
 with a wire sniffer (the `usb-sniffer` skill, if installed) and target-side
 debugging (GDB on the MCU) for those.
 
-On the host of a rig another account owns (the `hil` skill's Rig owners), run
-neither: both are debugging on that rig.
+On the host of a rig another account owns (Rig owners of the shared `hil`
+page, read by path: `../hil/SKILL.md` from this skill's directory, its symlink
+resolved first), run neither: both are debugging on that rig.
 
 ## usbmon — capture (host role)
 

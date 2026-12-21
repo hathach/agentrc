@@ -36,7 +36,9 @@ traffic to a candidate (`lsusb -v -s <bus>:<dev> >/dev/null`), and see whether
 those requests appear on the wire. If the tapped board is shared rig hardware,
 hold whatever lock the project uses for anything that resets or reflashes it;
 capturing alone perturbs nothing and the sniffer itself needs no lock. On a rig
-another account owns (the `hil` skill's Rig owners), capture nothing.
+another account owns (Rig owners of the shared `hil` page, read by path:
+`../hil/SKILL.md` from this skill's directory, its symlink resolved first),
+capture nothing.
 
 ## Capture
 
