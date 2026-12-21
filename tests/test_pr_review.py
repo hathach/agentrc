@@ -4923,14 +4923,13 @@ class CiApproval(Case):
 
     def test_a_2xx_post_whose_run_cannot_be_read_back_or_reads_otherwise_is_uncertain(self):
         paths = self.inputs(self.inspect())
-        real, posted = ci_approval.run_now, []
-        self.gh.on_approve = posted.append
+        real = ci_approval.run_now
 
         def after_post(repo, row, head):
-            if row['id'] in posted and row['id'] == A:
+            if row['id'] in self.gh.approves and row['id'] == A:
                 raise facts.Unusable('temporary read failure')
             got, why = real(repo, row, head)
-            if row['id'] in posted and row['id'] == B:
+            if row['id'] in self.gh.approves and row['id'] == B:
                 return {**got, 'run_attempt': 2}, 'its attempt is 2, not the 1 assessed'
             return got, why
         with mock.patch.object(ci_approval, 'run_now', after_post):
