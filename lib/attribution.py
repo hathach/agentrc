@@ -118,6 +118,8 @@ def lines_of(text):
             quoted = True   # a quote's paragraph runs on: Markdown's lazy continuation
         elif line[:1] in (' ', '\t') and line.strip() and after_text and not credits(line):
             lines[-1] += ' ' + line.strip()
+            nested = not continues and LIST_TEXT.match(cols, len(cols) - len(cols.lstrip(' ')))
+            text_indent = nested.end() if nested else text_indent  # a nested item: later lines indent from its text
             continue
         else:
             quoted = line.startswith(('    ', '\t')) and bool(line.strip()) and not after_text
