@@ -39,7 +39,9 @@ LIST_ITEM = re.compile(r' {0,3}([-*+]|\d{1,9}[.)])([ \t]|$)')
 QUOTE_MARKS = re.compile(r' {0,3}>([ \t]*>)* ?')
 # The list markers before a fence opened on an item's line; their end is the item's content indent. Spelled so no space
 # can fall to two repetitions: a line of markers with no fence after them fails in linear time, not exponential.
-LIST_FENCE = re.compile(r' *([-*+]|\d{1,9}[.)])( +([-*+]|\d{1,9}[.)]))* {1,4}(?=`{3}|~{3})')
+LIST_FENCE = re.compile(r' *([-*+]|\d{1,9}[.)])( {1,4}([-*+]|\d{1,9}[.)]))* {1,4}(?=`{3}|~{3})')
+# An item whose markers 5 or more spaces follow: its content indent is one past them, and the rest is indented code.
+ITEM_CODE = re.compile(r'([-*+]|\d{1,9}[.)])( {1,4}([-*+]|\d{1,9}[.)]))* (?= {4,}\S)')
 # An item's markers before its paragraph text: an underline indented less than their end is lazy text, never setext.
 LIST_TEXT = re.compile(r' {0,3}([-*+]|\d{1,9}[.)])( +([-*+]|\d{1,9}[.)]))* {1,4}')
 # An item with no text after its markers: it opens no paragraph.
@@ -86,14 +88,16 @@ def quoted_line(line, fence, para):
     fence = fence if fence and fence[0] else None
     # indented code never interrupts a paragraph: a line 4 columns past its text continues it, opening no fence
     text_indent = para[1] if para and depth == para[0] else 0
-    continues = para and depth <= para[0] and len(rest) - len(rest.lstrip(' ')) >= text_indent + 4
+    lead = len(rest) - len(rest.lstrip(' '))
+    base = item_indent or (text_indent if lead >= text_indent else 0)  # the content indent of the item the line is in
+    continues = para and depth <= para[0] and lead >= text_indent + 4
     item = None if fence or continues else LIST_FENCE.match(rest)
-    m = FENCE.match(rest, fence[2] if fence else item.end() if item else item_indent)
+    m = FENCE.match(rest, fence[2] if fence else item.end() if item else base)
     if fence:
         closed = m and m[1][0] == fence[0][0] and len(m[1]) >= len(fence[0]) and not rest[m.end():].strip()
         return None, (None, fence[1], fence[2]) if closed else fence
     if m and not (m[1][0] == '`' and '`' in rest[m.end():]):
-        return None, (m[1], depth, item.end() if item else item_indent)
+        return None, (m[1], depth, item.end() if item else base)
     if not rest.strip() or BREAK.match(rest, item_indent):
         return None, None
     if para and depth < para[0] and not LIST_ITEM.match(rest):
@@ -101,6 +105,8 @@ def quoted_line(line, fence, para):
     same = bool(para) and depth == para[0]
     if same and not rest[:para[1]].strip() and BLOCK.match(rest, para[1]):
         return None, None
+    if lead < base + 4 and ITEM_CODE.match(rest, lead):  # indented code opens no paragraph
+        return para if same and not item_after_text(rest, lead, para[1]) else None, None
     # an item that cannot interrupt the paragraph in its own container is paragraph text
     if EMPTY_ITEM.match(rest, item_indent):
         return para if same and not rest[:para[1]].strip() and not interrupting(rest) else None, None
@@ -109,7 +115,6 @@ def quoted_line(line, fence, para):
         return (depth, items.end()), None
     if same:
         return para, None
-    lead = len(rest) - len(rest.lstrip(' '))
     return None if lead >= item_indent + 4 else (depth, item_indent), None  # indented code opens no paragraph
 
 
@@ -120,14 +125,20 @@ def lines_of(text):
     closes at the item's content indent, or with the item at a line indented less."""
     lines, code, quote, quote_fence, after_text, text_indent = [], [], None, None, False, 0
     fence, indent, outers = None, 0, [0]  # the open fence, its content indent, and its items' containers', outermost
+    code_floor = 0  # the content indent of the item whose indented code the last line ran on, kept over blank lines
     for line in text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
         cols = line.expandtabs(4)  # indents and the item's content indent count columns, to CommonMark's tab stops
         lead, floor = len(cols) - len(cols.lstrip(' ')), 0
         if fence and cols.strip() and lead < indent:
             # the line lands in the innermost container it reaches: code only 4 past its content
             fence, floor = None, max([outers[0]] + [o for o in outers[1:] if o <= lead])
+        elif lead >= code_floor:
+            floor = code_floor
+        code_floor = code_floor if not cols.strip() else 0
         continues = after_text and lead >= text_indent + 4  # as in a quote
-        item = None if fence or continues else LIST_FENCE.match(cols)
+        # no item opens in indented code, nor where it cannot interrupt the paragraph
+        blocked = continues or (not item_after_text(cols, lead, text_indent) if after_text else lead >= floor + 4)
+        item = None if fence or blocked else LIST_FENCE.match(cols)
         m = FENCE.match(cols, indent if fence else item.end() if item else 0)
         if fence:
             if m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not cols[m.end():].strip():
@@ -136,7 +147,7 @@ def lines_of(text):
         elif m and not (m[1][0] == '`' and '`' in cols[m.end():]):
             fence, indent, quoted, quote = m[1], item.end() if item else 0, True, None  # a fence ends the quote
             if item:  # its items' containers' content indents: the paragraph's or first marker's, each inner marker's
-                outers = [min(item.start(1), text_indent if after_text else 0)] + [
+                outers = [min(item.start(1), text_indent if after_text else floor)] + [
                     j for j in range(item.end(1), item.end()) if cols[j] != ' ' and cols[j - 1] == ' ']
         elif QUOTE_MARKS.match(line):
             quoted = True
@@ -149,7 +160,10 @@ def lines_of(text):
             text_indent = nested.end() if nested else text_indent  # a nested item: later lines indent from its text
             continue
         else:
-            quoted = line.startswith(('    ', '\t')) and lead >= floor + 4 and bool(line.strip()) and not after_text
+            opened = not blocked and not BREAK.match(line) and ITEM_CODE.match(cols, lead)
+            quoted = bool(opened) or (line.startswith(('    ', '\t')) and lead >= floor + 4 and bool(line.strip())
+                                      and not after_text)
+            code_floor = opened.end() if opened else floor if quoted else code_floor
         quote = quote if quoted and line.strip() else None
         quote_fence = quote_fence if QUOTE_MARKS.match(line) else None
         underline = after_text and not cols[:text_indent].strip() and BLOCK.match(cols, text_indent)
