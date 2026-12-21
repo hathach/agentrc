@@ -9,7 +9,7 @@ report.md (the final result's text, led by the exit reason when the session's en
 chief's own tasks), session (the session id), stderr.log and, when
 the session's cost can be tabled, cost.md (run_cost.py's full output; its brief form,
 the Launches and Usage tables, goes into report.md before chief's first `## ` section).
-The exit line ends with that total, or `cost none (<why>)`.
+The exit line ends with `denied <n>`, the session's permission denials, and that total, or `cost none (<why>)`.
 
 Each launcher execution is accounted for (#490): run.json in DIR and a start and an end record in run_ledger.py's
 ledger, which outlives DIR. They carry a fresh run id, KEY (the caller's task, the same on every relaunch; null when
@@ -58,6 +58,7 @@ spec = importlib.util.spec_from_file_location('credit_guard', GUARD)
 credit_guard = importlib.util.module_from_spec(spec)   # its waiting hooks' records, read the way it reads them
 spec.loader.exec_module(credit_guard)
 
+PROFILE = Path(__file__).resolve().parents[1] / 'auto-profile.json'
 MARKER = 'chief: '
 TASK_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/#-]{0,159}')
 RELAUNCH = [sys.executable, *sys.orig_argv[1:], '--_detached']   # this command again, as the launcher
@@ -317,6 +318,92 @@ class Tasks:
         return rows
 
 
+def one_line(text, limit):
+    text = ' '.join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+class Denials:
+    """The session's permission denials, chief's and its units', each tool call once. claude 2.1.353 marks each one
+    `reject` in the next user event's `tool_result_meta`, after a `permission_denied` event naming its reason for all
+    but a Read deny rule's and a hook's. Counts every one; logs the first LINES and keeps the first KEPT."""
+    BY = {'subcommandResults': 'rule', 'asyncAgent': 'prompt'}   # classifier, rule and hook pass through
+    LINES, KEPT = 10, 50
+
+    def __init__(self, progress):
+        self.progress, self.calls, self.seen, self.kept = progress, {}, set(), []
+        # a stream with results but no decisions, or with a decision this cannot read, is not one it can count
+        self.results, self.decisions, self.unread = 0, 0, False
+
+    @staticmethod
+    def said(tool_input):
+        return one_line(next((tool_input[k] for k in ('command', 'file_path', 'url', 'pattern', 'path')
+                              if tool_input.get(k)), json.dumps(tool_input, ensure_ascii=False)), 80)
+
+    def event(self, event):
+        kind, entries = event.get('type'), []
+        if kind == 'assistant':
+            entries = (event.get('message') or {}).get('content') or []
+        elif kind == 'system' and event.get('subtype') == 'permission_denied':
+            entries = [event]
+        elif kind == 'user':
+            content = (event.get('message') or {}).get('content')
+            entries = [*(content if isinstance(content, list) else []), *(event.get('tool_result_meta') or [])]
+        results = {}
+        for e in entries:
+            try:   # one bad entry must not lose the rest
+                self.entry(kind, e, results)
+            except Exception:   # noqa: BLE001
+                self.unread |= kind != 'assistant'   # a bad tool_use loses a call's name, not a decision
+        for call in results:   # no longer in flight
+            self.calls.pop(call, None)
+
+    def entry(self, kind, e, results):
+        if kind == 'assistant' and e.get('type') == 'tool_use':
+            self.calls[e['id']] = (e.get('name'), self.said(e.get('input')))
+        elif kind == 'system':
+            self.add(e.get('tool_use_id'), e.get('tool_name'), e.get('decision_reason_type'),
+                     e.get('decision_reason') or e.get('message'))
+        elif e.get('type') == 'tool_result':
+            if not results:
+                self.results += 1
+            why = e.get('content')
+            results[e.get('tool_use_id')] = ' '.join(b.get('text', '') for b in why if isinstance(b, dict)) \
+                if isinstance(why, list) else str(why or '')
+        elif 'permission_decision' in e:
+            given = e['permission_decision']
+            decision = given.get('decision') if isinstance(given, dict) else None
+            if decision not in ('accept', 'reject'):
+                self.unread = True
+                return
+            self.decisions += 1
+            if decision == 'reject':
+                self.add(e.get('id'), None, given.get('reason_type'),
+                         re.sub(r'</?tool_use_error>', '', results.get(e.get('id'), '')))
+
+    def add(self, call, tool, kind, reason):
+        if not isinstance(call, str) or not call:   # without its call's id it can be neither deduplicated nor counted
+            self.unread = True
+            return
+        if call in self.seen:
+            return
+        self.seen.add(call)
+        name, said = self.calls.get(call, ('?', ''))
+        rec = {'id': call, 'tool': tool or name, 'input': said, 'by': self.BY.get(kind, kind),
+               'reason': one_line(reason or 'no reason given', 120)}
+        n = len(self.seen)
+        if n <= self.KEPT:
+            self.kept.append(rec)
+        if n <= self.LINES:
+            what = f'{rec["tool"]} {rec["input"]}'.strip()
+            self.progress.line(f'launcher: denied {n}: {what} — {rec["reason"]}')
+        elif n == self.LINES + 1:
+            self.progress.line('launcher: denied: further denials are counted, listed in run.json')
+
+    def verified(self):
+        return not self.unread and (self.decisions > 0 or self.results == 0)
+
+
 def verdict(rc, result, body, cut=()):
     """(exit code, reason) from claude's status, its final `result` event, that event's text and the tasks the
     session's end cut off."""
@@ -387,6 +474,11 @@ def cost_field(c):
     return f'cost ${c["usd"]}' + (' (partial)' if c['status'] == 'partial' else '')
 
 
+def denied_field(count):
+    """The exit line's denial count, `?` when the stream left it unverified."""
+    return f'denied {"?" if count is None else count}'
+
+
 def exit_line(a, progress, code, reason, tail='report none', session=None, spend=None):
     """The run's last progress line, then its accounting end, so no warning lands after the exit line."""
     progress.line(f'launcher: exit {code} ({reason}) · {tail}')
@@ -414,6 +506,12 @@ def main(argv=None):
         fail(f'{a.worktree} is not a directory')
     if not a.task_file.is_file():
         fail(f'{a.task_file} is not a file')
+    if a.permission_mode == 'auto':   # claude would only warn that a bad --settings file did not load
+        try:
+            if not isinstance(json.loads(PROFILE.read_text(encoding='utf-8')), dict):
+                raise ValueError('not a JSON object')
+        except (OSError, ValueError) as e:
+            fail(f'auto-mode profile {PROFILE} unusable: {type(e).__name__}: {e}')
     if pids := running_chiefs(a.worktree):
         fail(f'a chief already runs in {a.worktree} (pid {", ".join(map(str, pids))})')
     if why := lock_held(a.worktree, keep=a.foreground):
@@ -468,7 +566,9 @@ def detached(a, run):
         why = f'launcher failed: {type(e).__name__}: {e}'
         try:
             traceback.print_exc()
-            exit_line(a, Progress(a.out / 'progress.log'), 1, why)
+            rec = getattr(getattr(a, 'accounting', None), 'rec', {})   # holds `denied` once claude has started
+            tail = f'report none · {denied_field(rec["denied"])}' if 'denied' in rec else 'report none'
+            exit_line(a, Progress(a.out / 'progress.log'), 1, why, tail)
         finally:   # a traceback or exit line it cannot write must not lose the end too
             if accounting := getattr(a, 'accounting', None):
                 accounting.finish(1, why)
@@ -551,15 +651,22 @@ def launch(a, task):
         cmd += ['--allowedTools', *reads]
     if a.permission_mode:
         cmd += ['--permission-mode', a.permission_mode]
+    if a.permission_mode == 'auto':   # main checked it
+        cmd += ['--settings', str(PROFILE)]
 
     progress = Progress(a.out / 'progress.log')
     a.accounting.progress = progress
-    seen, result, warned, sid, tasks = set(), None, set(), '', Tasks()
+    seen, result, warned, sid, tasks, denials = set(), None, set(), '', Tasks(), Denials(progress)
 
     def warn(key, text):
         if key not in warned:
             warned.add(key)
             progress.line(f'launcher: warning: {text}')
+
+    def unusable(e, raw):
+        err.write(f'chief_run: unusable stdout line ({type(e).__name__}: {e}): '.encode() + raw)
+        err.flush()
+        warn('unusable', 'unusable stdout lines; see stderr.log')
 
     with task, (a.out / 'stderr.log').open('ab') as err, \
             (a.out / 'stream.jsonl').open('ab') as stream:
@@ -574,6 +681,7 @@ def launch(a, task):
             err.write(f'chief_run: could not start claude: {e}\n'.encode())
             exit_line(a, progress, 127, f'could not start claude: {e}', spend=unknown('claude did not start'))
             return 127
+        a.accounting.rec.update(denied=None, denials=denials.kept)   # a launcher failure from here leaves it unverified
         unwatch = threading.Event()
         watcher = threading.Thread(target=watch_guard, args=(progress, tag, unwatch), daemon=True)
         try:
@@ -585,6 +693,7 @@ def launch(a, task):
             for raw in iter(child.stdout.readline, b''):
                 stream.write(raw)
                 stream.flush()
+                event = None
                 try:
                     event = json.loads(raw)
                     kind = event.get('type')
@@ -612,10 +721,18 @@ def launch(a, task):
                         result = event
                     tasks.event(event)
                 except Exception as e:   # noqa: BLE001 - any bad record is skipped: chief's stdout must keep draining
-                    err.write(f'chief_run: unusable stdout line ({type(e).__name__}: {e}): '.encode() + raw)
-                    err.flush()
-                    warn('unusable', 'unusable stdout lines; see stderr.log')
+                    unusable(e, raw)
+                try:   # its own: a record Tasks cannot read can still carry a denial
+                    if isinstance(event, dict):
+                        denials.event(event)
+                    else:   # the line may have held a decision
+                        denials.unread = True
+                except Exception as e:   # noqa: BLE001
+                    denials.unread = True
+                    unusable(e, raw)
             rc = child.wait()
+            count = len(denials.seen) if denials.verified() else None
+            a.accounting.rec.update(denied=count)   # run.json only: the ledger's end keeps its shape
         except BaseException:   # the exit line must not come while chief still runs in the worktree
             stop(child)
             try:
@@ -638,7 +755,10 @@ def launch(a, task):
     if body.strip():
         report.write_text(body.rstrip('\n') + '\n', encoding='utf-8', newline='\n')   # Markdown: keep its indentation
     spend = cost(a.out, sid, report)
-    exit_line(a, progress, code, reason, f'report {report if body.strip() else "none"} · {cost_field(spend)}', sid, spend)
+    if count is None:
+        warn('decisions', 'permission decisions missing or unreadable in the stream; denial count unverified')
+    tail = f'report {report if body.strip() else "none"} · {denied_field(count)} · {cost_field(spend)}'
+    exit_line(a, progress, code, reason, tail, sid, spend)
     return code
 
 

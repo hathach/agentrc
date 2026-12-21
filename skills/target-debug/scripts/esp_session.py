@@ -184,10 +184,30 @@ class Tcl:
 
     Each socket operation is bounded by `timeout` seconds, or, when `deadline` (a time.monotonic()
     value, settable between calls) is set, the connect, token check, send and every receive share it
-    and TimeoutError is raised once it has passed."""
+    and TimeoutError is raised once it has passed.
 
-    def __init__(self, port, token, timeout=10, deadline=None):
+    With `keep_on_interrupt` a command given a sequence number (`seq`) is one transaction, `phase`
+    `sending`, then `sent` once fully sent, then `answered` (`seq` its owner). The wait for each
+    chunk is a peek outside `hold()` (a zero-argument context-manager factory deferring the
+    caller's interrupts); the non-blocking read, its append and the answer's publication run
+    inside it, so an interrupt loses no byte read. A KeyboardInterrupt in `sent` or `answered`
+    keeps the socket, the bytes read and `seq` for `finish`, and every other command is refused
+    until `ack(seq)` releases the answer its owner recorded. Anything else, an interrupt while
+    sending, during the token check or in an unnumbered command included, drops the connection as
+    without it; so does an EOF or a read holding bytes after an answer's end. openocd is relied on
+    for one reply per request: bytes arriving after a complete answer are read as the next one's."""
+
+    def __init__(self, port, token, timeout=10, deadline=None, keep_on_interrupt=False, hold=None):
         self.port, self.token, self.timeout, self.deadline, self.sock = port, token, timeout, deadline, None
+        self.keep_on_interrupt, self.hold = keep_on_interrupt, hold or contextlib.nullcontext
+        # True from a call (or a caller's earlier set, made before work that precedes the call) until the
+        # call's own command's send begins: a call that failed leaving it True sent nothing
+        self.unsent = False
+        self._reset()
+
+    def _reset(self):
+        self.phase = self.seq = self._cmd = self._answer = None
+        self._buf = b''
 
     def _bound(self, cmd):
         if self.deadline is None:
@@ -197,9 +217,80 @@ class Tcl:
             raise TimeoutError(f'Tcl port {self.port}: no answer to {cmd!r} by the deadline')
         return left
 
-    def _ask(self, cmd):
+    def _kept(self, numbered, step):
+        """step(), dropping the connection on any exception but a KeyboardInterrupt in a numbered
+        transaction already sent."""
+        try:
+            step()
+        except KeyboardInterrupt:
+            if not (numbered and self.phase in ('sent', 'answered')):
+                self.close()
+            raise
+        except BaseException:
+            self.close()
+            raise
+
+    def _send(self, cmd, seq):
+        self.sock.settimeout(self._bound(cmd))
+        self.phase, self.seq, self._cmd, self._buf, self._answer = 'sending', seq, cmd, b'', None
+        self.unsent = False
+        self.sock.sendall(cmd.encode() + TCL_END)
+        self.phase = 'sent'
+        self._receive()
+
+    def _receive(self):
+        closed = f'Tcl port {self.port} closed before answering {self._cmd!r}'
+        while self.phase == 'sent':
+            self.sock.settimeout(self._bound(self._cmd))
+            if not self.sock.recv(1, socket.MSG_PEEK):
+                raise ToolError(closed)
+            self.sock.settimeout(0)
+            with self.hold():   # lost or answered is decided before a deferred interrupt acts
+                try:
+                    chunk = self.sock.recv(4096)
+                except BlockingIOError:     # readiness that did not last: wait again
+                    chunk = None
+                if chunk == b'':
+                    self.phase = 'lost'
+                    raise ToolError(closed)
+                if chunk:
+                    self._buf += chunk
+                    end = self._buf.find(TCL_END)
+                    if end == len(self._buf) - 1:
+                        self._answer, self.phase = self._buf[:-1].decode(errors='replace'), 'answered'
+                    elif end >= 0:
+                        self.phase = 'lost'
+                        raise ToolError(f'Tcl port {self.port}: bytes after the end of the answer to {self._cmd!r}')
+
+    def _transact(self, cmd, seq):
+        self._kept(seq is not None, lambda: self._send(cmd, seq))
+        answer = self._answer
+        if seq is None:
+            self.ack(None)
+        return answer
+
+    def finish(self, deadline):
+        """(seq, answer) of the transaction an interrupt kept: the rest of a `sent` one read by
+        `deadline`, or the answer an `answered` one holds until ack(seq)."""
+        if self.phase not in ('sent', 'answered') or self.seq is None:
+            raise ToolError(f'Tcl port {self.port}: no transaction to finish')
+        self.deadline = deadline
+        self._kept(True, self._receive)
+        return self.seq, self._answer
+
+    def ack(self, seq):
+        """Release the answer of transaction `seq`, recorded by its owner."""
+        if self.phase != 'answered' or self.seq != seq:
+            raise ToolError(f'Tcl port {self.port}: #{seq} is not the answered transaction (#{self.seq}, '
+                            f'{self.phase})')
+        self._reset()
+
+    def _ask(self, cmd, seq=None):
+        if self.keep_on_interrupt:
+            return self._transact(cmd, seq)
         try:
             self.sock.settimeout(self._bound(cmd))
+            self.unsent = False
             self.sock.sendall(cmd.encode() + TCL_END)
             buf = b''
             while not buf.endswith(TCL_END):
@@ -213,19 +304,26 @@ class Tcl:
             raise
         return buf[:-1].decode(errors='replace')
 
-    def __call__(self, cmd):
+    def __call__(self, cmd, seq=None):
+        self.unsent = True
+        if self.phase is not None:
+            raise ToolError(f'Tcl port {self.port}: #{self.seq} is unresolved ({self.phase}): {cmd!r} not sent')
         if self.sock is None:
             self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=self._bound(cmd))
-            got = self._ask('if {[info exists ESPS_SESSION]} {set ESPS_SESSION}')
+            try:
+                got = self._ask('if {[info exists ESPS_SESSION]} {set ESPS_SESSION}')
+            finally:
+                self.unsent = True      # the token check's send was not this command's
             if got != self.token:
                 self.close()
                 raise ToolError(f'Tcl port {self.port} answers for another server (session {got!r}): nothing sent')
-        return self._ask(cmd)
+        return self._ask(cmd, seq)
 
     def close(self):
         if self.sock is not None:
             self.sock.close()
             self.sock = None
+        self._reset()
 
     def states(self):
         out = self('set r {}; foreach t [target names] {append r "$t [$t curstate]\n"}; set r')
@@ -369,14 +467,16 @@ def wait_exit(pid, proc, seconds):
     """Whether pid (proc, when it is this process's child) exited within seconds; False also when that stays
     unknown."""
     deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
+    while True:
         if proc is not None:
             if proc.poll() is not None:
                 return True
         elif _exited(pid):
             return True
-        time.sleep(0.1)
-    return False
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(0.1, left))
 
 
 def block(name, cmd, newline=''):

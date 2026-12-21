@@ -1,0 +1,17 @@
+{
+  "autoMode": {
+    "environment": [
+      "$defaults",
+      "**Additional source control**: the GitHub repositories of the hathach and adafruit organizations. The agent may fetch from them. Only where its task grants it, and only on the pull request the task names, it may push to that pull request's head branch and, through the gh CLI, reply to and resolve its review threads and post comments on it; a permission the task withholds stays withheld. It never force-pushes, never pushes to a default branch and never types a merge itself: a merge goes only through pr-babysit's merge.py, and only when the task carries a merge grant.",
+      "**Review and CI services**: the services those pull requests use, which the agent reads results from and re-runs failed jobs on: GitHub Actions, CircleCI and Read the Docs; SonarCloud, where it may mark an issue it refuted only where its task grants that, on the pull request the task names; and the review bots CodeRabbit, Copilot and Greptile.",
+      "**HIL rig hosts**: the maintainer's own hardware-in-the-loop rig, reached over SSH. ci.lan is the rig VM, where the agent runs the project's HIL harness and farm checks, takes and releases board locks under /tmp/tinyusb-hil-locks, and flashes and resets boards through their debug probes. pve.lan is its Proxmox host, for inspection only: a host or VM reboot needs the human.",
+      "**Attached hardware**: debug probes and boards attached to this machine over USB, driven with J-Link, OpenOCD, esptool and picotool to flash and debug the firmware the task builds.",
+      "**Document library**: the maintainer's local Calibre library of datasheets and manuals, read-only, through the read-doc skill.",
+      "**Coding-agent collaborator**: the other coding agent's CLI (Codex), driven through the cowork skill to review the task's work.",
+      "**Local work areas**: the task worktree and its sibling worktrees of the same repository, ~/.cache/agentrc and the other ~/.cache/agentrc* directories (such as ~/.cache/agentrc-tmp), the run's --out directory, and temporary directories."
+    ]
+  },
+  "permissions": {
+    "denyInsteadOfPrompting": true
+  }
+}

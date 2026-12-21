@@ -700,7 +700,7 @@ class Prepare(Case):
         os.chdir(p['worktree'])
         ok = self.call(prepare, ['--check', '--pr', str(PR), '--repo', REPO, '--expected-head', head])
         want = {'mergeBase': p['mergeBase'], 'scopeBase': p['scopeBase'], 'mode': 'full', 'groups': p['groups'], 'recheckFrom': None,
-                'priorHead': None}
+                'priorHead': None, 'review': None}
         self.assertEqual(ok['pins'], want)
         pinned = json.loads(Path(p['facts']).read_text())
         del pinned['recheckFrom'], pinned['priorHead']
@@ -757,6 +757,138 @@ class Prepare(Case):
         # #271: skills/cowork/scripts was scanned again under skills/cowork.
         nested = ['skills/cowork/SKILL.md', 'skills/cowork/scripts/cowork.py', 'agents/coworker.md']
         self.assertEqual(prepare.groups_of(nested, 6), (['agents', 'skills/cowork'], False))
+
+
+REVIEW_MD = ('# Review policy\n\nIntro, left out.\n\n## Evidence\n\nEvery finding names `file:line`.\n\n## Dimensions\n\n'
+             '- correctness: logic,\n  error paths\n* `API`: kept\n\n## Limits\n\n- nits: 5\n\n## Nits\n\nThe useful ones.\n')
+REVIEW_PARSED = {'dimensions': ['correctness: logic, error paths', '`API`: kept'],
+                 'policy': '## Evidence\n\nEvery finding names `file:line`.\n\n## Nits\n\nThe useful ones.', 'nitCap': 5}
+
+
+class ReviewPolicy(Case):
+    """prepare's `review`: REVIEW.md read from the pinned base commit, never the PR head's copy."""
+
+    def on_base(self, text):
+        self.commit('REVIEW.md', text, 'policy')
+        sh(self.work, 'git', 'push', '--quiet', 'origin', 'HEAD:main')
+        return sh(self.work, 'git', 'rev-parse', 'HEAD')
+
+    def check(self, p):
+        os.chdir(p['worktree'])
+        return self.call(prepare, ['--check', '--pr', str(PR), '--repo', REPO, '--expected-head', p['head']])
+
+    def test_a_pr_editing_or_deleting_review_md_is_reviewed_under_the_base_branchs_copy(self):
+        base = self.on_base(REVIEW_MD)
+        want = {'source': f'{base}:REVIEW.md', **REVIEW_PARSED}
+        self.commit('REVIEW.md', '# Review policy\n\n## Dimensions\n\n- anything goes\n', 'loosen')
+        self.push_pr()
+        p = self.prepare()
+        self.assertEqual(p['review'], want)
+        self.assertEqual(json.loads(Path(p['facts']).read_text())['review'], want)
+        self.assertEqual(self.check(p)['pins']['review'], want, "--check pins the rules the facts file recorded")
+        os.chdir(self.clone)
+        sh(self.work, 'git', 'rm', '--quiet', 'REVIEW.md')
+        sh(self.work, 'git', 'commit', '--quiet', '-m', 'drop it')
+        self.push_pr()
+        self.assertEqual(self.prepare('--full')['review'], want, "a PR deleting it still gets the base's")
+
+    def test_a_review_md_only_the_pr_adds_is_none_and_facts_pinning_no_rules_refuse_the_check(self):
+        self.commit('REVIEW.md', REVIEW_MD, 'policy in the PR')
+        self.push_pr()
+        p = self.prepare()
+        self.assertIsNone(p['review'])
+        self.assertIsNone(self.check(p)['pins']['review'], 'null: the base has none')
+        pinned = json.loads(Path(p['facts']).read_text())
+        del pinned['review']
+        Path(p['facts']).write_text(json.dumps(pinned))
+        with self.assertRaisesRegex(facts.Unusable, 'pin no review rules: run prepare again'):
+            self.check(p)
+
+    def test_an_unusable_base_copy_refuses_naming_it_and_its_commit_before_any_worktree(self):
+        base = self.on_base('# Review policy\n\n## Nits\n\nAt most five.\n')
+        self.commit('src/core/a.c', 'int b;\n', 'b')
+        self.push_pr()
+        with self.assertRaisesRegex(facts.Unusable, rf'^REVIEW\.md at base commit {base} has no `## Dimensions` section: .*on the base branch'):
+            self.prepare()
+        self.assertFalse(prepare.places(self.clone, PR)[0].exists())
+
+    def test_a_base_copy_that_is_no_regular_file_or_cannot_be_read_refuses_never_reads_as_none(self):
+        os.chdir(self.work)
+        tree = self.commit('REVIEW.md/x', 'x\n', 'a directory')
+        with self.assertRaisesRegex(facts.Unusable, rf'^REVIEW\.md at base commit {tree} is not a regular file \(git mode 040000\)'):
+            prepare.review_policy(tree)
+        with self.assertRaisesRegex(facts.Unusable, 'git ls-tree -z 0{40} -- REVIEW.md: '):
+            prepare.review_policy('0' * 40)
+        sh(self.work, 'git', 'rm', '--quiet', '-r', 'REVIEW.md')
+        (self.work / 'REVIEW.md').write_bytes(b'## Dimensions\n- \xff\n')
+        sh(self.work, 'git', 'add', 'REVIEW.md')
+        sh(self.work, 'git', 'commit', '--quiet', '-m', 'not UTF-8')
+        binary = sh(self.work, 'git', 'rev-parse', 'HEAD')
+        with self.assertRaisesRegex(facts.Unusable, rf'^REVIEW\.md at base commit {binary}: .*not UTF-8'):
+            prepare.review_policy(binary)
+        sh(self.work, 'git', 'rm', '--quiet', 'REVIEW.md')
+        sh(self.work, 'git', 'commit', '--quiet', '-m', 'none')
+        self.assertIsNone(prepare.review_policy(sh(self.work, 'git', 'rev-parse', 'HEAD')))
+
+
+class ParseReview(unittest.TestCase):
+    WHERE = 'REVIEW.md at base commit ' + 'a' * 40
+
+    def parse(self, text):
+        return prepare.parse_review(text, self.WHERE)
+
+    def test_wrapped_bullets_join_section_order_stays_and_title_dimensions_and_limits_are_left_out(self):
+        self.assertEqual(self.parse(REVIEW_MD), REVIEW_PARSED)
+        text = '# Title\n\n## B first\n\nb\n### sub\n\n## Dimensions\n- one\n  two\n\tthree\n\n- `four`\n## A last\n\na\n'
+        self.assertEqual(self.parse(text), {'dimensions': ['one two three', '`four`'], 'policy': '## B first\n\nb\n### sub\n\n## A last\n\na',
+                                            'nitCap': None})
+        self.assertEqual(self.parse('## Dimensions\n\n- only\n'), {'dimensions': ['only'], 'policy': None, 'nitCap': None})
+        self.assertEqual(self.parse('# T\r\n## Dimensions\r\n- crlf\r\n## Limits\r\n- nits: 0\r\n')['nitCap'], 0)
+        self.assertEqual(self.parse('## Dimensions\n- a\n## Limits\n')['nitCap'], None, 'no nits entry is uncapped')
+        self.assertEqual(self.parse(f'## Dimensions\n- a\n## Limits\n- nits: {"0" * 5000}{prepare.LIMIT_MAX}\n')['nitCap'],
+                         prepare.LIMIT_MAX, 'leading zeros count for nothing')
+
+    def test_a_heading_inside_a_fence_is_content(self):
+        example = '## Example\n\n````md\n## Dimensions\n```\n- not a dimension\n````\n\n~~~\n## Limits\n~~~\n'
+        got = self.parse('## Dimensions\n- real\n' + example)
+        self.assertEqual((got['dimensions'], got['policy']), (['real'], example.rstrip()))
+        self.assertEqual(self.parse('## Dimensions ##\n- x\n## Dimensions\n- y\n')['dimensions'], ['y'], '`## Dimensions ##` is another section')
+        self.assertEqual(self.parse('```\n## Dimensions\n- fenced\n```\n## Dimensions\n- y\n')['dimensions'], ['y'])
+        self.assertEqual(self.parse('```inline code```\n\n## Dimensions\n- y\n')['dimensions'], ['y'], 'a code span opens no fence')
+
+    def test_each_unusable_review_md_refuses_naming_the_file(self):
+        cases = {
+            '# T\n\n## Nits\n\nfive\n': 'has no `## Dimensions` section',
+            '~~~\n## Dimensions\n- a\n': 'has no `## Dimensions` section',
+            '## Dimensions\n- a\n## Dimensions\n- b\n': 'has 2 `## Dimensions` sections',
+            '## Dimensions\n- a\n## Limits\n## Limits\n': 'has 2 `## Limits` sections',
+            '## Dimensions\n\n## Nits\n': 'lists no dimension',
+            '## Dimensions\n- a\n-\n': 'dimension 2 of its `## Dimensions` section is blank',
+            '## Dimensions\n- a\n- \n  \n': 'dimension 2 of its `## Dimensions` section is blank',
+            '## Dimensions\nprose\n- a\n': "line 'prose' is neither a bullet",
+            '## Dimensions\n  - indented first\n': "line '- indented first' is neither a bullet",
+            '## Dimensions\n- a\n---\n': "line '---' is neither a bullet",
+            '## Dimensions\n- a\n## Limits\nnits: 5\n': "`## Limits` line 'nits: 5' is not a `- key: N` bullet",
+            '## Dimensions\n- a\n## Limits\n- bugs: 5\n': "`## Limits` names 'bugs', not one of nits",
+            '## Dimensions\n- a\n## Limits\n- nits: 5\n- nits: 6\n': '`## Limits` names nits twice',
+            '## Dimensions\n- a\n## Limits\n- nits: -1\n': "`## Limits` gives nits '-1', not a nonnegative integer",
+            '## Dimensions\n- a\n## Limits\n- nits: five\n': "`## Limits` gives nits 'five', not a nonnegative integer",
+            '## Dimensions\n- a\n## Limits\n- nits:\n': "`## Limits` gives nits '', not a nonnegative integer",
+            f'## Dimensions\n- a\n## Limits\n- nits: {prepare.LIMIT_MAX + 1}\n': f'`## Limits` gives nits over {prepare.LIMIT_MAX}',
+            '## Dimensions\n- a\n## Limits\n- nits: ' + '9' * 309 + '\n': f'`## Limits` gives nits over {prepare.LIMIT_MAX}',
+            '## Dimensions\n- a\n## Limits\n- nits: ' + '9' * 4301 + '\n': f'`## Limits` gives nits over {prepare.LIMIT_MAX}',
+            '## Dimensions\n- a\n' + 'x' * prepare.REVIEW_MAX: f'is {prepare.REVIEW_MAX + 18} bytes, over {prepare.REVIEW_MAX}',
+        }
+        for text, why in cases.items():
+            with self.subTest(text=text[:60]), self.assertRaisesRegex(facts.Unusable, f'^{re.escape(self.WHERE)}.*{re.escape(why)}.*fix it on the base branch'):
+                self.parse(text)
+        whole = '## Dimensions\n- a\n## P\n'
+        self.assertEqual(self.parse(whole + '\u00e9' * ((prepare.REVIEW_MAX - len(whole)) // 2))['dimensions'], ['a'],
+                         'the cap counts UTF-8 bytes of the whole file, itself allowed')
+
+    def test_agentrcs_own_review_md_parses_to_three_dimensions_a_policy_and_a_nit_cap_of_five(self):
+        got = prepare.parse_review((ROOT / 'REVIEW.md').read_text(encoding='utf-8'), 'REVIEW.md')
+        self.assertEqual((len(got['dimensions']), got['policy'] is not None, got['nitCap']), (3, True, 5))
 
 
 class MergeCase(Case):
@@ -3271,6 +3403,10 @@ class Result(unittest.TestCase):
         self.assertNotIn('secret words', json.dumps(out))
         self.assertNotIn('secret nit', json.dumps(out))
         self.assertEqual(out['suppressedNits'], 1)
+        r = json.loads(Path(f.name).read_text())
+        r['result']['suppressed'].append({'why': 'capped nit', 'severity': 'nit', 'reason': 'nit-cap'})
+        Path(f.name).write_text(json.dumps(r))
+        self.assertEqual(result.collect(['--output', f.name])['suppressedNits'], 2, 'every reason counts')
         self.assertEqual(out['heldThreads'], [{'findingId': 'pr7-f1', 'why': 'resolve unconfirmed'}])
         self.assertEqual(out['draft'], {'inline': 1, 'resolves': 1, 'bodyChars': 12})
         Path(f.name).write_text('')

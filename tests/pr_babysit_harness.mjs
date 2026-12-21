@@ -791,7 +791,7 @@ async function run(opts = {}) {
   try {
     const fn = new AsyncFunction(
       'args', 'agent', 'pipeline', 'parallel', 'phase', 'log', 'workflow', 'budget',
-      ...ABSENT, body)
+      ...ABSENT, opts.body ?? body)
     const result = await fn(
       opts.rawArgs ?? { pr: 3888, maxCycles: 1, autoPush: true, reviewers: ['coderabbit'], ...opts.args },
       // A call opts.resume journaled for this place answers from the journal, as the runtime's resume does for
@@ -2265,8 +2265,58 @@ test('a review fix needing a protected path is withheld, its other paths include
   assert.ok(dead.logs.some(l => /every writer died, so inspect the checkout for any edit they made/.test(l)), dead.logs.join('\n'))
 })
 
-// #608: one review finding on a protected path beside findings a writer may fix.
+// The guard rails that gate a PR are protected without any `protected` argument; a repo's regex adds to them.
+// A tracked symlink `.agents` lists bare; Claude Code and Codex read a nested `.claude/` or `.agents/` too.
+const BASELINE_PATHS = ['.github/workflows/x.yml', '.claude/skills/a/SKILL.md', '.agents/skills/a/SKILL.md', '.agents', '.claude', 'src/.claude/x.md',
+  'src/.agents', 'CLAUDE.md', 'sub/AGENTS.md', 'REVIEW.md', 'docs/REVIEW.md', '.pre-commit-config.yaml']
+const NEAR_MISSES = ['docs/CLAUDE.md.bak', 'docs/MYCLAUDE.md', 'src/.pre-commit-config.yaml', '.github/ISSUE_TEMPLATE/x.md', '.agentsx/a.md', '.agents.md',
+  'my.claude/x.md', 'src/.claudex', 'src/a.c']
 const PROTECTED = { protected: '^test/hil/[^/]+\\.json$' }
+const toldRe = (fix) => new RegExp(fix.prompt.match(/never modify a path matching (.*) — it is the caller's/)[1])
+const fixFor = (file, args = {}) => run({ args, reviews: { findings: [finding({ file })], replies: [], bots: 'reviewed' } })
+const assertWithheld = ({ result, labels }, file, what) => {
+  assert.equal(result.reason, 'fixes-withheld', what)
+  assert.deepEqual(result.withheld[0].refused, [{ path: file, why: "protected, the caller's to change" }], what)
+  assert.equal(labels.some(l => l.startsWith('fix:')), false, what)
+}
+const assertFixed = ({ result, labels }, file, what) => {
+  assert.equal(result.withheld, undefined, what)
+  assert.deepEqual(labels.filter(l => l.startsWith('fix:')), [`fix:${file}`], what)
+}
+
+test('with no protected argument, a review fix needing a baseline path is withheld; a near-miss name is fixed', async () => {
+  for (const file of BASELINE_PATHS) assertWithheld(await fixFor(file), file, file)
+  for (const file of NEAR_MISSES) assertFixed(await fixFor(file), file, file)
+  const told = toldRe((await fixFor('src/a.c')).calls.find(c => c.label.startsWith('fix:')))
+  assert.deepEqual(['.github/workflows/x.yml', 'src/a.c'].map(f => told.test(f)), [true, false], 'the writer is told the baseline')
+})
+
+test("a repo's protected regex adds to the baseline, never replaces it", async () => {
+  for (const file of ['test/hil/tinyusb.json', '.github/workflows/x.yml', 'sub/CLAUDE.md', '.pre-commit-config.yaml']) assertWithheld(await fixFor(file, PROTECTED), file, file)
+  for (const file of ['src/a.c', 'test/other.json']) assertFixed(await fixFor(file, PROTECTED), file, file)
+})
+
+test("with no protected argument, a CI fix's guess at a baseline path is dropped and the rest fixed", async () => {
+  const { result, calls, logs } = await run({
+    ci: { status: 'red', infraRerun: [], realFailures: [{ check: 'lint', firstError: 'boom', files: ['.github/workflows/ci.yml', 'src/a.c'], verdict: 'real' }] },
+  })
+  assert.match(calls.find(c => c.label.startsWith('fix:')).prompt, /Scope: src\/a\.c\n/)
+  assert.ok(logs.some(l => /\.github\/workflows\/ci\.yml dropped — protected, the caller's to change/.test(l)), logs.join('\n'))
+  assert.equal(result.withheld, undefined)
+  assert.equal(result.history[0].ciPush.pass, true, logs.join('\n'))
+})
+
+test('with no protected argument, the publisher refuses an owned baseline path a broken scope filter let through', async () => {
+  const filter = `protectedRe.test(f) ? "protected, the caller's to change"`
+  assert.ok(body.includes(filter), 'the scope filter this case disables')
+  const { result, labels, logs } = await run({ body: body.replace(filter, 'false ? ""'), reviews: { findings: [finding({ file: 'AGENTS.md' })], replies: [], bots: 'reviewed' } })
+  assert.deepEqual(labels.filter(l => l.startsWith('fix:')), ['fix:AGENTS.md'])
+  assert.ok(logs.includes('push#1-review: refusing to publish — protected path in scope: AGENTS.md'), logs.join('\n'))
+  assert.equal(labels.some(l => /^(commit|push)#/.test(l)), false, labels.join(' '))
+  assert.equal(result.history[0].reviewPushFailed.detail, 'protected path in scope: AGENTS.md', JSON.stringify(result.history[0]))
+})
+
+// #608: one review finding on a protected path beside findings a writer may fix.
 const beside = (...others) => ({ findings: [finding({ commentId: 1, file: 'test/hil/tinyusb.json' }), ...others], replies: [], bots: 'reviewed' })
 const WITHHELD_ONE = [{ scope: 'test/hil/tinyusb.json', ids: ['1#1'], why: 'a path it needs was refused',
   refused: [{ path: 'test/hil/tinyusb.json', why: "protected, the caller's to change" }] }]
@@ -2374,7 +2424,8 @@ test('the publisher stages exactly the owned paths, never a protected one', asyn
     },
   })
   const fix = calls.find(c => c.label.startsWith('fix:'))
-  assert.ok(fix.prompt.includes('never modify a path matching rig\\.json$'))
+  const told = toldRe(fix)
+  assert.deepEqual(['hw/rig.json', '.github/workflows/ci.yml', 'hw/bsp/stm32f4/family.c'].map(f => told.test(f)), [true, true, false], 'the union of the baseline and the caller\'s regex')
   // Staging is the commit agent's turn now; the push agent only ships a made SHA.
   const commit = calls.find(c => c.label === 'commit#1-review')
   assert.ok(commit)
@@ -7493,6 +7544,35 @@ test('adoptReviewedProtected covers a base merge only by its SHA, beside adoptPr
   assert.notEqual(both.result.reason, 'adopt-audit-failed', both.result.detail)
 })
 
+test('adoptReviewedProtected and adoptProtected admit a baseline path as they admit one of the caller\'s regex', async () => {
+  const state = adoptionState()
+  const F = '.github/workflows/ci.yml'
+  const HINT = '; only a base merge changes them, which adoptProtected may permit'
+  const REVIEWED = "; adoptReviewedProtected may permit a reviewed commit's change to them, by its full SHA and each path"
+  const adopt = (audit, over = {}) => run({ args: adoptionArgs(state, { autoPush: true, ...over }), preflight: { head: ADOPT, prHead: HEAD }, adoptAudit: audit })
+  const ordinary = chainAudit([ADOPT], [F, 'src/a.c'])
+  const refused = await adopt(ordinary)
+  assert.deepEqual([refused.result.reason, refused.result.detail], ['adopt-audit-failed', `protected path(s) in the chain: ${F}${REVIEWED}`])
+  const reviewed = await adopt(ordinary, { adoptReviewedProtected: [{ sha: ADOPT, paths: [F] }] })
+  assert.equal(reviewed.result.history[1].adoption.publication, 'pushed', reviewed.result.detail)
+  const merge = chainAudit([ADOPT], ['CLAUDE.md'], { mergeOnly: ['CLAUDE.md'] })
+  const unnamed = await adopt(merge)
+  assert.deepEqual([unnamed.result.reason, unnamed.result.detail], ['adopt-audit-failed', `protected path(s) in the chain: CLAUDE.md${HINT}`])
+  const named = await adopt(merge, { adoptProtected: ['CLAUDE.md'] })
+  assert.equal(named.result.history[1].adoption.publication, 'pushed', named.result.detail)
+})
+
+test("a state pinned before the baseline resumes under it, its protected still the caller's regex or null", async () => {
+  const fresh = await fixFor('src/a.c')
+  assert.equal(fresh.result.state.config.protected, null, 'the baseline is never recorded as an argument')
+  for (const pattern of [null, '^test/hil/']) {
+    const state = adoptionState({ protected: pattern })
+    const r = await run({ args: adoptionArgs(state, { adoptHead: undefined }), reviews: { findings: [finding({ file: 'sub/CLAUDE.md' })], replies: [], bots: 'reviewed' } })
+    assertWithheld(r, 'sub/CLAUDE.md', String(pattern))
+    assert.equal(r.result.state.config.protected, state.config.protected, String(pattern))
+  }
+})
+
 test('an adoption decides an unpublished candidate while the PR still heads the state\'s head', async () => {
   // Live on tinyusb #3988: a push-unknown with no SHA left no way to publish the chain on top.
   for (const pending of [
@@ -8075,6 +8155,8 @@ test('a candidate its hook, build or audit evidence does not vouch for is never 
       [`a tree dirty outside the scope: ${JSON.stringify(line)}`, { ...publishing, hooks: b => ({ before: [...b.before, line], after: [...b.after, line] }) }, OUTSIDE, 'commit#']),
     ['a dead hook agent', { ...publishing, hooks: null }, /hook agent died/, 'commit#'],
     ['protected hook output', { ...publishing, args: { ...publishing.args, protected: '^docs/' }, hooks: gen }, /regenerated a protected path: docs\/boards\.rst/, 'commit#'],
+    ['baseline hook output', { ...publishing, hooks: b => ({ after: [...b.after, ' M AGENTS.md'], modifiedBy: ['gen-doc'], snapshotAfter: [...b.snapshotAfter, `644 ${blobOf('AGENTS.md')} AGENTS.md`] }) },
+      /regenerated a protected path: AGENTS\.md/, 'commit#'],
     // The committer edited the regenerated file, or the fix, between the hooks and the commit.
     ...['docs/boards.rst', 'src/a.c'].map(path => [`a committed ${path} other than the hooks left`, { ...publishing, hooks: gen, audit: { entries: entries(path) } },
       new RegExp(`differs from what the hooks left: ${path.replace('.', '\\.')}`), 'push#']),
@@ -8098,6 +8180,8 @@ test('a candidate its hook, build or audit evidence does not vouch for is never 
     ['a committed build output other than the hooks left', { ...regen, audit: { entries: [`100644 blob ${blobOf('src/a.c')}\tsrc/a.c`, `100644 blob ${'e'.repeat(40)}\t${CATALOG}`] } },
       /differs from what the hooks left: hw\/bsp\/family\.json/, 'push#', (r) => assert.deepEqual(r.result.history[0].reviewPushFailed.generated, [CATALOG])],
     ['protected build output', { ...regen, args: { ...regen.args, protected: '^hw/bsp/' } }, /the build regenerated a protected path: hw\/bsp\/family\.json/, 'hooks#'],
+    ['baseline build output', { ...publishing, args: { ...publishing.args, generated: '^\\.github/workflows/' }, recheck: { status: [' M src/a.c', ' M .github/workflows/ci.yml'] } },
+      /the build regenerated a protected path: \.github\/workflows\/ci\.yml/, 'hooks#'],
   ]) {
     const r = await run(opts)
     const failed = r.result.history[0].reviewPushFailed
