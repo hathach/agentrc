@@ -110,13 +110,14 @@ and default branch tips, and the launcher writes that to a file. A source the in
 Whatever the verdict, the launcher then writes the grant record `{words: the request verbatim, repo, pr, head,
 restrictions: [each later restriction, verbatim]}` and runs `ci_approval.py approve`, with `--withhold <why>` when a
 conflict (§2) or a restriction rules a run out. It checks the PR, the other PRs from its branch, the fingerprints and
-each run again before each POST.
+each run again before each POST, and counts a 2xx as approved only once the run, read back, shows that the approval
+took effect (a new attempt, or the held one no longer waiting); otherwise that run ends `uncertain`.
 A `withhold` verdict, `--withhold` or a refusal approves nothing; every outcome and refusal, with its reason, is
 appended to the receipts, `agentrc/pr-review/<OWNER>__<REPO>/<N>/ci-approval.jsonl` under the checkout's git common
 directory, which `approve` prints as `receipts`. Only an `{"error"}`, from `inspect` or from an `approve` with no valid
-grant or assessment of this PR and head to record, adds none and sends nothing: the launcher reports it verbatim as why
-each run is withheld that no earlier receipt shows approved, no longer held or uncertain (§4 step 7). An approval is
-never a HIL row or green CI: the run reads CI as it stands after it (§4 step 1).
+grant or assessment of this PR and head to record, or with an unreadable receipts line, adds none and sends nothing: the
+launcher reports it verbatim as why each run is withheld that no earlier receipt shows approved, no longer held or
+uncertain (§4 step 7). An approval is never a HIL row or green CI: the run reads CI as it stands after it (§4 step 1).
 
 ## 2. Read the choices
 
