@@ -24,7 +24,8 @@ run_attempt), path, name, event, headSha, headBranch, headRepo, pullRequests, cr
 base, mergeBase and every changed path, and the fingerprints an approval rests on: the base and default branch tips (the
 default branch supplies the workflow_run consumers) and each --source, a workflow or action pinned at its own ref, this
 repository's included, as the commit that ref names. A branch, source or run it cannot resolve refuses. `digest` names
-the inspection by its content, not its time, and the assessment quotes it.
+the inspection by its content, not its time, and the assessment quotes it; `id`, new at each write, names the write, so
+an inspection written again with the same content still reads as a later one.
 
 approve needs both inputs:
 - --assessment: {inspection: that digest, repo, pr, head, runs: [{id, attempt}] exactly the inspection's, verdict:
@@ -52,20 +53,23 @@ A run approved or no longer held is not sent again, nor one whose POST was sent 
 that died in it), which is only read again, whatever a later approve withheld. A new run or attempt needs a new
 inspection and assessment.
 
-The receipts, ci-approval.jsonl beside the inspection, are appended, never rewritten: each approve's grant, assessment
-and refusal, then each run's send intent, stored before its POST, and its outcome, a settled run's included.
+The receipts, ci-approval.jsonl beside the inspection, are appended, never rewritten: each approve's grant, assessment,
+the inspection it read (`inspection` its digest, `inspected` its id) and refusal, then each run's send intent, stored
+before its POST, and its outcome, a settled run's included.
 
 report reads the receipts and the inspection, never GitHub, for the approval's result on SHA (`runs`, each {id, attempt,
 name when the inspection holds it, outcome, sent when recorded, why}). --step-result is the step's own JSON line, kept
 in FILE, when it ended in an {"error"} or `held: []` (`result` error or none): that is this launch's result, and every
 approve record for SHA an earlier launch's, listed apart in `earlier` with its outcomes; under an error each run the
 inspection or those records hold is withheld for it, but one an earlier approve left approved, no longer held or
-unsettled. Without it, `result` approve is the last approve record for SHA, with its `refused` and the outcomes up to
-the next approve record; with no such record, `result` is not-inspected. An approve that stopped before recording every
-run of the inspection it read, the one report reads, adds `coverage` incomplete and each run it never reached as
-not-processed (`sent` false) or, when an earlier approve settled it, as that; `coverage` unknown when the inspection
-report reads is not the one that approve read. A run whose last send has no outcome after it but uncertain or withheld
-reads uncertain in `runs` whatever else this launch says, `held: []` included.
+unsettled. Without it, an inspection on SHA that the last approve record for SHA did not read, or with none (an approve
+that ended before recording, with no output), is `result` not-approved: each inspected run not-processed (`sent` false)
+or, when an earlier approve settled it, as that, and every approve record for SHA in `earlier`. Otherwise `result`
+approve is the last approve record for SHA, with its `refused` and the outcomes up to the next approve record; with
+neither, `result` is not-inspected. An approve that stopped before recording every run of the inspection it read adds
+`coverage` incomplete and each run it never reached as not-processed or, when an earlier approve settled it, as that;
+`coverage` unknown when that inspection can no longer be read. A run whose last send has no outcome after it but
+uncertain or withheld reads uncertain in `runs` whatever else this launch says, `held: []` included.
 
 stdout ends with one JSON line; exit 0 when inspect read, approve left every run approved or report read, 1 when
 approve left any otherwise or refused, 2 with {"error"} when it recorded and sent nothing: inspect's refusals,
@@ -75,6 +79,7 @@ approve's without a valid grant or an assessment of this PR and head, and an unr
 import json
 import os
 import re
+import secrets
 import sys
 import time
 from datetime import timedelta
@@ -357,7 +362,7 @@ def inspect(a, repo):
               'changed': pinned['changed'], 'runs': held, 'fingerprints': fp}
     record['digest'] = digest(record)
     path = inspection_path(repo, a.pr, head)
-    write_record(path, {**record, 'at': now()})
+    write_record(path, {**record, 'at': now(), 'id': secrets.token_hex(8)})
     return {'status': 'held', 'inspection': path.as_posix(), **{k: record[k] for k in ('digest', 'repo', 'pr', 'head', 'base', 'mergeBase')},
             'changed': len(record['changed']), 'held': held, 'fingerprints': fp}
 
@@ -556,7 +561,7 @@ def approve(a, repo):
             refused = str(e)
         prior = last_states(receipts)
         append(receipts, {'kind': 'approve', 'at': now(), 'head': head, 'inspection': insp and insp.get('digest'),
-                          'grant': grant, 'assessment': assessment, **({'refused': refused} if refused else {})})
+                          'inspected': insp and insp.get('id'), 'grant': grant, 'assessment': assessment, **({'refused': refused} if refused else {})})
         rows, stop = [], refused
         for r in (insp or {}).get('runs', []):
             key = (r['id'], r['attempt'])
@@ -614,6 +619,12 @@ def outcomes_of(records):
     return got
 
 
+def settled_or(states, key, outcome, why):
+    """(outcome, why, sent) of a run this launch did not process: as an earlier approve settled it, else `outcome`."""
+    state = states.get(key)
+    return (state, 'settled by an earlier approve', None) if state in SETTLED else (outcome, why, False)
+
+
 def step_result(path, head):
     got = read_json(path, 'step result')
     if isinstance(got, dict) and isinstance(got.get('error'), str) and got['error'].strip():
@@ -634,32 +645,34 @@ def report(a, repo):
     states = states_of(r for _, rs in ours for r in rs)
     out = {'status': 'reported', 'repo': repo, 'pr': a.pr, 'head': head,
            'receipts': receipts.as_posix() if receipts.exists() else None}
-    earlier, runs = [], {}
-    if ended is not None:
-        earlier = [{'at': ap.get('at'), 'inspection': ap.get('inspection'), **({'refused': ap['refused']} if ap.get('refused') else {}),
-                    'runs': [run_report(k, names, *v) for k, v in outcomes_of(rs).items()]} for ap, rs in ours]
-    if ended is None and ours:
+    runs = {}
+    # Written after the last approve record, or never read by one: this launch's approve ended before recording.
+    unread = bool(insp) and (not ours or (ours[-1][0].get('inspection'), ours[-1][0].get('inspected')) !=
+                             (insp.get('digest'), insp.get('id')))
+    earlier = [{'at': ap.get('at'), 'inspection': ap.get('inspection'), **({'refused': ap['refused']} if ap.get('refused') else {}),
+                'runs': [run_report(k, names, *v) for k, v in outcomes_of(rs).items()]}
+               for ap, rs in ours] if ended is not None or unread else []
+    if ended is None and unread:
+        out['result'] = 'not-approved'
+        runs = {key: settled_or(states, key, 'not-processed', 'no approve was recorded after the inspection') for key in names}
+    elif ended is None and ours:
         approve_record, records = ours[-1]
         out.update(result='approve', **({'refused': approve_record['refused']} if approve_record.get('refused') else {}))
         runs = outcomes_of(records)
         if approve_record.get('inspection') is not None:
-            if approve_record['inspection'] != insp.get('digest'):
+            if not insp:
                 out['coverage'] = 'unknown'
             elif any(key not in runs for key in names):
                 out['coverage'] = 'incomplete'
                 for key in names:
-                    state = states.get(key)
-                    runs.setdefault(key, (state, 'settled by an earlier approve', None) if state in SETTLED else
-                                    ('not-processed', 'the approve stopped before reaching it', False))
+                    runs.setdefault(key, settled_or(states, key, 'not-processed', 'the approve stopped before reaching it'))
     elif ended is None:
         out['result'] = 'not-inspected'
     elif 'error' in ended:
         out.update(result='error', error=ended['error'])
         for key in [*names, *(k for _, rs in ours for k in outcomes_of(rs))]:
-            state = states.get(key)
-            runs[key] = ((state, 'settled by an earlier approve', None) if state in SETTLED else
-                         ('uncertain', f"an earlier POST was sent and never settled: not sent again; withheld: {ended['error']}", None)
-                         if state in UNSETTLED else ('withheld', ended['error'], False))
+            runs[key] = (('uncertain', f"an earlier POST was sent and never settled: not sent again; withheld: {ended['error']}", None)
+                         if states.get(key) in UNSETTLED else settled_or(states, key, 'withheld', ended['error']))
     else:
         out['result'] = 'none'
     for key, state in states.items():

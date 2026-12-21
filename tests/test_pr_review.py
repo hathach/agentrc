@@ -5133,11 +5133,16 @@ class CiApproval(Case):
         self.assertEqual(self.reported(got['runs']), [(A, 'uncertain'), (B, 'withheld')])
         self.assertRegex(got['runs'][0]['why'], 'never settled; the receipts read withheld: x')
 
+    def read_approve(self, insp):
+        """The approve record an approve that read `insp`, the current inspection, appends before its runs'."""
+        written = json.loads(ci_approval.inspection_path(REPO, PR, self.head).read_text())['id']
+        return {'kind': 'approve', 'head': self.head, 'inspection': insp['digest'], 'inspected': written}
+
     def test_report_lists_the_runs_a_stopped_approve_never_reached(self):
         insp = self.inspect()
         paths = self.inputs(insp)
         receipts = ci_approval.receipts_path(REPO, PR)
-        ci_approval.append(receipts, {'kind': 'approve', 'head': self.head, 'inspection': insp['digest']})
+        ci_approval.append(receipts, self.read_approve(insp))
         ci_approval.append(receipts, {'kind': 'outcome', 'run': A, 'attempt': 1, 'outcome': 'failed', 'sent': True, 'why': 'x'})
         got = self.report()
         self.assertEqual((got['result'], got['coverage'], self.outcomes(got)),
@@ -5146,14 +5151,48 @@ class CiApproval(Case):
         self.assertNotIn('coverage', self.report({'error': 'x'}), 'an error lists every inspected run itself')
         self.approve(paths)
         self.assertNotIn('coverage', self.report(), 'an approve that recorded every run is complete')
-        ci_approval.append(receipts, {'kind': 'approve', 'head': self.head, 'inspection': insp['digest']})
+        ci_approval.append(receipts, self.read_approve(insp))
         got = self.report()
         self.assertEqual((got['coverage'], self.reported(got['runs'])), ('incomplete', [(A, 'approved'), (B, 'approved')]))
         self.assertEqual(got['runs'][0]['why'], 'settled by an earlier approve')
-        path = ci_approval.inspection_path(REPO, PR, self.head)
-        path.write_text(json.dumps({**insp, 'digest': 'f' * 64}))
+        ci_approval.inspection_path(REPO, PR, self.head).unlink()
         got = self.report()
-        self.assertEqual((got['coverage'], got['runs']), ('unknown', []), 'the approve read another inspection')
+        self.assertEqual((got['coverage'], got['runs']), ('unknown', []), 'the inspection the approve read is gone')
+
+    def assertNotApproved(self, got, runs, earlier):
+        """`runs`: (id, outcome) of each inspected run; `earlier`: the outcomes of each earlier approve, apart."""
+        self.assertEqual((got['result'], self.reported(got['runs'])), ('not-approved', runs))
+        self.assertNotIn('coverage', got)
+        for r in got['runs']:
+            if r['outcome'] == 'not-processed':
+                self.assertEqual((r['sent'], r['why']), (False, 'no approve was recorded after the inspection'))
+        self.assertEqual([self.reported(e['runs']) for e in got['earlier']], earlier)
+
+    def test_report_of_an_inspection_no_approve_recorded_reads_not_approved(self):
+        self.inspect()
+        self.assertNotApproved(self.report(), [(A, 'not-processed'), (B, 'not-processed')], [])
+        self.assertFalse(ci_approval.receipts_path(REPO, PR).exists(), 'the approve ended before recording anything')
+        self.assertEqual(self.report({'error': 'x'})['result'], 'error', "a handed-in step result is this launch's")
+
+    def test_report_of_an_inspection_newer_than_the_only_approve_reads_not_approved(self):
+        first = self.inspect()
+        self.gh.approve_fails = {A: 'refused'}
+        self.approve(self.inputs(first))
+        self.assertEqual(self.report()['result'], 'approve')
+        again = self.inspect()
+        self.assertEqual([r['id'] for r in again['held']], [A], 'the approved run no longer waits')
+        self.assertNotApproved(self.report(), [(A, 'not-processed')], [[(A, 'failed'), (B, 'approved')]])
+
+    def test_report_of_the_same_inspection_written_again_after_a_withheld_batch_reads_not_approved(self):
+        first = self.inspect()
+        paths = self.inputs(first)
+        self.approve(paths, '--withhold', 'boards conflict with approve-ci')
+        self.assertEqual(self.reported(self.report()['runs']), [(A, 'withheld'), (B, 'withheld')])
+        self.assertEqual(self.inspect()['digest'], first['digest'], 'the same facts: only the write is new')
+        self.assertNotApproved(self.report(), [(A, 'not-processed'), (B, 'not-processed')], [[(A, 'withheld'), (B, 'withheld')]])
+        self.approve(paths)
+        got = self.report()
+        self.assertEqual((got['result'], self.reported(got['runs']), got['earlier']), ('approve', [(A, 'approved'), (B, 'approved')], []))
 
 
 if __name__ == '__main__':
