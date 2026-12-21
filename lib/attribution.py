@@ -31,11 +31,12 @@ AGENT_NAME = re.compile(r'(claude code|claude ([\d.]+ )?(opus|sonnet|haiku|fable
 ALONE = re.compile(rf'<?(https?://)?({SESSION_LINK})[^\s<>]*>?|\[[^\]]*\]\((https?://)?({SESSION_LINK})[^\s)]*\)', FLAGS)
 KEY = re.compile(r'[A-Za-z0-9-]+[ \t]*:')
 FENCE = re.compile(r' {0,3}(`{3,}|~{3,})')
-# Blocks that are no paragraph text: an ATX heading, a thematic break or setext underline. Neither they nor a list item
-# continue a quote's paragraph lazily, and a quote's line holding one leaves no paragraph to continue.
-BLOCK = re.compile(r' {0,3}(#{1,6}([ \t]|$)|(([-*_])([ \t]*\4){2,}|=+|-+)[ \t]*$)')
+# An ATX heading or a thematic break, never paragraph text: neither it nor a list item continues a quote's paragraph
+# lazily. BLOCK adds a setext underline, which ends the paragraph text it follows; a lazy line is never one.
+BREAK = re.compile(r' {0,3}(#{1,6}([ \t]|$)|([-*_])([ \t]*\3){2,}[ \t]*$)')
+BLOCK = re.compile(BREAK.pattern + r'| {0,3}(=+|-+)[ \t]*$')
 LIST_ITEM = re.compile(r' {0,3}([-*+]|\d{1,9}[.)])([ \t]|$)')
-QUOTE_MARKS = re.compile(r'([ \t]*>)+ ?')
+QUOTE_MARKS = re.compile(r' {0,3}>([ \t]*>)* ?')
 # The list markers before a fence opened on an item's line; their end is the item's content indent. Spelled so no space
 # can fall to two repetitions: a line of markers with no fence after them fails in linear time, not exponential.
 LIST_FENCE = re.compile(r' *([-*+]|\d{1,9}[.)])( +([-*+]|\d{1,9}[.)]))* {1,4}(?=`{3}|~{3})')
@@ -55,40 +56,43 @@ def credits(line):
 
 
 def quoted_line(line, fence):
-    """(whether a quote's line leaves paragraph text open, the fence open in the quote after it)."""
-    rest = line[QUOTE_MARKS.match(line).end():]
+    """(whether a quote's line leaves paragraph text open, the fence open in the quote after it: (fence, quote depth,
+    list item's content indent)). The fence closes with its quote or item, at a line quoted less or indented less."""
+    marks = QUOTE_MARKS.match(line)
+    rest, depth = line[marks.end():], marks[0].count('>')
+    if fence and (depth < fence[1] or rest.strip() and len(rest) - len(rest.lstrip(' ')) < fence[2]):
+        fence = None
     item = None if fence else LIST_FENCE.match(rest)
-    m = FENCE.match(rest, item.end() if item else 0)
+    m = FENCE.match(rest, fence[2] if fence else item.end() if item else 0)
     if fence:
-        closed = m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not rest[m.end():].strip()
+        closed = m and m[1][0] == fence[0][0] and len(m[1]) >= len(fence[0]) and not rest[m.end():].strip()
         return False, None if closed else fence
     if m and not (m[1][0] == '`' and '`' in rest[m.end():]):
-        return False, m[1]
+        return False, (m[1], depth, item.end() if item else 0)
     return bool(rest.strip()) and not BLOCK.match(rest), None
 
 
 def lines_of(text):
     """(text's lines, whether each is code or a quote), judged on the raw lines before a line that starts with a blank,
     outside code, is joined to the prose line before it, as git prints a folded trailer, unless it credits on its own.
-    An indented line is code only after a blank line or more code, as in Markdown. A fence opened on a list item's line
+    An indented line is code unless it follows paragraph text, as in Markdown. A fence opened on a list item's line
     closes at the item's content indent, or with the item at a line indented less."""
-    lines, code, fence, indent, quote, quote_fence = [], [], None, 0, False, None
+    lines, code, fence, indent, quote, quote_fence, after_text = [], [], None, 0, False, None, False
     for line in text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
         if fence and line.strip() and len(line) - len(line.lstrip(' ')) < indent:
             fence = None
         item = None if fence else LIST_FENCE.match(line)
         m = FENCE.match(line, indent if fence else item.end() if item else 0)
-        after_text = bool(lines) and bool(lines[-1].strip()) and not code[-1]
         if fence:
             if m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not line[m.end():].strip():
                 fence = None
             quoted = True
         elif m and not (m[1][0] == '`' and '`' in line[m.end():]):
             fence, indent, quoted, quote = m[1], item.end() if item else 0, True, False  # a fence ends the quote
-        elif line.lstrip().startswith('>'):
+        elif QUOTE_MARKS.match(line):
             quoted = True
             quote, quote_fence = quoted_line(line, quote_fence)
-        elif quote and line.strip() and not BLOCK.match(line) and not LIST_ITEM.match(line):
+        elif quote and line.strip() and not BREAK.match(line) and not LIST_ITEM.match(line):
             quoted = True   # a quote's paragraph runs on: Markdown's lazy continuation
         elif line[:1] in (' ', '\t') and line.strip() and after_text and not credits(line):
             lines[-1] += ' ' + line.strip()
@@ -96,7 +100,8 @@ def lines_of(text):
         else:
             quoted = line.startswith(('    ', '\t')) and bool(line.strip()) and not after_text
         quote = quote and quoted and bool(line.strip())
-        quote_fence = quote_fence if line.lstrip().startswith('>') else None
+        quote_fence = quote_fence if QUOTE_MARKS.match(line) else None
+        after_text = not quoted and bool(line.strip()) and not (BLOCK if after_text else BREAK).match(line)
         lines.append(line)
         code.append(quoted)
     return lines, code
