@@ -34,12 +34,14 @@ approve needs both inputs:
 or open when a held run was created, the fingerprints unchanged, every held run of the head an inspected one at its
 attempt) refuses: the receipts record the refusal, as `refused`, and every run withheld for it, and nothing is sent.
 Otherwise, run by run, it reads the PR, the other PRs from its branch, the fingerprints and the run (id, attempt, path,
-event, head, head repository and branch, PRs, still held) again just before POST repos/<repo>/actions/runs/<id>/approve.
-Each run ends:
-- approved: the POST answered 2xx;
+event, head, head repository and branch, PRs, still held) again just before POST repos/<repo>/actions/runs/<id>/approve,
+and the run again after it. Each run ends:
+- approved: the POST answered 2xx and the run, read back as the one judged, no longer waits (read up to READBACKS
+  times, READBACK_WAIT seconds apart, as GitHub may take a moment to start it);
 - failed: GitHub answered 4xx (but 408), or the POST never started (`sent` false), so nothing was approved, and a later
   approve may send it again;
-- uncertain: no answer to read, and the run, read again, still waits or could not be read;
+- uncertain: a 2xx whose run, read back, still waits, reads as another run or could not be read, or no answer to read
+  and the run, read again, still waits or could not be read;
 - no-longer-held: it no longer waits, after an uncertain POST or before one was sent (`sent` false); never claimed as
   our approval;
 - withheld: not sent, `why` naming the check that failed; a moved head, another PR on it or a changed fingerprint
@@ -59,6 +61,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -79,6 +82,7 @@ SETTLED = ('approved', 'no-longer-held')
 UNSETTLED = ('sent', 'uncertain')
 # A run's created_at may trail the push it comes of by seconds, so a window of another PR is widened by as much.
 SLACK = timedelta(seconds=5)
+READBACKS, READBACK_WAIT = 3, 2
 
 
 def inspection_path(repo, pr, head):
@@ -427,6 +431,25 @@ def still_held(repo, row, head):
         return None
 
 
+def read_back(repo, row, head):
+    """(outcome, why) of a run after its POST answered 2xx: approved only once it reads as the run judged, no longer held."""
+    why = None
+    for n in range(READBACKS):
+        if n:
+            time.sleep(READBACK_WAIT)
+        try:
+            got, moved = run_now(repo, row, head)
+        except Unusable as e:
+            why = f'the POST answered 2xx, yet the run could not be read back: {e}'
+            continue
+        if moved:
+            return 'uncertain', f'the POST answered 2xx, yet the run read back otherwise: {moved}'
+        if not awaiting_approval(got):
+            return 'approved', None
+        why = f"the POST answered 2xx, yet the run read back {got.get('status')}/{got.get('conclusion')}: it still waits"
+    return 'uncertain', why
+
+
 def send(repo, row, head, receipts):
     """(outcome, why, sent): a POST that never started is failed and unsent, so a later approve sends it again."""
     append(receipts, {'kind': 'send', 'at': now(), 'run': row['id'], 'attempt': row['attempt']})
@@ -438,7 +461,7 @@ def send(repo, row, head, receipts):
         return 'failed', f'not sent: {got[2]}', False
     code, out, err = got
     if code == 0:
-        return 'approved', None, True
+        return (*read_back(repo, row, head), True)
     why = (err or out).strip()[:300] or f'gh exited {code}'
     if REFUSED.search(err or ''):
         return 'failed', why, True

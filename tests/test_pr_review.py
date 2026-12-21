@@ -4416,8 +4416,9 @@ class ApprovalGitHub(FakeGitHub):
         self.fork, self.pr_state = True, 'OPEN'
         self.approves = []
         # run id: 'refused' (HTTP 403), 'lost' (HTTP 502, the run still held), 'lost-cancelled' (HTTP 502, the run cancelled),
-        # 'not-installed' and 'not-started' (gh never ran)
+        # 'unapplied' (2xx, the run still held), 'not-installed' and 'not-started' (gh never ran)
         self.approve_fails = {}
+        self.lag = {}  # run id: how many reads after its 2xx POST still show it held
         self.on_approve = None
         # other PRs from the PR's head repository and branch: {number, headRefOid[, state, created_at, closed_at]}
         self.other_prs = []
@@ -4448,11 +4449,11 @@ class ApprovalGitHub(FakeGitHub):
                 return 1, '', 'gh: Must have admin rights to Repository. (HTTP 403)'
             if fail == 'lost-cancelled':
                 self.runs[rid].update(status='completed', conclusion='cancelled')
-            elif fail != 'lost':
+            elif fail not in ('lost', 'unapplied') and not self.lag.get(rid):
                 self.runs[rid].update(status='queued', conclusion=None)
             if self.on_approve:
                 self.on_approve(rid)
-            return (1, '', 'gh: Bad Gateway (HTTP 502)') if fail else (0, '')
+            return (1, '', 'gh: Bad Gateway (HTTP 502)') if fail in ('lost', 'lost-cancelled') else (0, '')
         if '--method' in argv:
             return super().gh(argv, stdin)
         if path == f'repos/{REPO}/pulls':
@@ -4475,6 +4476,13 @@ class ApprovalGitHub(FakeGitHub):
                     if r['head_sha'] == sha and r['event'] == 'pull_request' and r['conclusion'] == 'action_required']
             return 0, json.dumps([{'total_count': len(runs), 'workflow_runs': runs}])
         m = re.fullmatch(rf'repos/{REPO}/actions/runs/(\d+)', path)
+        if m and self.lag.get(int(m[1])) and int(m[1]) in self.approves:
+            rid = int(m[1])
+            self.lag[rid] -= 1
+            got = json.dumps(self.runs[rid])
+            if not self.lag[rid]:
+                self.runs[rid].update(status='queued', conclusion=None)
+            return 0, got
         if m:
             return (0, json.dumps(self.runs[int(m[1])])) if int(m[1]) in self.runs else (1, '', 'gh: Not Found (HTTP 404)')
         if path == f'repos/{REPO}' and '--jq' not in argv:
@@ -4515,7 +4523,7 @@ class CiApproval(Case):
                              'conclusion': 'action_required', 'referenced_workflows': []}
 
     def ci(self, *argv):
-        with mock.patch.object(ci_approval, 'attempt', self.fake_attempt):
+        with mock.patch.object(ci_approval, 'attempt', self.fake_attempt), mock.patch.object(ci_approval, 'READBACK_WAIT', 0):
             return self.call(ci_approval, [*argv, '--pr', str(PR), '--repo', REPO])
 
     def inspect(self, *extra):
@@ -4895,6 +4903,44 @@ class CiApproval(Case):
         self.assertEqual(self.outcomes(got), [(A, 'approved', True), (B, 'withheld', False)])
         self.assertRegex(got['runs'][1]['why'], 'could not read: .*HTTP 404')
         self.assertEqual(json.loads(Path(got['receipts']).read_text().splitlines()[-1])['outcome'], 'withheld')
+
+    def test_a_2xx_post_is_approved_only_once_the_run_reads_back_no_longer_held(self):
+        paths = self.inputs(self.inspect())
+        self.gh.lag = {B: 1}
+        self.gh.approve_fails = {A: 'unapplied'}
+        got = self.approve(paths)
+        self.assertEqual(self.outcomes(got), [(A, 'uncertain', True), (B, 'approved', True)],
+                         'B reads held once more after its POST, then queued: a short re-read confirms it')
+        self.assertRegex(got['runs'][0]['why'], 'answered 2xx, yet the run read back .* still waits')
+        self.gh.approve_fails = {}
+        again = self.approve(paths)
+        self.assertEqual(self.outcomes(again), [(A, 'uncertain', False), (B, 'approved', False)])
+        self.assertIn('not sent again', again['runs'][0]['why'])
+        self.gh.runs[A].update(status='queued', conclusion=None)
+        third = self.approve(paths)
+        self.assertEqual(self.outcomes(third), [(A, 'no-longer-held', False), (B, 'approved', False)])
+        self.assertEqual(self.gh.approves, [A, B], 'a 2xx never confirmed is read again, never sent again')
+
+    def test_a_2xx_post_whose_run_cannot_be_read_back_or_reads_otherwise_is_uncertain(self):
+        paths = self.inputs(self.inspect())
+        real, posted = ci_approval.run_now, []
+        self.gh.on_approve = posted.append
+
+        def after_post(repo, row, head):
+            if row['id'] in posted and row['id'] == A:
+                raise facts.Unusable('temporary read failure')
+            got, why = real(repo, row, head)
+            if row['id'] in posted and row['id'] == B:
+                return {**got, 'run_attempt': 2}, 'its attempt is 2, not the 1 assessed'
+            return got, why
+        with mock.patch.object(ci_approval, 'run_now', after_post):
+            got = self.approve(paths)
+        self.assertEqual(self.outcomes(got), [(A, 'uncertain', True), (B, 'uncertain', True)])
+        self.assertRegex(got['runs'][0]['why'], 'answered 2xx, yet the run could not be read back: temporary read failure')
+        self.assertRegex(got['runs'][1]['why'], 'answered 2xx, yet the run read back otherwise: its attempt is 2')
+        again = self.approve(paths)
+        self.assertEqual(self.outcomes(again), [(A, 'no-longer-held', False), (B, 'no-longer-held', False)])
+        self.assertEqual(self.gh.approves, [A, B])
 
     def test_a_failed_post_is_reported_and_a_later_approve_sends_it_again(self):
         insp = self.inspect()
