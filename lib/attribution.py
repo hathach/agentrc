@@ -67,7 +67,10 @@ def quoted_line(line, fence, para):
     rest, depth = line[marks.end():], marks[0].count('>')
     if fence and (depth < fence[1] or rest.strip() and len(rest) - len(rest.lstrip(' ')) < fence[2]):
         fence = None
-    item = None if fence else LIST_FENCE.match(rest)
+    # indented code never interrupts a paragraph: a line 4 columns past its text continues it, opening no fence
+    text_indent = para[1] if para and depth == para[0] else 0
+    continues = para and depth <= para[0] and len(rest) - len(rest.lstrip(' ')) >= text_indent + 4
+    item = None if fence or continues else LIST_FENCE.match(rest)
     m = FENCE.match(rest, fence[2] if fence else item.end() if item else 0)
     if fence:
         closed = m and m[1][0] == fence[0][0] and len(m[1]) >= len(fence[0]) and not rest[m.end():].strip()
@@ -95,7 +98,8 @@ def lines_of(text):
         cols = line.expandtabs(4)  # indents and the item's content indent count columns, to CommonMark's tab stops
         if fence and cols.strip() and len(cols) - len(cols.lstrip(' ')) < indent:
             fence = None
-        item = None if fence else LIST_FENCE.match(cols)
+        continues = after_text and len(cols) - len(cols.lstrip(' ')) >= text_indent + 4  # as in a quote
+        item = None if fence or continues else LIST_FENCE.match(cols)
         m = FENCE.match(cols, indent if fence else item.end() if item else 0)
         if fence:
             if m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not cols[m.end():].strip():

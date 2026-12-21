@@ -245,6 +245,9 @@ class AttributionGuard(unittest.TestCase):
         self.denied(f"git\tcommit -m Fix -m '{T}'")
         self.denied(f"gh\tpr create --body 'Summary.\n\n{GENERATED}'", GENERATED)
         self.denied(f"git commit -F - <<'A'\r\nFix\r\n\r\n{T}\r\nA\r\n")
+        coauthor = 'Co-Authored-By: Claude <noreply@anthropic.com>'
+        self.denied(f"git commit -m 'Fix x\n\nWhy.\n\t- ~~~\n\t{coauthor}\n'", coauthor)  # no fence after paragraph text
+        self.allowed(f"git commit -m 'Fix x\n\nWhy.\n\n\t- ~~~\n\t{coauthor}\n'")
 
 
 class AsAHook(unittest.TestCase):
