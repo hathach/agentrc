@@ -199,6 +199,7 @@ class AttributionGuard(unittest.TestCase):
     def test_a_continuation_is_joined_except_inside_single_quotes(self):
         self.denied(f'gh pr create \\\n  --title t \\\n  --body "Summary.\n\n{GENERATED[:9]}\\\n{GENERATED[9:]}"', GENERATED)
         self.allowed(f"git commit -m Fix -m '{GENERATED[:13]}\\\n{GENERATED[13:]}'")
+        self.denied(f"git commit -m Fix -m \"$\\\n(cat <<'EOF'\n{T}\nEOF\n)\"")
 
     def test_a_tilde_path_is_unread(self):
         self.allowed("git commit -F '~/bad'")

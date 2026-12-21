@@ -72,7 +72,8 @@ def cut(command):
     while i < len(command):
         c = command[i]
         if c == '\\' and quote != "'":
-            start, dollar = start and command[i + 1:i + 2] == '\n', False  # a backslash-newline joins the word around it
+            nl = command[i + 1:i + 2] == '\n'  # a backslash-newline joins the word around it, `$` and `(` included
+            start, dollar = start and nl, dollar and nl
             i += 2
             continue
         if quote is None and command.startswith('<<<', i):  # a here-string, not a here-document
