@@ -61,8 +61,8 @@ report reads the receipts and the inspection, never GitHub, for the approval's r
 name when the inspection holds it, outcome, sent when recorded, why}). --step-result is the step's own JSON line, kept
 in FILE, when it ended in an {"error"} or `held: []` (`result` error or none): that is this launch's result, and every
 approve record for SHA an earlier launch's, listed apart in `earlier` with its outcomes; under an error each run the
-inspection or those records hold is withheld for it, but one an earlier approve left approved, no longer held or
-unsettled. Without it, an inspection on SHA that the last approve record for SHA did not read, or with none (an approve
+inspection holds is withheld for it, or uncertain when its earlier POST never settled; earlier outcomes stay only in
+`earlier`. Without it, an inspection on SHA that the last approve record for SHA did not read, or with none (an approve
 that ended before recording, with no output), is `result` not-approved: each inspected run not-processed (`sent` false)
 or, when an earlier approve settled it, as that, and every approve record for SHA in `earlier`. Otherwise `result`
 approve is the last approve record for SHA, with its `refused` and the outcomes up to the next approve record; with
