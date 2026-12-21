@@ -670,9 +670,9 @@ def report(a, repo):
         out['result'] = 'not-inspected'
     elif 'error' in ended:
         out.update(result='error', error=ended['error'])
-        for key in [*names, *(k for _, rs in ours for k in outcomes_of(rs))]:
+        for key in names:
             runs[key] = (('uncertain', f"an earlier POST was sent and never settled: not sent again; withheld: {ended['error']}", None)
-                         if states.get(key) in UNSETTLED else settled_or(states, key, 'withheld', ended['error']))
+                         if states.get(key) in UNSETTLED else ('withheld', ended['error'], False))
     else:
         out['result'] = 'none'
     for key, state in states.items():

@@ -5101,8 +5101,10 @@ class CiApproval(Case):
                          [(insp['digest'], [(A, 'approved'), (B, 'approved')])])
         error = 'the PR head moved to ' + 'f' * 40
         got = self.report({'error': error})
-        self.assertEqual((got['result'], got['error'], self.reported(got['runs'])), ('error', error, [(A, 'approved'), (B, 'approved')]))
-        self.assertEqual(len(got['earlier']), 1)
+        self.assertEqual((got['result'], got['error'], self.reported(got['runs'])), ('error', error, [(A, 'withheld'), (B, 'withheld')]),
+                         'an earlier approve\'s outcomes stay in `earlier`, never this launch\'s runs')
+        self.assertEqual({r['why'] for r in got['runs']}, {error})
+        self.assertEqual([self.reported(e['runs']) for e in got['earlier']], [[(A, 'approved'), (B, 'approved')]])
         for bad in ({'status': 'held', 'held': [{'id': A}]}, {'status': 'none', 'head': 'f' * 40, 'held': []}, {'error': ' '}):
             with self.subTest(bad), self.assertRaisesRegex(facts.Unusable, 'neither an {"error"} nor `held: \\[\\]`'):
                 self.report(bad)
