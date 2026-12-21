@@ -42,6 +42,8 @@ QUOTE_MARKS = re.compile(r' {0,3}>([ \t]*>)* ?')
 LIST_FENCE = re.compile(r' *([-*+]|\d{1,9}[.)])( +([-*+]|\d{1,9}[.)]))* {1,4}(?=`{3}|~{3})')
 # An item's markers before its paragraph text: an underline indented less than their end is lazy text, never setext.
 LIST_TEXT = re.compile(r' {0,3}([-*+]|\d{1,9}[.)])( +([-*+]|\d{1,9}[.)]))* {1,4}')
+# An item with no text after its markers: it opens no paragraph.
+EMPTY_ITEM = re.compile(r' {0,3}([-*+]|\d{1,9}[.)])( +([-*+]|\d{1,9}[.)]))* *$')
 
 
 def attribution_in(text):
@@ -84,6 +86,8 @@ def quoted_line(line, fence, para):
     same = bool(para) and depth == para[0]
     if same and not rest[:para[1]].strip() and BLOCK.match(rest, para[1]):
         return None, None
+    if EMPTY_ITEM.match(rest):  # a lone marker in the paragraph's own container cannot interrupt it: paragraph text
+        return para if same and not rest[:para[1]].strip() and len(rest.split()) == 1 else None, None
     items = LIST_TEXT.match(rest)
     return (depth, items.end()) if items else para if same else (depth, 0), None
 

@@ -248,6 +248,7 @@ class AttributionGuard(unittest.TestCase):
         coauthor = 'Co-Authored-By: Claude <noreply@anthropic.com>'
         self.denied(f"git commit -m 'Fix x\n\nWhy.\n\t- ~~~\n\t{coauthor}\n'", coauthor)  # no fence after paragraph text
         self.allowed(f"git commit -m 'Fix x\n\nWhy.\n\n\t- ~~~\n\t{coauthor}\n'")
+        self.denied(f"git commit -m 'Fix x\n\n> - \n{coauthor}\n'", coauthor)  # an empty item opens no paragraph
 
 
 class AsAHook(unittest.TestCase):
