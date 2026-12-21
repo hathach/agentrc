@@ -5,7 +5,7 @@ description: "Use when you need wire-level USB evidence host capture cannot give
 
 # usb-sniffer — wire-level capture with the ataradov hardware analyzer
 
-The layer below URBs: usbmon (`usb-kernel-debug` in projects that have it)
+The layer below URBs: usbmon (`usb-kernel-debug`)
 shows what a Linux host exchanged, a target-side debugger shows what the
 firmware did, the sniffer shows **what actually crossed D+/D-** (PIDs,
 handshakes, resets, timing). Reach for it when usbmon can't see (device never
