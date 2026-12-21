@@ -25,7 +25,8 @@ base, mergeBase and every changed path, and the fingerprints an approval rests o
 default branch supplies the workflow_run consumers) and each --source, a workflow or action pinned at its own ref, this
 repository's included, as the commit that ref names. A branch, source or run it cannot resolve refuses. `digest` names
 the inspection by its content, not its time, and the assessment quotes it; `id`, new at each write, names the write, so
-an inspection written again with the same content still reads as a later one.
+an inspection written again with the same content still reads as a later one. It is written under the receipts' lock,
+which approve reads it under.
 
 approve needs both inputs:
 - --assessment: {inspection: that digest, repo, pr, head, runs: [{id, attempt}] exactly the inspection's, verdict:
@@ -362,7 +363,9 @@ def inspect(a, repo):
               'changed': pinned['changed'], 'runs': held, 'fingerprints': fp}
     record['digest'] = digest(record)
     path = inspection_path(repo, a.pr, head)
-    write_record(path, {**record, 'at': now(), 'id': secrets.token_hex(8)})
+    # One writer at a time: write_record replaces the inspection through a single path.tmp.
+    with locked(receipts_path(repo, a.pr)):
+        write_record(path, {**record, 'at': now(), 'id': secrets.token_hex(8)})
     return {'status': 'held', 'inspection': path.as_posix(), **{k: record[k] for k in ('digest', 'repo', 'pr', 'head', 'base', 'mergeBase')},
             'changed': len(record['changed']), 'held': held, 'fingerprints': fp}
 

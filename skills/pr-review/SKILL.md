@@ -62,12 +62,12 @@ head again; a null one repairs nothing, for `repair.submittedWhy`, and
 `auto-fix full` reviews the head again and repairs from that review. An `overCap` answer merged
 everything into one group: report it and launch.
 
-A sibling tree is locked for the run, so worktree-remove's cleanup of the
-checkout keeps it; `lock.token` names the lock. Pass `--token <it>` to a repeated prepare for the
+The review tree is locked for the run, so worktree-remove's cleanup of the
+checkout keeps a sibling; `lock.token` names the lock. Pass `--token <it>` to a repeated prepare for the
 same run (`--full` after `same`), and release it with `--release` when no launch
-follows. A sibling another run of this PR has locked refuses, naming that run's
-token: once you know that run ended, release its lock with that token, then
-prepare again.
+follows. A tree, nested or sibling, another run of this PR has locked refuses, naming that run's
+token, so two runs of one PR never overlap (their approve-ci steps share the inspection and receipts): once you know
+that run ended, release its lock with that token, then prepare again.
 
 When `tooling` is not empty, the PR changes code that runs when it is built or
 tested. Dispatch a read-only Sonnet unit in the review worktree to read

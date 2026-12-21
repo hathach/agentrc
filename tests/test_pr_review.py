@@ -320,8 +320,12 @@ class Case(unittest.TestCase):
             for p in patches:
                 p.stop()
 
-    def prepare(self, *extra):
-        return self.call(prepare, ['--pr', str(PR), '--repo', REPO, *extra])
+    def prepare(self, *extra, hold=False):
+        """A launch's prepare; unless `hold`, the launch then ends and releases the lock it took, as SKILL.md's step 8 does."""
+        got = self.call(prepare, ['--pr', str(PR), '--repo', REPO, *extra])
+        if not hold and got['lock']['state'] == 'taken':
+            self.call(prepare, ['--release', '--pr', str(PR), '--repo', REPO, '--token', got['lock']['token']])
+        return got
 
     def save(self, out, reason=None):
         f = self.tmp / 'out.json'
@@ -444,13 +448,13 @@ class Prepare(Case):
         head = self.push_pr()
         sibling = self.tmp / f'clone--pr-review-{PR}'
         self.linked()
-        p = self.prepare()
+        p = self.prepare(hold=True)
         self.assertEqual(p['worktree'], sibling.as_posix())
         self.assertEqual(sh(sibling, 'git', 'rev-parse', 'HEAD'), head)
         self.assertFalse((self.clone / '.worktrees').exists())
         token = p['lock']['token']
         with mock.patch.object(prepare, 'beside', side_effect=AssertionError('placed again')):
-            q = self.prepare('--token', token)  # an existing tree is reused, under the lock of the run that prepared it
+            q = self.prepare('--token', token, hold=True)  # an existing tree is reused, under the lock of the run that prepared it
         self.assertEqual((q['worktree'], q['lock']), (sibling.as_posix(), {'state': 'held', 'token': token}))
         Path(sibling, 'src/core/a.c').write_text('local edit\n')
         with self.assertRaisesRegex(facts.Unusable, 'uncommitted changes'):
@@ -512,41 +516,52 @@ class Prepare(Case):
         self.push_pr()
         self.linked()
 
-    def test_a_sibling_review_tree_is_locked_for_its_run_and_a_nested_one_is_not(self):
+    def test_a_nested_or_sibling_review_tree_is_locked_for_its_run(self):
         self.commit('src/core/a.c', 'int b;\n', 'b')
         self.push_pr()
-        p = self.prepare()
-        self.assertEqual(p['lock'], {'state': 'none', 'token': None})
-        self.assertEqual(prepare.locks(), {})
-        sh(self.clone, 'git', 'worktree', 'remove', p['worktree'])
-        self.linked()
-        q = self.prepare()
-        token = q['lock']['token']
-        self.assertEqual(q['lock']['state'], 'taken')
-        self.assertRegex(token, r'^[0-9a-f]{16}$')
-        self.assertEqual(self.reason(q['worktree']), f'pr-review {PR} running {token}')
+        for place in ('nested', 'sibling'):
+            if place == 'sibling':
+                self.linked()
+            p = self.prepare(hold=True)
+            token = p['lock']['token']
+            self.assertEqual(p['lock']['state'], 'taken', place)
+            self.assertRegex(token, r'^[0-9a-f]{16}$')
+            self.assertEqual(self.reason(p['worktree']), f'pr-review {PR} running {token}', place)
+            self.assertEqual(self.release(token)['released'], [Path(p['worktree']).resolve().as_posix()], place)
+            sh(self.clone, 'git', 'worktree', 'remove', p['worktree'])
 
-    def test_another_run_holding_the_sibling_refuses_before_anything_is_checked_out(self):
-        self.sibling_run()
-        a = self.prepare()  # its launcher killed: nothing saved or published, the lock stays
-        token = a['lock']['token']
-        self.commit('src/core/a.c', 'int c;\n', 'c')
-        self.push_pr()
-        with self.assertRaisesRegex(facts.Unusable, f'locked by pr-review run {token} of PR {PR}: once you know that run '
-                                    f'ended, release it with prepare.py --release --pr {PR} --token {token}'):
-            self.prepare()
-        self.assertEqual(sh(a['worktree'], 'git', 'rev-parse', 'HEAD'), a['head'])
-        self.assertEqual(sh(self.clone, 'git', 'rev-parse', f'pr-review-{PR}'), a['head'])
-        self.assertEqual(self.reason(a['worktree']), f'pr-review {PR} running {token}')
+    def test_another_run_holding_the_tree_refuses_before_anything_is_checked_out(self):
+        """A second launch of the PR from the same checkout, nested or beside it: the two would share the tree, and
+        approve-ci's inspection and receipts, whose report would then read this launch's approve as an earlier one."""
+        for place in ('nested', 'sibling'):
+            with self.subTest(place):
+                if place == 'sibling':
+                    self.setUp()
+                    self.sibling_run()
+                else:
+                    self.commit('src/core/a.c', 'int b;\n', 'b')
+                    self.push_pr()
+                a = self.prepare(hold=True)  # its launcher killed, or still running: the lock stays
+                token = a['lock']['token']
+                with self.assertRaisesRegex(facts.Unusable, f'locked by pr-review run {token} of PR {PR}: once you know that run '
+                                            f'ended, release it with prepare.py --release --pr {PR} --token {token}'):
+                    self.prepare()
+                self.commit('src/core/a.c', 'int c;\n', 'c')
+                self.push_pr()
+                with self.assertRaisesRegex(facts.Unusable, f'locked by pr-review run {token} of PR {PR}'):
+                    self.prepare()
+                self.assertEqual(sh(a['worktree'], 'git', 'rev-parse', 'HEAD'), a['head'])
+                self.assertEqual(sh(self.clone, 'git', 'rev-parse', f'pr-review-{PR}'), a['head'])
+                self.assertEqual(self.reason(a['worktree']), f'pr-review {PR} running {token}')
 
     def test_release_unlocks_only_the_runs_own_lock_once_and_a_stale_release_is_refused(self):
         self.sibling_run()
-        a = self.prepare()
+        a = self.prepare(hold=True)
         old, tree = a['lock']['token'], Path(a['worktree']).resolve().as_posix()
         self.assertEqual(self.release(old), {'pr': PR, 'token': old, 'released': [tree]})
         self.assertIsNone(self.reason(tree))
         self.assertEqual(self.release(old)['released'], [])
-        new = self.prepare()['lock']['token']
+        new = self.prepare(hold=True)['lock']['token']
         self.assertNotEqual(new, old)
         with self.assertRaisesRegex(facts.Unusable, f'another pr-review run of PR {PR} holds .*: nothing released'):
             self.release(old)
@@ -555,7 +570,7 @@ class Prepare(Case):
 
     def test_a_foreign_lock_is_left_by_prepare_and_release(self):
         self.sibling_run()
-        p = self.prepare()
+        p = self.prepare(hold=True)
         token = p['lock']['token']
         self.release(token)
         for foreign in ('kept by hand', f'pr-review {PR + 1} running {token}'):
@@ -4598,6 +4613,29 @@ class CiApproval(Case):
         self.assertEqual(self.gh.approves, [A, B], 'a run approved is never sent again')
         with mock.patch.object(ci_approval, 'collect', return_value={'status': 'incomplete'}), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(ci_approval.main([]), 1)
+
+    def test_inspect_writes_the_inspection_under_the_receipts_lock(self):
+        """write_record replaces it through one path.tmp, which two writers at once lose or mix; approve reads it under
+        the same lock."""
+        path, real, asked, done, got = ci_approval.inspection_path(REPO, PR, self.head), ci_approval.locked, threading.Event(), threading.Event(), {}
+
+        def locked(at, *args, **kwargs):
+            asked.set()
+            return real(at, *args, **kwargs)
+
+        def inspect():
+            got['inspect'] = self.inspect()
+            done.set()
+        with mock.patch.object(ci_approval, 'locked', locked):
+            with real(ci_approval.receipts_path(REPO, PR)):
+                t = threading.Thread(target=inspect, daemon=True)
+                t.start()
+                self.assertTrue(asked.wait(30), 'inspect never asked for the lock')
+                self.assertFalse(done.wait(0.5), 'inspect wrote while the lock was held')
+                self.assertFalse(path.exists())
+            self.assertTrue(done.wait(30), 'inspect did not write once the lock was free')
+            t.join()
+        self.assertEqual(json.loads(path.read_text())['digest'], got['inspect']['digest'])
 
     def test_no_held_run_is_no_step(self):
         self.gh.runs.clear()
