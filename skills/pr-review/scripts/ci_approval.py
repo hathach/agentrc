@@ -36,12 +36,13 @@ attempt) refuses: the receipts record the refusal, as `refused`, and every run w
 Otherwise, run by run, it reads the PR, the other PRs from its branch, the fingerprints and the run (id, attempt, path,
 event, head, head repository and branch, PRs, still held) again just before POST repos/<repo>/actions/runs/<id>/approve,
 and the run again after it. Each run ends:
-- approved: the POST answered 2xx and the run, read back as the one judged, no longer waits (read up to READBACKS
-  times, READBACK_WAIT seconds apart, as GitHub may take a moment to start it);
+- approved: the POST answered 2xx and the run, read back as the one judged (every field checked before the POST but
+  its attempt), reads a later attempt, which the approval starts, or the judged attempt no longer waiting (read up to
+  READBACKS times, READBACK_WAIT seconds apart, as GitHub may take a moment to start it);
 - failed: GitHub answered 4xx (but 408), or the POST never started (`sent` false), so nothing was approved, and a later
   approve may send it again;
-- uncertain: a 2xx whose run, read back, still waits, reads as another run or could not be read, or no answer to read
-  and the run, read again, still waits or could not be read;
+- uncertain: a 2xx whose run, read back, still waits at the judged attempt, reads otherwise (another field, an earlier
+  attempt) or could not be read, or no answer to read and the run, read again, still waits or could not be read;
 - no-longer-held: it no longer waits, after an uncertain POST or before one was sent (`sent` false); never claimed as
   our approval;
 - withheld: not sent, `why` naming the check that failed; a moved head, another PR on it or a changed fingerprint
@@ -54,7 +55,7 @@ The receipts, ci-approval.jsonl beside the inspection, are appended, never rewri
 and refusal, then each run's send intent, stored before its POST, and its outcome, a settled run's included. stdout
 ends with one JSON line; exit 0 when inspect read or approve left every run approved, 1 when approve left any otherwise
 or refused, 2 with {"error"} when it recorded and sent nothing: inspect's refusals, and approve's without a valid grant
-or an assessment of this PR and head.
+or an assessment of this PR and head, or with an unreadable receipts line.
 """
 
 import json
@@ -412,12 +413,15 @@ def last_states(path):
     return states
 
 
-def run_now(repo, row, head):
-    """(the run as GitHub reads it now, why it is no longer the run judged, or None)."""
+def run_now(repo, row, head, later=False):
+    """(the run as GitHub reads it now, why it is no longer the run judged, or None); `later` also takes a later attempt
+    of it, which approving a held attempt starts."""
     got = api(f"repos/{repo}/actions/runs/{row['id']}")
     now_row = run_row(got)
     for key in ('attempt', 'path', 'event', 'headSha', 'headBranch', 'headRepo', 'pullRequests'):
         want = head if key == 'headSha' else row.get(key)
+        if later and key == 'attempt' and type(now_row[key]) is int and now_row[key] > want:
+            continue
         if now_row[key] != want:
             return got, f'its {key} is {now_row[key]}, not the {want} assessed: a new attempt or run needs a new assessment'
     return got, None
@@ -432,19 +436,20 @@ def still_held(repo, row, head):
 
 
 def read_back(repo, row, head):
-    """(outcome, why) of a run after its POST answered 2xx: approved only once it reads as the run judged, no longer held."""
+    """(outcome, why) of a run after its POST answered 2xx: approved only once it reads as the run judged, at a later
+    attempt or at the judged one no longer held."""
     why = None
     for n in range(READBACKS):
         if n:
             time.sleep(READBACK_WAIT)
         try:
-            got, moved = run_now(repo, row, head)
+            got, moved = run_now(repo, row, head, later=True)
         except Unusable as e:
             why = f'the POST answered 2xx, yet the run could not be read back: {e}'
             continue
         if moved:
             return 'uncertain', f'the POST answered 2xx, yet the run read back otherwise: {moved}'
-        if not awaiting_approval(got):
+        if got.get('run_attempt') != row['attempt'] or not awaiting_approval(got):
             return 'approved', None
         why = f"the POST answered 2xx, yet the run read back {got.get('status')}/{got.get('conclusion')}: it still waits"
     return 'uncertain', why

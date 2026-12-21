@@ -4450,7 +4450,7 @@ class ApprovalGitHub(FakeGitHub):
             if fail == 'lost-cancelled':
                 self.runs[rid].update(status='completed', conclusion='cancelled')
             elif fail not in ('lost', 'unapplied') and not self.lag.get(rid):
-                self.runs[rid].update(status='queued', conclusion=None)
+                self.start(rid)
             if self.on_approve:
                 self.on_approve(rid)
             return (1, '', 'gh: Bad Gateway (HTTP 502)') if fail in ('lost', 'lost-cancelled') else (0, '')
@@ -4481,7 +4481,7 @@ class ApprovalGitHub(FakeGitHub):
             self.lag[rid] -= 1
             got = json.dumps(self.runs[rid])
             if not self.lag[rid]:
-                self.runs[rid].update(status='queued', conclusion=None)
+                self.start(rid)
             return 0, got
         if m:
             return (0, json.dumps(self.runs[int(m[1])])) if int(m[1]) in self.runs else (1, '', 'gh: Not Found (HTTP 404)')
@@ -4497,6 +4497,12 @@ class ApprovalGitHub(FakeGitHub):
             sha = self.sources.get(f'{m[1]}@{m[2]}')
             return (0, json.dumps({'sha': sha})) if sha else (1, '', 'gh: No commit found for SHA: x (HTTP 422)')
         return super().gh(argv, stdin)
+
+    def start(self, rid):
+        """Approve a held run as GitHub does: the held attempt stays completed/action_required and a new one starts,
+        which the run now reads (hathach/tinyusb run 50709019124: run_attempt 2, attempts/1 action_required)."""
+        r = self.runs[rid]
+        r.update(run_attempt=r['run_attempt'] + 1, status='queued', conclusion=None)
 
 
 A, B = 43344617970, 43344617967
@@ -4921,25 +4927,50 @@ class CiApproval(Case):
         self.assertEqual(self.outcomes(third), [(A, 'no-longer-held', False), (B, 'approved', False)])
         self.assertEqual(self.gh.approves, [A, B], 'a 2xx never confirmed is read again, never sent again')
 
+    def test_a_2xx_post_is_approved_on_the_new_attempt_it_starts(self):
+        paths = self.inputs(self.inspect())
+        got = self.approve(paths)
+        self.assertEqual(self.outcomes(got), [(A, 'approved', True), (B, 'approved', True)])
+        self.assertEqual([(self.gh.runs[r]['run_attempt'], self.gh.runs[r]['status']) for r in (A, B)], [(2, 'queued')] * 2)
+        records = [json.loads(line) for line in Path(got['receipts']).read_text().splitlines()]
+        self.assertEqual([(r['run'], r['attempt']) for r in records if r['kind'] == 'outcome'], [(A, 1), (B, 1)],
+                         'the outcome is the assessed attempt\'s')
+        self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'approved', False), (B, 'approved', False)])
+        self.assertEqual(self.gh.approves, [A, B])
+
+    def test_a_later_attempt_before_the_post_withholds_the_run(self):
+        paths = self.inputs(self.inspect())
+        self.gh.on_approve = lambda rid: rid == A and self.gh.runs[B].update(run_attempt=2)
+        got = self.approve(paths)
+        self.assertEqual(self.outcomes(got), [(A, 'approved', True), (B, 'withheld', False)])
+        self.assertRegex(got['runs'][1]['why'], 'its attempt is 2, not the 1 assessed: a new attempt or run needs a new assessment')
+        self.assertEqual(self.gh.approves, [A])
+
     def test_a_2xx_post_whose_run_cannot_be_read_back_or_reads_otherwise_is_uncertain(self):
         paths = self.inputs(self.inspect())
         real = ci_approval.run_now
 
-        def after_post(repo, row, head):
+        def after_post(repo, row, head, later=False):
             if row['id'] in self.gh.approves and row['id'] == A:
                 raise facts.Unusable('temporary read failure')
-            got, why = real(repo, row, head)
-            if row['id'] in self.gh.approves and row['id'] == B:
-                return {**got, 'run_attempt': 2}, 'its attempt is 2, not the 1 assessed'
-            return got, why
+            return real(repo, row, head, later)
+        self.gh.on_approve = lambda rid: rid == B and self.gh.runs[B].update(head_sha='f' * 40)
         with mock.patch.object(ci_approval, 'run_now', after_post):
             got = self.approve(paths)
         self.assertEqual(self.outcomes(got), [(A, 'uncertain', True), (B, 'uncertain', True)])
         self.assertRegex(got['runs'][0]['why'], 'answered 2xx, yet the run could not be read back: temporary read failure')
-        self.assertRegex(got['runs'][1]['why'], 'answered 2xx, yet the run read back otherwise: its attempt is 2')
+        self.assertRegex(got['runs'][1]['why'], f'answered 2xx, yet the run read back otherwise: its headSha is {"f" * 40}')
+        self.gh.runs[B]['head_sha'] = self.head
         again = self.approve(paths)
         self.assertEqual(self.outcomes(again), [(A, 'no-longer-held', False), (B, 'no-longer-held', False)])
         self.assertEqual(self.gh.approves, [A, B])
+
+    def test_a_2xx_post_read_back_at_an_earlier_attempt_is_uncertain(self):
+        paths = self.inputs(self.inspect())
+        self.gh.on_approve = lambda rid: self.gh.runs[rid].update(run_attempt=0)
+        got = self.approve(paths)
+        self.assertEqual(self.outcomes(got), [(A, 'uncertain', True), (B, 'uncertain', True)])
+        self.assertRegex(got['runs'][0]['why'], 'read back otherwise: its attempt is 0, not the 1 assessed')
 
     def test_a_failed_post_is_reported_and_a_later_approve_sends_it_again(self):
         insp = self.inspect()
