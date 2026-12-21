@@ -530,6 +530,26 @@ class Prepare(Case):
             self.assertEqual(self.release(token)['released'], [Path(p['worktree']).resolve().as_posix()], place)
             sh(self.clone, 'git', 'worktree', 'remove', p['worktree'])
 
+    def test_a_nested_tree_under_a_symlinked_worktrees_dir_is_released(self):
+        self.commit('src/core/a.c', 'int b;\n', 'b')
+        self.push_pr()
+        elsewhere = self.tmp / 'elsewhere'
+        elsewhere.mkdir()
+        try:
+            (self.clone / '.worktrees').symlink_to(elsewhere, target_is_directory=True)
+        except OSError as e:  # Windows without Developer Mode
+            self.skipTest(f'cannot create a symlink: {e}')
+        other = self.tmp / 'other'
+        sh(self.clone, 'git', 'worktree', 'add', '--quiet', '--detach', str(other))
+        tree = (elsewhere / f'pr-review-{PR}').resolve().as_posix()
+        # SKILL.md: --release works from any worktree, the review tree's own included.
+        for where in (self.clone, Path(tree), other):
+            p = self.prepare(hold=True)
+            self.assertEqual(p['lock']['state'], 'taken', where)
+            with contextlib.chdir(where):
+                self.assertEqual(self.release(p['lock']['token'])['released'], [tree], where)
+            self.assertIsNone(self.reason(tree), where)
+
     def test_another_run_holding_the_tree_refuses_before_anything_is_checked_out(self):
         """A second launch of the PR from the same checkout, nested or beside it: the two would share the tree, and
         approve-ci's inspection and receipts, whose report would then read this launch's approve as an earlier one."""

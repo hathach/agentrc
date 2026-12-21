@@ -475,14 +475,16 @@ def places(top, pr):
     return Path(top) / '.worktrees' / branch, Path(top).parent / f'{Path(top).name}--{branch}'
 
 
+def worktrees():
+    """The fields of each of this repository's worktrees, from git worktree list --porcelain."""
+    entries = (dict(f.partition(' ')[::2] for f in entry.split('\0') if f)
+               for entry in git('worktree', 'list', '--porcelain', '-z').split('\0\0'))
+    return [e for e in entries if 'worktree' in e]
+
+
 def locks():
     """{real path: lock reason} of this repository's locked worktrees."""
-    found = {}
-    for entry in git('worktree', 'list', '--porcelain', '-z').split('\0\0'):
-        fields = dict(f.partition(' ')[::2] for f in entry.split('\0') if f)
-        if 'locked' in fields:
-            found[os.path.realpath(fields['worktree'])] = fields['locked']
-    return found
+    return {os.path.realpath(w['worktree']): w['locked'] for w in worktrees() if 'locked' in w}
 
 
 def run_of(reason, pr):
@@ -691,8 +693,11 @@ def release(a):
         if runs and not ours:
             raise Unusable(f"no tree carries run {a.token}'s lock and another pr-review run of PR {a.pr} holds "
                            f"{', '.join(runs)}: nothing released")
+        # locks() resolves paths, so a symlinked .worktrees hides the literal parent: match any worktree's nested place.
+        nested = {os.path.realpath(places(w['worktree'], a.pr)[0]) for w in worktrees()} if ours else set()
         for p in ours:
-            if not (Path(p).name.endswith(f'--pr-review-{a.pr}') or Path(p).parts[-2:] == ('.worktrees', f'pr-review-{a.pr}')):
+            if not (Path(p).name.endswith(f'--pr-review-{a.pr}') or Path(p).parts[-2:] == ('.worktrees', f'pr-review-{a.pr}')
+                    or p in nested):
                 raise Unusable(f"{p} carries run {a.token}'s lock but is not a pr-review-{a.pr} tree: unlock it by hand")
         for p in ours:
             git('worktree', 'unlock', p)
