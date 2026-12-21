@@ -40,7 +40,7 @@ The user-wide install is the owner's personal mode; its `--claude-md` makes
 every session's instructions:
 
 ```sh
-~/code/agentrc/install.py install --skill --agent --workflow --bin --claude-md --statusline
+~/code/agentrc/install.py install --skill --agent --workflow --bin --claude-md --statusline --permissions
 ~/code/agentrc/install.py remove --skill
 ```
 
@@ -61,6 +61,18 @@ every session's instructions:
 - `--statusline`: the `statusline/` files into `~/.claude`, and `statusLine`
   in `~/.claude/settings.json`; `install` refuses if another one is set. The
   command names `$HOME/.claude`, so another `CLAUDE_CONFIG_DIR` can reuse it.
+- `--permissions`: `install.py`'s `PERMISSIONS` rules into `permissions.deny`
+  of `~/.claude/settings.json`, after the user's own, which Claude Code refuses
+  in every permission mode, `bypassPermissions` too: merging a PR, approving
+  one and dismissing a review through `gh`, typed directly, and reading SSH
+  private keys and Claude's credentials. That holds for a merge the user asks
+  an interactive session for too, and for the `gh api` read of a pull's
+  `/merge`; merges go through `pr-babysit`'s `merge.py`, which runs as a script.
+  `~/.claude/.agentrc-permissions.json` names the rules `install` added, and
+  `remove` takes out only those, never an identical one the user had. A mistake
+  guard with the standing of `chief_guard.py`, not isolation: a rule matches the
+  command text, so a script, `bash -c`, a reordered command line
+  (`gh pr -R o/r merge`), a GraphQL mutation, a hook and Codex all pass.
 
 The target directories stay real, so local entries sit beside the links.
 `install` refuses before touching anything if a target is a file or a

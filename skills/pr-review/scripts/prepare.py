@@ -65,6 +65,12 @@ never widened (a recheck stays pending; any other review takes --full); a head R
 `recheckFrom` is R in the JSON and the pins, null on any other prepare; `priorHead`, the last reviewed head, is in
 both too.
 
+`review`, in the JSON, the facts file and --check's pins, is REVIEW.md as the pinned base commit has it, never the
+head's, so a PR cannot change the rules it is reviewed under: {source, dimensions, policy, nitCap}; null when the base
+has none; an unusable one refuses (parse_review has the grammar). nitCap caps the new nit findings of one workflow run,
+never defects, carried findings, other reviewers' claims or nits across reviews; it applies before grouping, so
+duplicate scan findings can take more than one slot.
+
 --release unlocks the pr-review-<N> sibling whose lock carries the token, once
 the run that took it has ended; nothing locked by it is a no-op, and while
 another run of the PR holds its tree the call is refused.
@@ -73,7 +79,7 @@ another run of the PR holds its tree the call is refused.
 head agree, the checkout is clean and the ledger is readable; it prints the
 head's CI summary again, the checkout's real top, the repository and PR it
 checked, and the pins prepare recorded for that head (mode, merge base, scope
-base, groups, recheckFrom, priorHead), for the caller to compare with its own.
+base, groups, recheckFrom, priorHead, review), for the caller to compare with its own.
 
 stdout ends with one JSON line; the full changed-path list, every check and `repair` go
 to the facts file the line names, beside the ledger, where ledger.py next reads them. {"error": ...}, exit 2,
@@ -109,6 +115,15 @@ BROKEN = FAILED - {'STALE'}
 RUN_LOCK = re.compile(r'pr-review (\d+) running ([0-9a-f]+)')
 WRITE = ('admin', 'maintain', 'push')
 MAX_GROUPS = 6
+REVIEW_FILE = 'REVIEW.md'
+REVIEW_MAX = 16 * 1024
+SECTION = re.compile(r'## (.*)')
+BULLET = re.compile(r'[-*+](?:\s+(.*))?')
+FENCE = re.compile(r' {0,3}(`{3,}|~{3,})(.*)')
+LIMIT = re.compile(r'[-*+]\s+([^:\s]+):\s*(.*)')
+LIMITS = {'nits': 'nitCap'}
+LIMIT_MAX = 2**53 - 1  # JS Number.MAX_SAFE_INTEGER: the workflow holds a larger cap inexactly or as Infinity
+REGULAR = {'100644', '100755'}
 
 
 def gh_json(*argv, ok=(0,)):
@@ -345,6 +360,94 @@ def pin(remote, repo, pr, info):
     return head, base, git('merge-base', base, head).strip()
 
 
+def parse_review(text, where):
+    """{dimensions, policy, nitCap} of a REVIEW.md's text; `where` names it in a refusal. A `## ` line outside a ``` or
+    ~~~ fence opens a section: `## Dimensions` a bullet list, each wrapped line indented; `## Limits` `- key: N`
+    bullets; every other section, in order, the policy; the text before the first is left out."""
+    fix = 'fix it on the base branch (a PR\'s own copy is never read)'
+    size = len(text.encode('utf-8'))
+    if size > REVIEW_MAX:
+        raise Unusable(f'{where} is {size} bytes, over {REVIEW_MAX}: shorten it; {fix}')
+    sections, fence = [], None
+    for line in text.splitlines():
+        f, m = FENCE.fullmatch(line), None
+        if fence:
+            # Closed only by a run of the same character at least as long, with nothing after it.
+            if f and f[1][0] == fence[0] and len(f[1]) >= len(fence) and not f[2].strip():
+                fence = None
+        elif f and not (f[1][0] == '`' and '`' in f[2]):  # an info string holds no backtick: that line is inline code
+            fence = f[1]
+        else:
+            m = SECTION.fullmatch(line.rstrip())
+        if m:
+            sections.append((m[1].strip(), [line]))
+        elif sections:
+            sections[-1][1].append(line)
+    named = lambda name: [body[1:] for n, body in sections if n == name]  # noqa: E731
+    found, limits = named('Dimensions'), named('Limits')
+    if not found:
+        raise Unusable(f'{where} has no `## Dimensions` section: add one, a bullet list of review dimensions; {fix}')
+    for name, got in (('Dimensions', found), ('Limits', limits)):
+        if len(got) > 1:
+            raise Unusable(f'{where} has {len(got)} `## {name}` sections: keep one; {fix}')
+    dims = []
+    for line in found[0]:
+        if not line.strip():
+            continue
+        if line[0] in ' \t' and dims:
+            dims[-1].append(line.strip())
+        elif m := BULLET.fullmatch(line.rstrip()):
+            dims.append([(m[1] or '').strip()])
+        else:
+            raise Unusable(f'{where}: its `## Dimensions` line {line.strip()!r} is neither a bullet nor an indented '
+                           f'continuation of one; {fix}')
+    dimensions = [' '.join(p for p in d if p) for d in dims]
+    if not dimensions:
+        raise Unusable(f'{where}: its `## Dimensions` section lists no dimension: add a bullet per dimension; {fix}')
+    blank = [i for i, d in enumerate(dimensions, 1) if not d]
+    if blank:
+        raise Unusable(f'{where}: dimension {blank[0]} of its `## Dimensions` section is blank: give it its text or drop '
+                       f'the bullet; {fix}')
+    caps = dict.fromkeys(LIMITS.values())
+    for line in (limits or [[]])[0]:
+        if not line.strip():
+            continue
+        m = LIMIT.fullmatch(line.rstrip())
+        if not m:
+            raise Unusable(f'{where}: its `## Limits` line {line.strip()!r} is not a `- key: N` bullet; {fix}')
+        if m[1] not in LIMITS:
+            raise Unusable(f"{where}: its `## Limits` names {m[1]!r}, not one of {', '.join(LIMITS)}; {fix}")
+        if caps[LIMITS[m[1]]] is not None:
+            raise Unusable(f'{where}: its `## Limits` names {m[1]} twice; {fix}')
+        if not re.fullmatch(r'[0-9]+', m[2].strip()):
+            raise Unusable(f'{where}: its `## Limits` gives {m[1]} {m[2].strip()!r}, not a nonnegative integer; {fix}')
+        digits = m[2].strip().lstrip('0') or '0'
+        # The length test first: int() refuses a string past sys.get_int_max_str_digits().
+        if len(digits) > len(str(LIMIT_MAX)) or int(digits) > LIMIT_MAX:
+            raise Unusable(f'{where}: its `## Limits` gives {m[1]} over {LIMIT_MAX}, the largest the workflow holds; '
+                           f'{fix}')
+        caps[LIMITS[m[1]]] = int(digits)
+    policy = '\n'.join(line for name, body in sections if name not in ('Dimensions', 'Limits') for line in body).rstrip()
+    return {'dimensions': dimensions, 'policy': policy or None, **caps}
+
+
+def review_policy(base):
+    """The base commit's REVIEW.md as prepare's `review`, None when that commit has none."""
+    where = f'{REVIEW_FILE} at base commit {base}'
+    # ls-tree answers a path the commit lacks with nothing and exit 0, so its failure refuses, never reads as "no file".
+    entry = git('ls-tree', '-z', base, '--', REVIEW_FILE)
+    if not entry:
+        return None
+    mode, _, obj = entry.partition('\t')[0].split()
+    if mode not in REGULAR:
+        raise Unusable(f'{where} is not a regular file (git mode {mode}): make it one on the base branch')
+    try:
+        text = git('cat-file', 'blob', obj)
+    except Unusable as e:
+        raise Unusable(f'{where}: {e}') from None
+    return {'source': f'{base}:{REVIEW_FILE}', **parse_review(text, where)}
+
+
 def beside(top):
     """Whether a new worktree goes beside the checkout: it is a linked worktree."""
     dirs = git('-C', str(top), 'rev-parse', '--path-format=absolute', '--absolute-git-dir', '--git-common-dir').splitlines()
@@ -498,6 +601,7 @@ def prepare(a):
     if info.get('state') != 'OPEN':
         raise Unusable(f"PR {a.pr} is {info.get('state')}; pr-review reviews open PRs")
     head, base, merge_base = pin(remote_for(repo), repo, a.pr, info)
+    review = review_policy(base)
     path = ledger_path(repo, a.pr)
     token = a.token or secrets.token_hex(8)
     # Serialized with other prepares and releases of the PR from the ledger read to the tree's lock.
@@ -531,7 +635,7 @@ def prepare(a):
         pins = {'head': head, 'mergeBase': merge_base, 'scopeBase': scope_base, 'mode': mode, 'groups': groups,
                 'recheckFrom': a.recheck_from, 'priorHead': prior}
         facts.write_text(json.dumps({**pins, 'changed': pr_paths, 'scope': scope, 'conflicts': conflicts, 'checks': checks,
-                                     'repair': repair}, indent=1) + '\n', encoding='utf-8')
+                                     'repair': repair, 'review': review}, indent=1) + '\n', encoding='utf-8')
         # The selector reads one path a line: a path that line splitting breaks cannot go in the file.
         listing = ''.join(f'{p}\n' for p in pr_paths)
         changed_file = facts.with_name(f'changed-{head}.txt') if listing.splitlines() == pr_paths else None
@@ -551,7 +655,7 @@ def prepare(a):
         'changed': len(pr_paths), 'scoped': len(scope), 'groups': groups, 'overCap': over,
         'tooling': [p for p in pr_paths if TOOLING.search(p)], 'ci': ci,
         'ledger': path.as_posix(), 'facts': facts.as_posix(), 'synced': synced, 'reconciled': reconciled, 'changedFile': changed_file and changed_file.as_posix(),
-        **({'repair': repair} if a.auto_fix else {}),
+        'review': review, **({'repair': repair} if a.auto_fix else {}),
     }
 
 
@@ -573,10 +677,13 @@ def check(a):
         pinned = json.loads(facts.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         raise Unusable(f'no prepare facts for {local} at {facts}: run prepare first')
+    # null is a base without REVIEW.md; no key is a prepare from before the rules were pinned, which pinned none.
+    if 'review' not in pinned:
+        raise Unusable(f'the prepare facts for {local} at {facts} pin no review rules: run prepare again')
     return {'ok': True, 'head': local, 'top': Path(os.path.realpath(top)).as_posix(), 'repo': repo, 'pr': a.pr, 'ci': ci_summary(repo, a.pr, local)[0],
             # A prepare from before --recheck-from or priorHead pinned neither.
             'pins': {**{k: pinned[k] for k in ('mergeBase', 'scopeBase', 'mode', 'groups')}, 'recheckFrom': pinned.get('recheckFrom'),
-                     'priorHead': pinned.get('priorHead')}}
+                     'priorHead': pinned.get('priorHead'), 'review': pinned['review']}}
 
 
 def release(a):

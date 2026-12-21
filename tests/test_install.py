@@ -5,9 +5,11 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -407,6 +409,544 @@ class InstallTest(unittest.TestCase):
         self.assertIn('left alone', self.ok('remove', '--statusline'))
         self.assertEqual(self.settings(), mine)
         self.assertEqual(os.readlink(self.claude / 'statusline.sh'), '/dotfiles/statusline.sh', 'the link it runs stays')
+
+    def test_permissions_append_after_the_users_denies_once(self):
+        self.claude.mkdir()
+        user = ['Bash(rm *)', install.PERMISSIONS[1], 'Read(./.env)']
+        before = {'model': 'x', 'permissions': {'allow': ['Bash(ls)'], 'deny': user}}
+        (self.claude / 'settings.json').write_text(json.dumps(before))
+        self.ok('install', '--permissions')
+        data = self.settings()
+        added = [rule for rule in install.PERMISSIONS if rule not in user]
+        self.assertEqual(data, {'model': 'x', 'permissions': {'allow': ['Bash(ls)'], 'deny': user + added}})
+        self.assertEqual(json.loads((self.claude / install.OWNED).read_text()), added, 'the user\'s own is not ours')
+        self.assertEqual(json.loads((self.claude / 'settings.json.before-agentrc').read_text()), before)
+        text = (self.claude / 'settings.json').read_bytes()
+        self.assertEqual(self.ok('install', '--permissions'), '', 'a rerun is silent')
+        self.assertEqual((self.claude / 'settings.json').read_bytes(), text, 'and rewrites nothing')
+
+    def test_remove_takes_out_only_the_permissions_install_added(self):
+        self.claude.mkdir()
+        mine = install.PERMISSIONS[0]
+        (self.claude / 'settings.json').write_text(json.dumps({'permissions': {'deny': [mine, 'Bash(rm *)']}}))
+        self.ok('install', '--permissions')
+        self.ok('remove', '--permissions')
+        self.assertEqual(self.settings(), {'permissions': {'deny': [mine, 'Bash(rm *)']}}, 'the identical one was mine')
+        self.assertFalse((self.claude / install.OWNED).exists())
+        self.assertEqual(self.ok('remove', '--permissions'), '', 'nothing left to take out')
+        (self.claude / 'settings.json').write_text('{"model": "x"}')
+        self.ok('install', '--permissions')
+        self.ok('remove', '--permissions')
+        self.assertEqual(self.settings(), {'model': 'x'}, 'an emptied deny list and permissions go')
+
+    def test_permissions_and_skill_hooks_are_one_settings_write(self):
+        out = self.ok('install', '--skill', '--permissions')
+        self.assertEqual(out.count('updated '), 2, 'the record and settings.json once')
+        data = self.settings()
+        self.assertEqual(data['permissions']['deny'], list(install.PERMISSIONS))
+        self.assertIn('PreToolUse', data['hooks'])
+        self.assertEqual(self.ok('install', '--skill', '--permissions'), '')
+        self.ok('remove', '--skill', '--permissions')
+        self.assertEqual(self.settings(), {})
+        self.assertFalse((self.claude / install.OWNED).exists())
+
+    def test_permissions_of_the_wrong_shape_refuse_before_any_change(self):
+        self.claude.mkdir()
+        shapes = ('{"permissions": []}', '{"permissions": {"deny": "Bash(rm *)"}}', '{"permissions": {"deny": [null]}}')
+        for action, bad in [('install', bad) for bad in shapes] + [('remove', shapes[0])]:
+            (self.claude / 'settings.json').write_text(bad)
+            done = self.run_cli(action, '--skill', '--permissions')
+            self.assertEqual(done.returncode, 1, (bad, action))
+            self.assertIn('fix it first', done.stderr)
+            self.assertFalse((self.claude / 'skills').exists(), bad)
+            self.assertEqual((self.claude / 'settings.json').read_text(), bad)
+            self.assertFalse((self.claude / install.OWNED).exists())
+        (self.claude / 'settings.json').unlink()
+        for record in ('{not json', '{"rule": 1}', '[1]'):
+            (self.claude / install.OWNED).write_text(record)
+            done = self.run_cli('install', '--permissions')
+            self.assertEqual(done.returncode, 1, record)
+            self.assertIn(install.OWNED, done.stderr)
+            self.assertFalse((self.claude / 'settings.json').exists(), record)
+
+    def test_a_failed_settings_write_keeps_a_retired_permission_recorded(self):
+        self.claude.mkdir()
+        retired, record = 'Bash(retired *)', self.claude / install.OWNED
+        (self.claude / 'settings.json').write_text(json.dumps({'permissions': {'deny': [retired]}}))
+        record.write_text(json.dumps([retired]))
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'write_settings', side_effect=OSError('disk full')), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            install.main(['install', '--permissions'])
+        self.assertEqual(json.loads(record.read_text()), [retired], 'still ours for the rerun, the unwritten ones not')
+        self.ok('install', '--permissions')
+        self.assertEqual(self.settings()['permissions']['deny'], list(install.PERMISSIONS))
+        self.assertEqual(json.loads(record.read_text()), list(install.PERMISSIONS))
+        self.ok('remove', '--permissions')
+        self.assertEqual(self.settings(), {})
+
+    def test_a_failed_settings_write_records_no_rule_it_left_out(self):
+        self.claude.mkdir()
+        path, record, mine = self.claude / 'settings.json', self.claude / install.OWNED, install.PERMISSIONS[0]
+        path.write_text('{}')
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'write_settings', side_effect=OSError('disk full')), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            install.main(['install', '--permissions'])
+        self.assertFalse(record.exists(), 'none of the rules reached settings.json')
+        path.write_text(json.dumps({'permissions': {'deny': [mine]}}))
+        self.ok('remove', '--permissions')
+        self.assertEqual(self.settings(), {'permissions': {'deny': [mine]}}, 'the user\'s own rule stays')
+
+        def cut_short(before, after):
+            path.write_text(after[:5])
+            raise OSError('disk full')
+        path.write_text('{}')
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'write_settings', side_effect=cut_short), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            install.main(['install', '--permissions'])
+        self.assertEqual(json.loads(record.read_text()), list(install.PERMISSIONS), 'unreadable: still possibly ours')
+
+    def test_a_failed_settings_write_over_empty_settings_records_no_rule(self):
+        self.claude.mkdir()
+        path, record, mine = self.claude / 'settings.json', self.claude / install.OWNED, install.PERMISSIONS[0]
+        path.write_text('')
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'write_settings', side_effect=OSError('disk full')), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            install.main(['install', '--permissions'])
+        self.assertFalse(record.exists(), 'none of the rules reached settings.json')
+        path.write_text(json.dumps({'permissions': {'deny': [mine]}}))
+        self.ok('remove', '--permissions')
+        self.assertEqual(self.settings(), {'permissions': {'deny': [mine]}}, 'the user\'s own rule stays')
+
+    def test_a_failed_settings_write_that_leaves_no_readable_deny_keeps_the_record(self):
+        self.ok('install', '--permissions')
+        path, record = self.claude / 'settings.json', self.claude / install.OWNED
+        for left in ('{"permissions": {"deny": null}}', '{"permissions": {"deny": ""}}'):
+            def cut_short(before, after):
+                path.write_text(left)
+                raise OSError('disk full')
+            with mock.patch.object(Path, 'home', return_value=self.home), \
+                    mock.patch.object(install, 'write_settings', side_effect=cut_short), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, 'disk full'):
+                install.main(['install', '--skill', '--permissions'])
+            self.assertEqual(json.loads(record.read_text()), list(install.PERMISSIONS), repr(left))
+            path.write_text(json.dumps({'permissions': {'deny': list(install.PERMISSIONS)}}))
+
+    def test_a_failed_record_update_after_a_failed_settings_write_reports_the_settings_error(self):
+        self.claude.mkdir()
+        (self.claude / 'settings.json').write_text('{}')
+        record, real_write_owned = self.claude / install.OWNED, install.write_owned
+
+        def write_owned(owned):
+            if record.exists():
+                raise OSError('record write failed')
+            real_write_owned(owned)
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'write_settings', side_effect=OSError('disk full')), \
+                mock.patch.object(install, 'write_owned', side_effect=write_owned), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, 'disk full'):
+            install.main(['install', '--permissions'])
+        self.assertEqual(json.loads(record.read_text()), list(install.PERMISSIONS), 'left pending')
+
+    def test_a_record_write_cut_short_keeps_the_previous_record(self):
+        self.claude.mkdir()
+        record, before = self.claude / install.OWNED, json.dumps(['Bash(old *)'])
+        record.write_text(before)
+        real_fdopen = os.fdopen
+
+        def cut_short(fd, *args, **kwargs):
+            with real_fdopen(fd, *args, **kwargs) as out:
+                out.write('[\n ')
+                raise OSError('disk full')
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install.os, 'fdopen', side_effect=cut_short), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(OSError):
+            install.write_owned(['Bash(new *)'])
+        self.assertEqual(record.read_text(), before)
+        self.assertEqual(sorted(path.name for path in self.claude.iterdir()), [install.OWNED], 'no sibling left')
+
+    def test_a_settings_write_cut_short_keeps_the_previous_settings(self):
+        self.claude.mkdir()
+        path, before, real_fdopen = self.claude / 'settings.json', json.dumps({'model': 'mine'}), os.fdopen
+        path.write_text(before)
+        opened = []
+
+        def cut_short(fd, *args, **kwargs):  # the backup, opened first, is written whole
+            opened.append(fd)
+            if len(opened) == 1:
+                return real_fdopen(fd, *args, **kwargs)
+            with real_fdopen(fd, *args, **kwargs) as out:
+                out.write('{\n ')
+                raise OSError('disk full')
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install.os, 'fdopen', side_effect=cut_short), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(OSError, 'disk full'):
+            install.write_settings(before, '{"permissions": {}}\n')
+        self.assertEqual(path.read_text(), before)
+        backup = self.claude / 'settings.json.before-agentrc'
+        self.assertEqual(backup.read_text(), before, 'cut short in the settings write, not the backup\'s')
+        left = sorted(p.name for p in self.claude.iterdir())
+        self.assertEqual(left, ['settings.json', 'settings.json.before-agentrc'], 'no sibling left but the backup')
+
+    def held_open(self, fails):
+        """install.windows' os as Windows has it, os.replace refused while settings.json is held open for fails
+        calls, and the replace calls it saw."""
+        calls, real = [], os.replace
+
+        def replace(src, dst):
+            if Path(dst).name != 'settings.json':  # the backup's replace
+                return real(src, dst)
+            calls.append(dst)
+            if len(calls) <= fails:
+                raise PermissionError(13, 'held open', str(dst))
+            return real(src, dst)
+        return mock.patch.object(install.windows, 'os', types.SimpleNamespace(name='nt', replace=replace)), calls
+
+    def test_a_settings_write_retries_while_the_settings_are_held_open(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        held, calls = self.held_open(1)
+        with mock.patch.object(Path, 'home', return_value=self.home), held, \
+                mock.patch.object(install.windows.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), len(calls)), (after, 2))
+        left = sorted(p.name for p in self.claude.iterdir())
+        self.assertEqual(left, ['settings.json', 'settings.json.before-agentrc'], 'no sibling left but the backup')
+
+    def test_settings_held_open_past_the_retries_keep_the_previous_settings(self):
+        self.claude.mkdir()
+        path, before = self.claude / 'settings.json', json.dumps({'model': 'mine'})
+        path.write_text(before)
+        held, calls = self.held_open(50)
+        with mock.patch.object(Path, 'home', return_value=self.home), held, \
+                mock.patch.object(install.windows.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(PermissionError, 'held open'):
+            install.write_settings(before, '{"permissions": {}}\n')
+        self.assertEqual((path.read_text(), len(calls)), (before, 50))
+        left = sorted(p.name for p in self.claude.iterdir())
+        self.assertEqual(left, ['settings.json', 'settings.json.before-agentrc'], 'no sibling left but the backup')
+
+    def test_a_read_only_settings_file_held_open_leaves_no_sibling_and_reports_the_replace(self):
+        self.claude.mkdir()
+        path, before, real_unlink = self.claude / 'settings.json', json.dumps({'model': 'mine'}), os.unlink
+        path.write_text(before)
+        os.chmod(path, stat.S_IREAD)
+
+        def unlink(name):  # as Windows refuses deleting a read-only file
+            if not os.stat(name).st_mode & stat.S_IWRITE:
+                raise PermissionError(13, 'read-only', str(name))
+            real_unlink(name)
+        held, calls = self.held_open(50)
+        with mock.patch.object(Path, 'home', return_value=self.home), held, \
+                mock.patch.object(install.windows.time, 'sleep'), mock.patch.object(install.os, 'unlink', unlink), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(PermissionError, 'held open'):
+            install.write_settings(before, '{"permissions": {}}\n')
+        self.assertEqual((path.read_text(), len(calls)), (before, 50))
+        left = sorted(p.name for p in self.claude.iterdir())
+        self.assertEqual(left, ['settings.json', 'settings.json.before-agentrc'], 'no sibling left but the backup')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX modes')
+    def test_the_settings_backup_is_created_with_a_private_mode(self):
+        self.claude.mkdir()
+        path, created, real = self.claude / 'settings.json', [], install.copy_access
+        path.write_text('{}')
+        os.chmod(path, 0o644)
+
+        def copy_access(src, dst):  # a reader opening the backup before it is narrowed keeps reading it
+            created.append(stat.S_IMODE(os.stat(dst).st_mode))
+            real(src, dst)
+        umask = os.umask(0)
+        try:
+            with mock.patch.object(Path, 'home', return_value=self.home), \
+                    mock.patch.object(install, 'copy_access', copy_access), contextlib.redirect_stdout(io.StringIO()):
+                install.write_settings('{}', '{"permissions": {}}\n')
+        finally:
+            os.umask(umask)
+        self.assertEqual(created, [0o600, 0o600], 'the backup and the sibling, as created: owner-only')
+        self.assertEqual(stat.S_IMODE((self.claude / 'settings.json.before-agentrc').stat().st_mode), 0o644)
+
+    @unittest.skipUnless(hasattr(os, 'getgroups') and set(os.getgroups()) - {os.getgid()}, 'needs a second group')
+    def test_a_settings_write_keeps_the_group(self):
+        self.claude.mkdir()
+        path, group = self.claude / 'settings.json', min(set(os.getgroups()) - {os.getgid()})
+        path.write_text('{}')
+        os.chown(path, -1, group)
+        os.chmod(path, 0o640)
+        self.ok('install', '--permissions')
+        self.assertEqual(self.settings()['permissions']['deny'], list(install.PERMISSIONS))
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            info = (self.claude / name).stat()
+            self.assertEqual((info.st_gid, stat.S_IMODE(info.st_mode)), (group, 0o640), name)
+
+    def test_attributes_and_group_refused_still_write_the_settings(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        refused = mock.Mock(side_effect=PermissionError(1, 'not permitted'))
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install.os, 'listxattr', return_value=['security.agentrc'], create=True), \
+                mock.patch.object(install.os, 'getxattr', return_value=b'x', create=True), \
+                mock.patch.object(install.os, 'setxattr', refused, create=True), \
+                mock.patch.object(install.os, 'chown', refused, create=True), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual(path.read_text(), after)
+        self.assertEqual(refused.call_count, 4, 'an attribute and the group, for the backup and the settings')
+
+    @unittest.skipUnless(shutil.which('setfacl') and shutil.which('getfacl'), 'needs setfacl and getfacl')
+    def test_a_settings_write_keeps_the_access_control_list(self):
+        self.claude.mkdir()
+        path = self.claude / 'settings.json'
+        path.write_text('{}')
+        os.chmod(path, 0o640)
+        if subprocess.run(['setfacl', '-m', 'g::-,u:root:r', str(path)], capture_output=True).returncode:
+            self.skipTest('the test filesystem takes no POSIX ACL')
+        acl = subprocess.run(['getfacl', '-cp', str(path)], capture_output=True, text=True, check=True).stdout
+        self.ok('install', '--permissions')
+        self.assertEqual(self.settings()['permissions']['deny'], list(install.PERMISSIONS))
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            self.assertEqual(subprocess.run(['getfacl', '-cp', str(self.claude / name)], capture_output=True,
+                                            text=True, check=True).stdout, acl, name)
+
+    @unittest.skipUnless(shutil.which('setfacl') and shutil.which('getfacl'), 'needs setfacl and getfacl')
+    def test_a_settings_write_drops_the_access_control_list_the_directory_gives(self):
+        self.claude.mkdir()
+        if subprocess.run(['setfacl', '-d', '-m', 'u:root:r', str(self.claude)], capture_output=True).returncode:
+            self.skipTest('the test filesystem takes no POSIX ACL')
+        path, record = self.claude / 'settings.json', self.claude / install.OWNED
+        path.write_text('{}')
+        record.write_text('[]')
+        for name in (path, record):
+            subprocess.run(['setfacl', '-b', str(name)], check=True)
+            os.chmod(name, 0o640)
+        acl = subprocess.run(['getfacl', '-cp', str(path)], capture_output=True, text=True, check=True).stdout
+        self.ok('install', '--permissions')
+        self.assertEqual(self.settings()['permissions']['deny'], list(install.PERMISSIONS))
+        for name in ('settings.json', install.OWNED, 'settings.json.before-agentrc'):
+            self.assertEqual(subprocess.run(['getfacl', '-cp', str(self.claude / name)], capture_output=True,
+                                            text=True, check=True).stdout, acl, name)
+
+    @unittest.skipUnless(hasattr(os, 'getgroups') and set(os.getgroups()) - {os.getegid()}, 'needs a second group')
+    def test_a_settings_write_refused_the_group_grants_the_group_nothing(self):
+        self.claude.mkdir()
+        path, group = self.claude / 'settings.json', min(set(os.getgroups()) - {os.getegid()})
+        before, after = json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        os.chown(path, -1, group)
+        os.chmod(path, 0o640)
+        refused = mock.Mock(side_effect=PermissionError(1, 'not permitted'))
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install.os, 'chown', refused), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual(path.read_text(), after)
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            info = (self.claude / name).stat()
+            self.assertNotEqual(info.st_gid, group, name)
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o600, name)
+
+    @unittest.skipUnless(hasattr(os, 'getgroups') and set(os.getgroups()) - {os.getegid()}, 'needs a second group')
+    @unittest.skipUnless(shutil.which('setfacl') and shutil.which('getfacl'), 'needs setfacl and getfacl')
+    def test_a_settings_write_refused_the_group_and_its_acl_is_owner_only(self):
+        self.claude.mkdir()
+        path, group = self.claude / 'settings.json', min(set(os.getgroups()) - {os.getegid()})
+        before, after = json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        os.chown(path, -1, group)
+        os.chmod(path, 0o644)
+        if subprocess.run(['setfacl', '-m', 'u:root:-', str(path)], capture_output=True).returncode:
+            self.skipTest('the test filesystem takes no POSIX ACL')
+        refused = mock.Mock(side_effect=PermissionError(1, 'not permitted'))
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install.os, 'chown', refused), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual(path.read_text(), after)
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            mode = stat.S_IMODE((self.claude / name).stat().st_mode)
+            self.assertEqual(mode, 0o600, f'{name}: other reads past the ACL')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX modes')
+    def test_an_access_acl_refused_leaves_the_settings_owner_only(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        os.chmod(path, 0o644)
+        refused = mock.Mock(side_effect=PermissionError(1, 'not permitted'))
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install.os, 'listxattr', return_value=[install.ACCESS_ACL], create=True), \
+                mock.patch.object(install.os, 'getxattr', return_value=b'x', create=True), \
+                mock.patch.object(install.os, 'setxattr', refused, create=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual(path.read_text(), after)
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            self.assertEqual(stat.S_IMODE((self.claude / name).stat().st_mode), 0o600, name)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX modes')
+    def test_an_inherited_acl_that_stays_costs_the_settings_their_group_bits(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        os.chmod(path, 0o640)
+
+        def listed(name):  # the settings carry no ACL; the siblings written beside them inherit one
+            return [] if Path(name) == path else [install.ACCESS_ACL]
+        refused = mock.Mock(side_effect=PermissionError(1, 'not permitted'))
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'xattr_names', listed), \
+                mock.patch.object(install.os, 'listxattr', create=True), \
+                mock.patch.object(install.os, 'removexattr', refused, create=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual(path.read_text(), after)
+        self.assertEqual(refused.call_count, 2, 'the backup\'s and the sibling\'s inherited ACL')
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            mode = stat.S_IMODE((self.claude / name).stat().st_mode)
+            self.assertEqual(mode, 0o600, f'{name}: the mask grants nothing')
+
+    def test_the_settings_access_is_copied_before_any_text_is_written(self):
+        self.claude.mkdir()
+        path, sizes, real = self.claude / 'settings.json', [], install.copy_access
+        before, after = json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+
+        def copy_access(src, dst):  # a reader the copied access excludes must find nothing yet
+            sizes.append(os.stat(dst).st_size)
+            real(src, dst)
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'copy_access', copy_access), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), sizes), (after, [0, 0]), 'the backup and the sibling, both empty')
+
+    def test_a_backup_whose_access_copy_failed_is_not_left_behind(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        backup, real = self.claude / 'settings.json.before-agentrc', install.copy_access
+        path.write_text(before)
+
+        def copy_access(src, dst):
+            if not backup.exists():  # the backup's sibling
+                os.chmod(dst, stat.S_IREAD)  # as copy_access leaves a read-only settings file's copy on Windows
+                raise OSError('access refused')
+            real(src, dst)
+        with mock.patch.object(Path, 'home', return_value=self.home), \
+                mock.patch.object(install, 'copy_access', copy_access), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(OSError, 'access refused'):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), sorted(p.name for p in self.claude.iterdir())), (before, ['settings.json']))
+        with mock.patch.object(Path, 'home', return_value=self.home), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), backup.read_text()), (after, before))
+
+    def test_a_backup_write_killed_before_its_replace_leaves_no_backup(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        backup = self.claude / 'settings.json.before-agentrc'
+        path.write_text(before)
+
+        def killed(src, dst):  # as SIGKILL or a power loss would stop the run there, no handler run
+            raise SystemExit('killed')
+        with mock.patch.object(Path, 'home', return_value=self.home), mock.patch.object(install, 'discard'), \
+                mock.patch.object(install.windows, 'replace', killed), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            install.write_settings(before, after)
+        left = sorted(p.name for p in self.claude.iterdir())
+        self.assertEqual((path.read_text(), left[0][:9], left[1:]), (before, '.agentrc-', ['settings.json']),
+                         'a stray sibling, no backup')
+        with mock.patch.object(Path, 'home', return_value=self.home), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), backup.read_text()), (after, before))
+
+    def test_a_dangling_link_at_the_backup_name_is_left_alone(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        backup, elsewhere = self.claude / 'settings.json.before-agentrc', self.home / 'elsewhere'
+        path.write_text(before)
+        try:
+            backup.symlink_to(elsewhere)
+        except OSError:
+            self.skipTest('no symlinks here')
+        with mock.patch.object(Path, 'home', return_value=self.home), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), backup.is_symlink(), elsewhere.exists()), (after, True, False))
+
+    def test_on_windows_the_backup_and_the_sibling_are_born_with_the_settings_dacl(self):
+        self.claude.mkdir()
+        path, created = self.claude / 'settings.json', []
+        before, after = json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+
+        def create(name, like=None):  # windows.create stood in for: its DACL is CreateFileW's, tested beside it
+            created.append((name.name[:9], like))
+            return os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        with mock.patch.object(Path, 'home', return_value=self.home), mock.patch.object(install.os, 'name', 'nt'), \
+                mock.patch.object(install.windows, 'create', create), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+            install.write_owned(['Bash(rm:*)'])
+        self.assertEqual(path.read_text(), after)
+        self.assertEqual(created, [('.agentrc-', path), ('.agentrc-', path), ('.agentrc-', None)],
+                         'the backup\'s sibling and the settings\'; a first ownership record has no DACL to take')
+
+    def test_a_sibling_already_in_the_settings_mode_is_not_chmodded(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        os.chmod(path, 0o600)
+        refused = mock.Mock(side_effect=PermissionError(13, 'the DACL denies FILE_WRITE_ATTRIBUTES'))
+        with mock.patch.object(Path, 'home', return_value=self.home), mock.patch.object(install.os, 'chmod', refused), \
+                contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual((path.read_text(), refused.call_count), (after, 0))
+
+    @unittest.skipUnless(os.name == 'nt', 'icacls and a DACL are Windows\'')
+    def test_a_settings_write_keeps_a_protected_dacl(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        subprocess.run(['icacls', str(path), '/inheritance:r', '/grant:r', f'{os.environ["USERNAME"]}:(F)'],
+                       capture_output=True, check=True)
+
+        def dacl(name):  # icacls: the name, then its ACEs one per line, a blank line and a summary
+            listed = subprocess.run(['icacls', str(name)], capture_output=True, text=True, check=True).stdout
+            return [ace.strip() for ace in listed.replace(str(name), '', 1).split('\n\n')[0].splitlines()]
+        acl = dacl(path)
+        with mock.patch.object(Path, 'home', return_value=self.home), contextlib.redirect_stdout(io.StringIO()):
+            install.write_settings(before, after)
+        self.assertEqual(path.read_text(), after)
+        for name in ('settings.json', 'settings.json.before-agentrc'):
+            self.assertEqual(dacl(self.claude / name), acl, name)
+
+    @unittest.skipUnless(os.name == 'nt', 'only Windows refuses replacing a file another process holds open')
+    def test_a_settings_write_waits_out_a_reader_holding_them_open(self):
+        self.claude.mkdir()
+        path, before, after = self.claude / 'settings.json', json.dumps({'model': 'mine'}), '{"permissions": {}}\n'
+        path.write_text(before)
+        reader = subprocess.Popen([sys.executable, '-c', 'import sys, time\nwith open(sys.argv[1]):\n'
+                                   '    print(flush=True)\n    time.sleep(0.2)', str(path)], stdout=subprocess.PIPE)
+        try:
+            reader.stdout.readline()
+            with mock.patch.object(Path, 'home', return_value=self.home), contextlib.redirect_stdout(io.StringIO()):
+                install.write_settings(before, after)
+        finally:
+            reader.stdout.close()
+            reader.wait(10)
+        self.assertEqual(path.read_text(), after)
+
+    def test_a_linked_settings_file_keeps_its_link_and_mode(self):
+        self.claude.mkdir()
+        dotfiles = self.home / 'dotfiles'
+        dotfiles.mkdir()
+        (dotfiles / 'settings.json').write_text('{}')
+        os.chmod(dotfiles / 'settings.json', 0o644)
+        os.symlink(dotfiles / 'settings.json', self.claude / 'settings.json')
+        self.ok('install', '--permissions')
+        self.assertTrue((self.claude / 'settings.json').is_symlink())
+        self.assertEqual(self.settings()['permissions']['deny'], list(install.PERMISSIONS))
+        if os.name != 'nt':
+            self.assertEqual((dotfiles / 'settings.json').stat().st_mode & 0o777, 0o644)
+        self.assertEqual(sorted(p.name for p in dotfiles.iterdir()), ['settings.json'], 'no sibling left')
 
     # --- refusals ---------------------------------------------------------------
 
@@ -965,7 +1505,7 @@ class ProjectInstallTest(unittest.TestCase):
         self.assertIn('fix it first', self.run_cli('install', '--project', str(self.repo), '--workflow').stderr)
 
     def test_user_wide_flags_and_a_directory_that_is_no_top_level_are_refused(self):
-        for flag in ('--bin', '--statusline'):
+        for flag in ('--bin', '--statusline', '--permissions'):
             done = self.run_cli('install', '--project', str(self.repo), '--skill', flag)
             self.assertEqual(done.returncode, 2, flag)
             self.assertIn('user-wide', done.stderr)

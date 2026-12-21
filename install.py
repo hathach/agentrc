@@ -2,7 +2,7 @@
 """Link parts of this checkout into ~/.claude, ~/.codex and ~/.local/bin, or into one work tree's
 .claude, by explicit choice.
 
-    install.py install --skill --agent --workflow --bin --claude-md --statusline
+    install.py install --skill --agent --workflow --bin --claude-md --statusline --permissions
     install.py remove --skill
     install.py install --project <work tree> --skill --agent --workflow --claude-md [--skip-clashes]
 
@@ -14,9 +14,11 @@ merged into ~/.claude/settings.json; workflows into ~/.claude/workflows
 --claude-md links instructions/user.md as ~/.claude/CLAUDE.md and
 ~/.codex/AGENTS.md, and its authorship rule's attribution-guard hook as a
 skill's hook; --statusline links the statusline/ files into ~/.claude
-and sets statusLine in its settings.json. Each flag takes every entry of its
-kind; nothing is selected by default. Everything is a symlink, so edits are
-live and a rerun after a change is a no-op.
+and sets statusLine in its settings.json; --permissions adds the PERMISSIONS
+rules it lacks to that file's permissions.deny and lists them in
+~/.claude/.agentrc-permissions.json, so remove takes out only those. Each flag
+takes every entry of its kind; nothing is selected by default. Everything else
+is a symlink, so edits are live and a rerun after a change is a no-op.
 
 Refuses before touching anything when a destination holds something that is
 not a link, or a directory to link into is a file or a dangling link. `remove`
@@ -38,8 +40,8 @@ instructions for that project. The hooks are registered in
 path as above, beside env AGENTRC_DIR: this checkout with / separators, which
 the `${AGENTRC_DIR:-$HOME/.claude}` paths in the skills, agents and workflows
 resolve to; remove takes AGENTRC_DIR out once no link of ours is left there,
-and the file too when nothing else is in it. Codex, bin/ and the status line
-are user-wide, so --project refuses their flags. Each link, and
+and the file too when nothing else is in it. Codex, bin/, the status line and
+the deny rules are user-wide, so --project refuses their flags. Each link, and
 settings.local.json unless git already ignores it, is an entry of one marked
 block in the repository's exclude file (`git rev-parse --git-common-dir`/info/
 exclude), which every worktree shares: an entry stays while any worktree of
@@ -53,21 +55,31 @@ and a destination, and a settings.local.json that is tracked or a link, refuse
 both actions; pruning leaves a tracked link alone.
 """
 import argparse
+import contextlib
 import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO / 'lib'))
+import windows  # noqa: E402
 KINDS = ('skill', 'agent', 'hook', 'workflow', 'bin')
 FLAGS = ('skill', 'agent', 'workflow', 'bin')  # hooks come with the skill of the same name, RULE_HOOK with --claude-md
 RULE_HOOK = 'attribution-guard'  # enforces instructions/user.md's authorship rule
 STATUSLINE = {'type': 'command', 'command': 'bash "$HOME/.claude/statusline.sh"'}
+# a `*` matches empty text too; -a keeps its space, or `*-a*` would match --attach
+PERMISSIONS = ('Bash(gh pr merge *)', 'Bash(gh pr review *--approve*)', 'Bash(gh pr review -a*)',
+               'Bash(gh pr review * -a*)',
+               'Bash(gh api *pulls/*/merge*)', 'Bash(gh api *reviews/*/dismissals*)', 'Bash(gh api *event=APPROVE*)',
+               'Read(~/.ssh/id_*)', 'Read(~/.claude/.credentials.json)')
+OWNED = '.agentrc-permissions.json'  # beside settings.json: the rules install added, so remove leaves the user's own
 PROJECT = None  # --project: the work tree whose .claude takes the Claude entries
 ICASE = False  # --project: git matches PROJECT's names case-insensitively, as on a Windows or macOS file system
 SETTINGS_LOCAL = '.claude/settings.local.json'
@@ -297,16 +309,147 @@ def settings():
     return PROJECT / SETTINGS_LOCAL if PROJECT else Path.home() / '.claude' / 'settings.json'
 
 
-def plan_settings(names, install, statusline, keep_env=False, drop=()):
+def replace_text(path, text, like=None):
+    """Write text to path through a sibling replaced whole, so a write cut short leaves the previous file; a
+    symlinked path keeps its link and the file it points at gets the text, with the access (copy_access) of like, by
+    default that file."""
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    like = like.resolve() if like else path if path.exists() else None
+    tmp = path.with_name(f'.agentrc-{os.urandom(6).hex()}')
+    fd = create(tmp, like)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            if like:  # before the text, which may need the group or an ACL to stay private
+                copy_access(like, tmp)
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        windows.replace(tmp, path)   # Windows: retried while another process holds the settings open
+    except BaseException:
+        discard(tmp)
+        raise
+
+
+def create(path, like=None):
+    """A new file at path, its descriptor: on Windows opened by this process alone and born with like's DACL
+    (windows.create), elsewhere owner-only."""
+    return windows.create(path, like) if os.name == 'nt' else os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+
+
+def discard(path):
+    """Delete a file this run created, best effort: the error that brought us here is the one to raise."""
+    with contextlib.suppress(OSError):  # Windows refuses deleting a read-only file, as copy_access may leave it
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
+ACCESS_ACL = 'system.posix_acl_access'
+
+
+def copy_access(src, dst):
+    """src's group, extended attributes (its POSIX ACL among them) and mode onto dst, whose DACL on Windows create
+    gave it; unlike shutil.copystat it keeps dst's times, so a watcher sees the change. Group and attributes are best
+    effort, those this process may not set left as dst has them, but an access ACL dst inherited from its directory
+    goes when src has none, a dst left in another group than src's gets neither src's access ACL nor its group bits,
+    an inherited ACL that stays costs dst its group bits (its mask), and src's access ACL not set on dst leaves dst
+    owner-only, as the mode alone would grant what that ACL denies a named user or group."""
+    info = os.stat(src)
+    if hasattr(os, 'chown'):
+        with contextlib.suppress(OSError):  # first: what an ACL or the mode grants the group is for src's group
+            os.chown(dst, -1, info.st_gid)
+    same_group = os.stat(dst).st_gid == info.st_gid
+    acl_lost = acl_kept = False  # src's access ACL not on dst; one dst inherited still on it
+    if hasattr(os, 'listxattr'):
+        names = xattr_names(src)
+        acl_lost = ACCESS_ACL in names and not same_group
+        names = [name for name in names if same_group or name != ACCESS_ACL]
+        if ACCESS_ACL not in names and ACCESS_ACL in xattr_names(dst):
+            try:
+                os.removexattr(dst, ACCESS_ACL)
+            except OSError:
+                acl_kept = True
+        for name in names:
+            try:
+                os.setxattr(dst, name, os.getxattr(src, name))
+            except OSError:
+                acl_lost = acl_lost or name == ACCESS_ACL
+    mode = stat.S_IMODE(info.st_mode)
+    if acl_lost:
+        mode &= ~(stat.S_IRWXG | stat.S_IRWXO)
+    elif acl_kept or not same_group:
+        mode &= ~stat.S_IRWXG
+    if stat.S_IMODE(os.stat(dst).st_mode) != mode:  # Windows: a DACL create gave dst may deny its owner the chmod
+        os.chmod(dst, mode)  # after the chown, which may clear setgid
+
+
+def xattr_names(path):
+    with contextlib.suppress(OSError):
+        return os.listxattr(path)
+    return []
+
+
+def read_owned():
+    path = settings().with_name(OWNED)
+    try:
+        owned = json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
+    except ValueError:
+        owned = None
+    if not isinstance(owned, list) or not all(isinstance(rule, str) for rule in owned):
+        refuse(f'{path} is not a JSON list of rules; fix it first')
+    return owned
+
+
+def write_owned(owned):
+    path = settings().with_name(OWNED)
+    if owned:
+        replace_text(path, json.dumps(owned, indent=2) + '\n')
+        print(f'updated {path}')
+    elif path.exists():
+        path.unlink()
+        print(f'removed {path}')
+
+
+def plan_deny(data, install, owned):
+    """Add the PERMISSIONS rules permissions.deny lacks, or take out the owned ones (on install, those no longer in
+    PERMISSIONS). owned: the rules install added earlier; returns those it owns afterwards."""
+    permissions = data.get('permissions', {})
+    old = permissions.get('deny', []) if isinstance(permissions, dict) else None
+    if not isinstance(old, list) or not all(isinstance(rule, str) for rule in old):
+        raise TypeError('permissions.deny is not a list of rules')
+    owned = [rule for rule in dict.fromkeys(owned) if rule in old]
+    gone = [rule for rule in owned if not install or rule not in PERMISSIONS]
+    deny = list(old)
+    for rule in gone:
+        deny.remove(rule)
+    added = [rule for rule in PERMISSIONS if install and rule not in deny]
+    deny += added
+    if deny != old:
+        data['permissions'] = {**permissions, 'deny': deny}
+        if not deny:
+            del data['permissions']['deny']
+        if not data['permissions']:
+            del data['permissions']
+    return [rule for rule in owned if rule not in gone] + added
+
+
+def read_settings():
+    """settings()'s text and data, {} for a missing or empty file."""
+    path = settings()
+    before = path.read_text(encoding='utf-8') if path.exists() else ''
+    return before, json.loads(before) if before else {}
+
+
+def plan_settings(names, install, statusline, keep_env=False, drop=(), owned=None):
     """(before, after) texts for registering or unregistering these hooks and
     the status line, and with --project AGENTRC_DIR, or None when nothing would
     change; after is None for a project file left empty. Computed before any
     link moves, so a settings file of the wrong shape refuses instead of
     leaving a half job. keep_env: links of ours stay, so remove keeps AGENTRC_DIR. drop: hooks unregistered
-    whatever the action."""
+    whatever the action. owned: with --permissions, plan_deny's argument; its result is returned beside the texts."""
     path = settings()
-    before = path.read_text(encoding='utf-8') if path.exists() else ''
-    data = json.loads(before) if before else {}
+    before, data = read_settings()
     if names or drop:
         hooks = data.setdefault('hooks', {})
         for name in drop:
@@ -327,6 +470,8 @@ def plan_settings(names, install, statusline, keep_env=False, drop=()):
         data['statusLine'] = STATUSLINE
     elif statusline and data.get('statusLine') == STATUSLINE:
         del data['statusLine']
+    if owned is not None:
+        owned = plan_deny(data, install, owned)
     if PROJECT:
         mine, env = REPO.as_posix(), data.get('env', {})
         if not isinstance(env, dict):
@@ -340,8 +485,8 @@ def plan_settings(names, install, statusline, keep_env=False, drop=()):
             if not env:
                 del data['env']
     if data == (json.loads(before) if before else {}):
-        return None
-    return before, (json.dumps(data, indent=2) + '\n' if data or not PROJECT else None)
+        return None, owned
+    return (before, (json.dumps(data, indent=2) + '\n' if data or not PROJECT else None)), owned
 
 
 def write_settings(before, after):
@@ -351,10 +496,10 @@ def write_settings(before, after):
         print(f'removed {path}')
         return
     backup = path.with_name(path.name + '.before-agentrc')
-    if before and not backup.exists() and not PROJECT:  # in a work tree it would be one more untracked file
-        backup.write_text(before, encoding='utf-8')
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(after, encoding='utf-8')
+    # lexists: replace_text would follow a dangling link there; in a work tree it would be one more untracked file
+    if before and not os.path.lexists(backup) and not PROJECT:
+        replace_text(backup, before, like=path)  # whole: a partial backup would stand for the settings in later runs
+    replace_text(path, after)
     print(f'updated {path}')
 
 
@@ -520,7 +665,7 @@ def selection(parser, args):
     chosen += [('hook', hook) for kind, name in chosen for hook in hooks_of(kind, name)]
     if args.statusline:
         chosen.append(('statusline', None))
-    if not chosen:
+    if not chosen and not args.permissions:
         parser.error('nothing selected')
     return chosen
 
@@ -557,12 +702,13 @@ def main(argv=None):
     parser.add_argument('--claude-md', action='store_true', help='instructions/user.md as ~/.claude/CLAUDE.md, also '
                                                                     '~/.codex/AGENTS.md; with --project as its CLAUDE.local.md')
     parser.add_argument('--statusline', action='store_true', help='the Claude Code status line')
+    parser.add_argument('--permissions', action='store_true', help="the deny rules of a session's mistake guard")
     parser.add_argument('--project', metavar='DIR', help="into this work tree's .claude, for Claude Code only")
     parser.add_argument('--skip-clashes', action='store_true', help="with --project, skip an entry the project has itself")
     args = parser.parse_args(argv)
     if args.skip_clashes and not args.project:
         parser.error('--skip-clashes goes with --project')
-    if args.project and (user_wide := [f for f in ('bin', 'statusline') if getattr(args, f)]):
+    if args.project and (user_wide := [f for f in ('bin', 'statusline', 'permissions') if getattr(args, f)]):
         parser.error(f'--project takes only --skill, --agent, --workflow and --claude-md: '
                      f'--{user_wide[0]} is user-wide')
     chosen = selection(parser, args)
@@ -583,14 +729,16 @@ def main(argv=None):
     if any(kind == 'hook' for kind, _ in chosen):
         gone, tracked_links = dead('hook')
         retired = [path.name for path in gone if path not in tracked_links]
-    planned = None
-    if hooks or retired or args.statusline or PROJECT:
+    planned = kept = None
+    owned = read_owned() if args.permissions else None
+    if hooks or retired or args.statusline or PROJECT or args.permissions:
         removing = {dst for _, (_, dst) in pairs}
         keep_env = PROJECT and any(ours(p) and p not in removing for p in [PROJECT / 'CLAUDE.local.md'] + [
             p for kind in ('skill', 'agent', 'hook', 'workflow') for d in dirs(kind) if d.is_dir() for p in d.iterdir()])
         try:
-            planned = plan_settings(hooks, args.action == 'install', args.statusline, keep_env,
-                                    [dst.name for dst in orphaned if ours(dst)] + retired)  # a project's own hook keeps its own
+            planned, kept = plan_settings(hooks, args.action == 'install', args.statusline, keep_env,
+                                          [dst.name for dst in orphaned if ours(dst)] + retired,  # a project's own hook keeps its own
+                                          owned)
         except (ValueError, TypeError, AttributeError, KeyError) as err:
             refuse(f'{settings()} cannot be edited ({err!r}); fix it first')
 
@@ -603,6 +751,8 @@ def main(argv=None):
                 unlink(dst)
         if planned:
             write_settings(*planned)
+        if kept != owned:
+            write_owned(kept)
         if PROJECT:
             write_exclude(exclude, block, trees, [])
         return
@@ -612,8 +762,27 @@ def main(argv=None):
         directories_for(settings())
     for _, (src, dst) in pairs:
         link(src, dst)
+    # recorded first, the retired rules still listed: a failed settings write leaves no rule of ours unrecorded
+    pending = list(dict.fromkeys([*owned, *kept])) if args.permissions else None
+    if pending != owned:
+        write_owned(pending)
     if planned:  # before the unlinks: a rerun after a failed write finds the dropped hooks only by their links
-        write_settings(*planned)
+        try:
+            write_settings(*planned)
+        except BaseException:
+            if pending:  # a rule left unwritten must not stay ours, or remove takes the user's identical one
+                try:
+                    _, data = read_settings()
+                    deny = data.get('permissions', {}).get('deny', [])
+                except (OSError, ValueError, AttributeError):
+                    deny = None
+                # a non-list deny is unreadable: any of them may be there
+                if isinstance(deny, list) and (held := [rule for rule in pending if rule in deny]) != pending:
+                    with contextlib.suppress(OSError):  # the record stays pending; the settings error is the one to raise
+                        write_owned(held)
+            raise
+    if kept != pending:
+        write_owned(kept)
     for dst in orphaned:  # linked by an earlier install, before the project had the skill
         if ours(dst):
             unlink(dst)
