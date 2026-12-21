@@ -6642,6 +6642,44 @@ test('any failed attempt keeps the offered body: no receipt proves nothing lande
   }
 })
 
+// reply.py's own refusal text for a body carrying attribution, made before any call.
+const attributionRefusal = (text) => {
+  const done = spawnSync('python3', ['-X', 'utf8', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); from attribution import refusal; sys.stdout.write(refusal("body", sys.stdin.read()))',
+    fileURLToPath(new URL('../lib', import.meta.url))], { input: text, encoding: 'utf8' })
+  assert.equal(done.status, 0, done.stderr)
+  return done.stdout
+}
+
+test('a body reply.py refused for attribution before any call is handed to the caller, never a rate limit or offered again', async () => {
+  const signed = 'not so\n\nGenerated with Claude Code after a rate limit'
+  const error = attributionRefusal(signed)
+  assert.match(error, /rate limit/, 'the refusal quotes the line naming a rate limit')
+  assert.equal(attributionRefusal(signed.replace(/\n/g, '\r\n')), error, 'a CRLF body is refused in the same words')
+  const refused = { kind: null, replyId: null, sent: false, posted: false, verified: false, resolved: null, error }
+  let cycle = 0
+  const { result, calls, logs } = await run({
+    args: { autoPush: true, maxCycles: 2 },
+    receipts: (rs, label) => label === 'replies#1' ? rs.map(r => ({ ...r, ...refused })) : rs,
+    reviewsPerCycle: () => {
+      cycle++
+      return { findings: [invalidFinding({ commentId: 2, line: 4 })], replies: [{ commentId: 2, body: cycle === 1 ? signed : 'not so' }], bots: 'reviewed' }
+    },
+    challenge: { verdicts: [{ id: 0, upheld: true, reason: 'stands' }] },
+  })
+  assert.notEqual(result.reason, 'github-rate-limited', result.reason)
+  assert.equal(logs.some(l => /GitHub refused a call for a rate limit/.test(l)), false, logs.join('\n'))
+  assert.deepEqual(calls.filter(c => c.label.startsWith('replies#')).map(c => manifestOf(calls, c.label)[0].body), [signed], 'never offered again')
+  assert.deepEqual((result.handoffs || []).map(h => [h.commentId, h.why, h.replyId]), [[2, `no reply posted: ${error}`, undefined]])
+  // The same text on a receipt that made a call is no refusal: it still names a rate limit, and a repair needs its reply.
+  const posted = await run({
+    args: { autoPush: true, maxCycles: 2 },
+    receipts: (rs, label) => label === 'replies#1' ? rs.map(r => ({ ...r, ...refused, sent: true })) : rs,
+    reviews: { findings: [invalidFinding({ commentId: 2, line: 4 })], replies: [{ commentId: 2, body: signed }], bots: 'reviewed' },
+    challenge: { verdicts: [{ id: 0, upheld: true, reason: 'stands' }] },
+  })
+  assert.equal(posted.result.reason, 'github-rate-limited', posted.result.reason)
+})
+
 test('the offered body survives a restart', async () => {
   const first = await run({
     args: { autoPush: true, maxCycles: 2, yieldAfterCycle: true },

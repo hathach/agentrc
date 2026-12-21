@@ -35,25 +35,12 @@ if __name__ == '__main__' and sys.argv[1:2] == ['stage']:
 from seal import CHUNKS, EMIT_TO, canonical, emit, emit_beside, fnv1a, module_text, rate_limit, sealed, stdin_bytes, unpacked, utc, write_beside  # noqa: E402,F401  re-exported for the scripts
 import gh_repo  # noqa: E402
 import windows  # noqa: E402
+from attribution import attribution_in  # noqa: E402,F401  re-exported for commits.py and followup-issue
 from gh_repo import HOST, REPO, github_repo  # noqa: E402,F401  re-exported for the scripts
 
 FULL_SHA = re.compile(r'\A[0-9a-f]{40}\Z')  # \Z: $ would let a trailing newline through
 # The repository bind_repo named: every gh call run and attempt make carries it as GH_REPO.
 GH_REPO = None
-# The human is the sole author: no line may credit an agent, model, tool or session, nor link a Claude or ChatGPT session anywhere.
-# ASCII on purpose: \b ends at a non-ASCII letter, and Unicode case folds (ſession) are not recognized spellings.
-ATTRIBUTION = tuple(re.compile(p, re.I | re.ASCII) for p in (
-    r'^[ \t]*co-authored-by[ \t]*:',
-    r'^[ \t]*(([a-z]+-)+session(-[a-z]+)*|session-(url|id|link))[ \t]*:',
-    r'^[ \t]*(🤖[ \t]*)?(generated|authored|written|created|made)[ \t-]*(with|by)[ \t]*:?[ \t]*\[?'
-    r'(claude|codex|chatgpt|gpt|copilot|openai|anthropic|an? (ai|llm|agent))\b',
-    r'claude\.ai/code/session_|chatgpt\.com/(c|codex|share)/',
-))
-
-
-def attribution_in(text):
-    """The first line of text that credits an agent or links a session, stripped; None when there is none."""
-    return next((line.strip() for line in text.split('\n') if any(p.search(line) for p in ATTRIBUTION)), None)
 
 
 class Unusable(Exception):

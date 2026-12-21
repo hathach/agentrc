@@ -12,7 +12,8 @@ a skill's hooks of the same name into ~/.claude/hooks, with their hooks.json
 merged into ~/.claude/settings.json; workflows into ~/.claude/workflows
 (Claude only); bin/ commands into ~/.local/bin;
 --claude-md links instructions/user.md as ~/.claude/CLAUDE.md and
-~/.codex/AGENTS.md; --statusline links the statusline/ files into ~/.claude
+~/.codex/AGENTS.md, and its authorship rule's attribution-guard hook as a
+skill's hook; --statusline links the statusline/ files into ~/.claude
 and sets statusLine in its settings.json; --permissions adds the PERMISSIONS
 rules it lacks to that file's permissions.deny and lists them in
 ~/.claude/.agentrc-permissions.json, so remove takes out only those. Each flag
@@ -49,9 +50,9 @@ block (a marker missing, repeated or out of order) refuses. A destination the
 repository tracks, or a real file or nonempty directory there such as the
 project's own skill of that name, refuses before any change; --skip-clashes
 leaves it and skips that entry, and its hook's registration with it, and a
-skipped skill's hook. A symlinked directory between <dir> and a destination,
-and a settings.local.json that is tracked or a link, refuse both actions;
-pruning leaves a tracked link alone.
+skipped skill's or CLAUDE.local.md's hook. A symlinked directory between <dir>
+and a destination, and a settings.local.json that is tracked or a link, refuse
+both actions; pruning leaves a tracked link alone.
 """
 import argparse
 import contextlib
@@ -70,7 +71,8 @@ REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO / 'lib'))
 import windows  # noqa: E402
 KINDS = ('skill', 'agent', 'hook', 'workflow', 'bin')
-FLAGS = ('skill', 'agent', 'workflow', 'bin')  # hooks come with the skill of the same name
+FLAGS = ('skill', 'agent', 'workflow', 'bin')  # hooks come with the skill of the same name, RULE_HOOK with --claude-md
+RULE_HOOK = 'attribution-guard'  # enforces instructions/user.md's authorship rule
 STATUSLINE = {'type': 'command', 'command': 'bash "$HOME/.claude/statusline.sh"'}
 # a `*` matches empty text too; -a keeps its space, or `*-a*` would match --attach
 PERMISSIONS = ('Bash(gh pr merge *)', 'Bash(gh pr review *--approve*)', 'Bash(gh pr review -a*)',
@@ -649,11 +651,18 @@ def write_exclude(exclude, block, trees, added):
 
 # --- command line -------------------------------------------------------------
 
+def hooks_of(kind, name):
+    """The hooks an entry brings: a skill's of its own name, --claude-md's RULE_HOOK."""
+    if kind == 'claude-md':
+        return [RULE_HOOK]
+    return [name] if kind == 'skill' and name in available('hook') else []
+
+
 def selection(parser, args):
     chosen = [(kind, name) for kind in FLAGS if getattr(args, kind) for name in available(kind)]
-    chosen += [('hook', name) for kind, name in chosen if kind == 'skill' and name in available('hook')]
     if args.claude_md:
         chosen.append(('claude-md', None))
+    chosen += [('hook', hook) for kind, name in chosen for hook in hooks_of(kind, name)]
     if args.statusline:
         chosen.append(('statusline', None))
     if not chosen and not args.permissions:
@@ -674,10 +683,11 @@ def project_clashes(args, pairs):
     kept = [(kind, pair) for kind, pair in pairs if pair[1] not in found]
     orphaned = []  # agentrc's hook of a skill the project has itself would guard the wrong skill
     if args.action == 'install':
-        skipped = {dst.name for kind, (_, dst) in pairs if kind == 'skill' and dst in found}
+        skipped = {hook: f'skill {dst.name}' if kind == 'skill' else dst.name
+                   for kind, (_, dst) in pairs if dst in found for hook in hooks_of(kind, dst.name)}
         orphaned = [dst for kind, (_, dst) in kept if kind == 'hook' and dst.name in skipped]
         for dst in orphaned:
-            print(f'{dst} belongs to the skipped skill {dst.name}, skipped')
+            print(f'{dst} belongs to the skipped {skipped[dst.name]}, skipped')
         kept = [(kind, pair) for kind, pair in kept if pair[1] not in orphaned]
     return kept, orphaned
 

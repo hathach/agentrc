@@ -131,6 +131,23 @@ class InstallTest(unittest.TestCase):
         self.ok('install', '--claude-md')
         self.assertTrue(os.path.samefile(self.claude / 'CLAUDE.md', USER_MD))
 
+    def test_claude_md_brings_the_attribution_guard_and_remove_takes_it(self):
+        self.ok('install', '--skill')
+        self.assertFalse((self.claude / 'hooks' / install.RULE_HOOK).exists(), 'no skill brings it')
+        hooks = self.claude / 'hooks'
+        os.symlink(ROOT / 'hooks' / 'gone', hooks / 'gone')   # a retired hook, pruned as by --skill
+        self.ok('install', '--claude-md')
+        guard = hooks / install.RULE_HOOK
+        self.assertTrue(os.path.samefile(guard, ROOT / 'hooks' / install.RULE_HOOK))
+        self.assertFalse((hooks / 'gone').is_symlink())
+        command = guard_command(guard / 'attribution_guard.py')
+        self.assertEqual(self.commands(self.settings())['PreToolUse'].count(command), 1)
+        self.assertEqual(self.ok('install', '--claude-md'), '', 'a rerun is a no-op')
+        self.ok('remove', '--claude-md')
+        self.assertFalse(guard.is_symlink())
+        self.assertNotIn(command, self.commands(self.settings()).get('PreToolUse', []))
+        self.assertTrue((hooks / 'simplify-gate').is_symlink(), "a skill's hook stays")
+
     def test_a_skill_hook_is_registered_once_with_absolute_quoted_commands(self):
         (self.claude).mkdir()
         before = {'model': 'x', 'hooks': {
@@ -1157,6 +1174,25 @@ class ProjectInstallTest(unittest.TestCase):
         self.assertIn('skipped', self.ok('install', '--project', str(self.repo), '--claude-md', '--skip-clashes'))
         self.assertIn('left alone', self.ok('remove', '--project', str(self.repo), '--claude-md'))
         self.assertEqual(local.read_text(), 'the user\'s own')
+
+    def test_claude_md_brings_the_attribution_guard_into_the_project(self):
+        guard = self.repo / '.claude' / 'hooks' / install.RULE_HOOK
+        command = guard_command(guard / 'attribution_guard.py')
+        self.ok('install', '--project', str(self.repo), '--claude-md')
+        self.assertTrue(os.path.samefile(guard, ROOT / 'hooks' / install.RULE_HOOK))
+        self.assertEqual(TestCommands.of(self.local())['PreToolUse'], [command])
+        self.assertIn(f'/.claude/hooks/{install.RULE_HOOK}', self.block())
+        self.assertEqual(self.status(), '')
+        self.ok('remove', '--project', str(self.repo), '--claude-md')
+        self.assertFalse(guard.is_symlink())
+        self.assertFalse((self.repo / '.claude' / 'settings.local.json').exists())
+        self.ok('install', '--project', str(self.repo), '--claude-md')
+        (self.repo / 'CLAUDE.local.md').unlink()
+        (self.repo / 'CLAUDE.local.md').write_text('the user\'s own')
+        out = self.ok('install', '--project', str(self.repo), '--claude-md', '--workflow', '--skip-clashes')
+        self.assertIn(f'{guard} belongs to the skipped CLAUDE.local.md, skipped', out)
+        self.assertFalse(guard.is_symlink(), 'as a skipped skill\'s hook, the guard of a rule the project does not take goes')
+        self.assertNotIn('hooks', self.local())
 
     def test_claude_md_keeps_agentrc_dir_while_it_stays(self):
         self.ok('install', '--project', str(self.repo), '--claude-md', '--workflow')

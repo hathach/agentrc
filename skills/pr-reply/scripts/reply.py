@@ -9,7 +9,10 @@
 
 FILE: {"replies": [{"commentId": <int>, "body": "<text>", "digest": "<fnv1a>",
 "secondAnswer": <bool>}, ...]}, digest being the caller's FNV-1a (32-bit, over code points, 8 hex) of the body,
-which the body must match before anything is posted. Each commentId names one
+which the body must match before anything is posted. A body that carries
+AI-agent attribution or a session link in its footer (lib/attribution.py) is
+neither posted nor put on a reply by --edit: its receipt's error names the
+line. Each commentId names one
 of three things on the PR: a review comment (an inline thread), an issue comment,
 or a review whose body carries the finding (a bot's summary, or a point GitHub
 would not anchor inline). A review reply goes to the thread's first comment, where
@@ -122,6 +125,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import comment_digest  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
+import attribution  # noqa: E402
 import gh_repo  # noqa: E402
 from gh_reads import reads_as_sent  # noqa: E402
 from seal import RATE_LIMITED, emit, fnv1a, sealed  # noqa: E402
@@ -500,6 +504,9 @@ def edit(poster, item):
     if item['digest'] != rc['digest']:
         rc['error'] = 'edit body does not match its digest'
         return rc
+    if why := attribution.refusal('body', item['body']):
+        rc['error'] = why
+        return rc
     try:
         original, text, why = read_again(poster, item, rc, item['body'])
         if why:
@@ -525,6 +532,9 @@ def handle(poster, item):
     rc = receipt(item['commentId'], None, fnv1a(item['body']))
     if item['digest'] != rc['digest']:
         rc['error'] = 'manifest body does not match its digest'
+        return rc
+    if why := attribution.refusal('body', item['body']):
+        rc['error'] = why
         return rc
     try:
         kind, original = poster.kind_of(item['commentId'])
@@ -569,6 +579,11 @@ def handle(poster, item):
     return rc
 
 
+def refused(item, error):
+    """Whether error is item's attribution refusal, made before any call: the line it quotes can name a rate limit."""
+    return isinstance(item.get('body'), str) and error == attribution.refusal('body', item['body'])
+
+
 def settle_all(items, settle, untried):
     """settle(item) for each item until one meets a GitHub rate limit; every later item gets untried(item), no call made."""
     receipts, limited = [], False
@@ -578,7 +593,7 @@ def settle_all(items, settle, untried):
             rc['error'] = 'not tried: GitHub refused an earlier call in this batch for a rate limit'
         else:
             rc = settle(item)
-            limited = bool(RATE_LIMITED.search(rc['error'] or ''))
+            limited = bool(RATE_LIMITED.search(rc['error'] or '')) and not refused(item, rc['error'])
         receipts.append(rc)
     return receipts
 
