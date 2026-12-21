@@ -308,10 +308,11 @@ recipe does not settle, go to step 7 with their error or `why`.
 7. Report the verdict and its reasons, the review rules (`review.source`, or "generic dimensions"), the counts,
    coverage lost, the CI and
    HIL rows, the receipts, under `approve-ci` the held runs approved, failed with their reasons, no longer held (never
-   counted as approved), withheld with their reasons, and uncertain, read from the approval's receipts (the last
-   `approve` record whose `head` is the reviewed head, its `refused`, and the outcomes from it up to the next `approve`
-   record or the end; with no record for that head, that head's inspection result if there is one, else that approval
-   was not inspected for it) and that error,
+   counted as approved), withheld with their reasons, and uncertain, read from the approval's receipts (a handed-in
+   `held: []` or `{"error"}` is this launch's result, and any `approve` record for the reviewed head is then an earlier
+   launch's, its outcomes reported apart as earlier ones, never as this launch's; otherwise the last `approve` record
+   whose `head` is the reviewed head, its `refused`, and the outcomes from it up to the next `approve` record or the
+   end; with neither, that approval was not inspected for it) and that error,
    a run of the reviewed head (one its inspection holds) whose last `send` line has no outcome after it other than
    `uncertain` or `withheld` being uncertain, whatever a later error or refusal says, `post.py`'s `firstLineUnchecked`
    and `resolved` (each thread it resolved, deferred, held or found resolved),
