@@ -6644,16 +6644,17 @@ test('any failed attempt keeps the offered body: no receipt proves nothing lande
 
 // reply.py's own refusal text for a body carrying attribution, made before any call.
 const attributionRefusal = (text) => {
-  const done = spawnSync('python3', ['-X', 'utf8', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); from attribution import refusal; print(refusal("body", sys.stdin.read()))',
+  const done = spawnSync('python3', ['-X', 'utf8', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); from attribution import refusal; sys.stdout.write(refusal("body", sys.stdin.read()))',
     fileURLToPath(new URL('../lib', import.meta.url))], { input: text, encoding: 'utf8' })
   assert.equal(done.status, 0, done.stderr)
-  return done.stdout.replace(/\n$/, '')
+  return done.stdout
 }
 
 test('a body reply.py refused for attribution before any call is handed to the caller, never a rate limit or offered again', async () => {
   const signed = 'not so\n\nGenerated with Claude Code after a rate limit'
   const error = attributionRefusal(signed)
   assert.match(error, /rate limit/, 'the refusal quotes the line naming a rate limit')
+  assert.equal(attributionRefusal(signed.replace(/\n/g, '\r\n')), error, 'a CRLF body is refused in the same words')
   const refused = { kind: null, replyId: null, sent: false, posted: false, verified: false, resolved: null, error }
   let cycle = 0
   const { result, calls, logs } = await run({
