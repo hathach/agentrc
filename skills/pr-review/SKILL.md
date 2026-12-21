@@ -20,6 +20,7 @@ python3 "$S/prepare.py" --check --pr N --expected-head SHA       # review worktr
 python3 "$S/prepare.py" --release --pr N --token T                # any worktree: unlock that run's review tree
 python3 "$S/ci_approval.py" inspect --pr N --expected-head SHA [--source OWNER/REPO@REF]...  # checkout top level, approve-ci: the head's held Actions runs and what approving them rests on
 python3 "$S/ci_approval.py" approve --pr N --expected-head SHA --assessment FILE --grant FILE [--withhold WHY]  # checkout top level, approve-ci: approve them, each checked again first, or withhold them; receipts appended
+python3 "$S/ci_approval.py" report --pr N --expected-head SHA [--step-result FILE]  # any worktree, approve-ci: the approval's result read from the receipts; FILE: the step's own {"error"} or held: [] line
 python3 "$S/threads.py" --pr N --out FILE                         # every comment and thread, bodies in FILE
 python3 "$S/ledger.py" show --pr N [--finding ID | --draft | --pending | --threads FILE [--head SHA [--view]]]  # standing findings, unpublished answers; --draft: the saved review; --pending: the newest one not yet submitted or confirmed, which plain show never lists; --head: replies on our threads still to judge; --view: that answer as the workflow reads it, bound to repo, PR and head
 python3 "$S/ledger.py" show --pr N --fixable --threads FILE --head SHA  # what an auto-fix repair may take from the review submitted on SHA, each with its claimDigest
@@ -115,9 +116,9 @@ took effect (a new attempt, or the held one no longer waiting); otherwise that r
 A `withhold` verdict, `--withhold` or a refusal approves nothing; every outcome and refusal, with its reason, is
 appended to the receipts, `agentrc/pr-review/<OWNER>__<REPO>/<N>/ci-approval.jsonl` under the checkout's git common
 directory, which `approve` prints as `receipts`. Only an `{"error"}`, from `inspect` or from an `approve` with no valid
-grant or assessment of this PR and head to record, or with an unreadable receipts line, adds none and sends nothing: the
-launcher reports it verbatim as why each run is withheld that no earlier receipt shows approved, no longer held or
-uncertain (§4 step 7). An approval is never a HIL row or green CI: the run reads CI as it stands after it (§4 step 1).
+grant or assessment of this PR and head to record, or with an unreadable receipts line, adds none and sends nothing:
+the launcher keeps that line in a file for `ci_approval.py report --step-result`, which gives it as why each run is
+withheld (§4 step 7). An approval is never a HIL row or green CI: the run reads CI as it stands after it (§4 step 1).
 
 ## 2. Read the choices
 
@@ -167,8 +168,9 @@ say instead, and never substitute, drop or default a choice the words made.
 Before launching, report once, without waiting: the PR, the mode, the
 publishing choice, the boards with the warning that they build the
 contributor's code on this machine and flash it on them, the tooling summary,
-under `approve-ci` the held runs approved, failed with their reasons, no longer held (never counted as approved),
-withheld with their reasons, and uncertain (§1),
+under `approve-ci` what `ci_approval.py report` prints, with `--step-result` when the step ended in an `{"error"}` or
+`held: []`: its `result`, `refused` or `error`, the runs approved, failed with their reasons, no longer held (never
+counted as approved), withheld with their reasons, and uncertain, and any `earlier` launch's outcomes apart (§1),
 and, when no boards were chosen and the selector names some, those candidates
 with their reasons and the words that would launch with them, `full` included,
 since the same head otherwise gets only a discussion run. Under `auto-fix`, also
@@ -307,14 +309,12 @@ recipe does not settle, go to step 7 with their error or `why`.
       1 to 4 then run on the recheck's head, its hardware rows from runs on that head.
 7. Report the verdict and its reasons, the review rules (`review.source`, or "generic dimensions"), the counts,
    coverage lost, the CI and
-   HIL rows, the receipts, under `approve-ci` the held runs approved, failed with their reasons, no longer held (never
-   counted as approved), withheld with their reasons, and uncertain, read from the approval's receipts (a handed-in
-   `held: []` or `{"error"}` is this launch's result, and any `approve` record for the reviewed head is then an earlier
-   launch's, its outcomes reported apart as earlier ones, never as this launch's; otherwise the last `approve` record
-   whose `head` is the reviewed head, its `refused`, and the outcomes from it up to the next `approve` record or the
-   end; with neither, that approval was not inspected for it) and that error,
-   a run of the reviewed head (one its inspection holds) whose last `send` line has no outcome after it other than
-   `uncertain` or `withheld` being uncertain, whatever a later error or refusal says, `post.py`'s `firstLineUnchecked`
+   HIL rows, the receipts, under `approve-ci` what `ci_approval.py report --pr N --expected-head <reviewed head>`
+   prints, with `--step-result` a file holding the handed-in `held: []` or `{"error"}` when there is one: its
+   `result` (`not-inspected`: that approval was not inspected for the head), `refused` or `error`, the runs approved,
+   failed with their reasons, no longer held (never counted as approved), withheld with their reasons, and uncertain,
+   and its `earlier` launches' outcomes apart, never as this launch's; its own `{"error"}` is reported verbatim with
+   the approval's result pending, `post.py`'s `firstLineUnchecked`
    and `resolved` (each thread it resolved, deferred, held or found resolved),
    and the result's `heldThreads` and `suppressedNits`, the new nits not raised (on a recheck, or past the nit cap);
    never the draft's text. A recheck also reports its scope base.

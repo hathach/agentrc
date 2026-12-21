@@ -3,8 +3,9 @@
 
   ci_approval.py inspect --pr N --expected-head SHA [--source OWNER/REPO@REF]... [--repo OWNER/NAME]
   ci_approval.py approve --pr N --expected-head SHA --assessment FILE --grant FILE [--withhold WHY] [--repo OWNER/NAME]
+  ci_approval.py report --pr N --expected-head SHA [--step-result FILE] [--repo OWNER/NAME]
 
-Both run from a checkout of the repository once prepare.py pinned SHA, whose facts file they read.
+inspect and approve run from a checkout of the repository once prepare.py pinned SHA, whose facts file they read.
 
 inspect reads the head's held runs (lib/check_runs.py's gated_runs); with none it prints `held: []`, status `none`, and
 writes nothing. It refuses a PR not open on SHA, one not from a fork, a changed path under .github/ (in any case), and a
@@ -52,10 +53,20 @@ that died in it), which is only read again, whatever a later approve withheld. A
 inspection and assessment.
 
 The receipts, ci-approval.jsonl beside the inspection, are appended, never rewritten: each approve's grant, assessment
-and refusal, then each run's send intent, stored before its POST, and its outcome, a settled run's included. stdout
-ends with one JSON line; exit 0 when inspect read or approve left every run approved, 1 when approve left any otherwise
-or refused, 2 with {"error"} when it recorded and sent nothing: inspect's refusals, and approve's without a valid grant
-or an assessment of this PR and head, or with an unreadable receipts line.
+and refusal, then each run's send intent, stored before its POST, and its outcome, a settled run's included.
+
+report reads the receipts and the inspection, never GitHub, for the approval's result on SHA (`runs`, each {id, attempt,
+name when the inspection holds it, outcome, sent when recorded, why}). --step-result is the step's own JSON line, kept
+in FILE, when it ended in an {"error"} or `held: []` (`result` error or none): that is this launch's result, and every
+approve record for SHA an earlier launch's, listed apart in `earlier` with its outcomes; under an error each run the
+inspection or those records hold is withheld for it, but one an earlier approve left approved, no longer held or
+unsettled. Without it, `result` approve is the last approve record for SHA, with its `refused` and the outcomes up to
+the next approve record; with no such record, `result` is not-inspected. A run whose last send has no outcome after it
+but uncertain or withheld reads uncertain in `runs` whatever else this launch says, `held: []` included.
+
+stdout ends with one JSON line; exit 0 when inspect read, approve left every run approved or report read, 1 when
+approve left any otherwise or refused, 2 with {"error"} when it recorded and sent nothing: inspect's refusals,
+approve's without a valid grant or an assessment of this PR and head, and an unreadable receipts line or step result.
 """
 
 import json
@@ -395,22 +406,36 @@ def append(path, record):
     fsync_dir(path.parent)
 
 
-def last_states(path):
-    """{(run id, attempt): its last send intent (`sent`) or outcome but `withheld`, which sent nothing and so leaves
-    an earlier send unsettled as it was}."""
-    states = {}
+def receipt_records(path):
+    """The receipts' records in order, none when the file does not exist yet."""
     try:
         lines = path.read_text(encoding='utf-8').splitlines()
     except FileNotFoundError:
-        return states
+        return []
+    records = []
     for n, line in enumerate(lines, 1):
         try:
             r = json.loads(line)
         except ValueError:
+            r = None
+        if not isinstance(r, dict):
             raise Unusable(f'receipts {path} line {n} unreadable: settle it by hand')
+        records.append(r)
+    return records
+
+
+def states_of(records):
+    """{(run id, attempt): its last send intent (`sent`) or outcome but `withheld`, which sent nothing and so leaves
+    an earlier send unsettled as it was}."""
+    states = {}
+    for r in records:
         if r.get('kind') == 'send' or r.get('kind') == 'outcome' and r['outcome'] != 'withheld':
             states[(r['run'], r['attempt'])] = 'sent' if r['kind'] == 'send' else r['outcome']
     return states
+
+
+def last_states(path):
+    return states_of(receipt_records(path))
 
 
 def run_now(repo, row, head, later=False):
@@ -557,9 +582,84 @@ def approve(a, repo):
             'receipts': receipts.as_posix(), **({'refused': refused} if refused else {})}
 
 
+def approves_of(records, head):
+    """[(each approve record for head, the send and outcome records it appended)]: an approve appends its runs' records
+    under its lock, after its own."""
+    groups = []
+    for r in records:
+        if r.get('kind') == 'approve':
+            groups.append((r, []))
+        elif groups:
+            groups[-1][1].append(r)
+    return [g for g in groups if g[0].get('head') == head]
+
+
+def run_report(key, names, outcome, why=None, sent=None):
+    return {'id': key[0], 'attempt': key[1], **({'name': names[key]} if names.get(key) else {}), 'outcome': outcome,
+            **({'sent': sent} if sent is not None else {}), **({'why': why} if why else {})}
+
+
+def outcomes_of(records):
+    """{(run id, attempt): (outcome, why, sent)} of one approve's records, a send with no outcome after it uncertain."""
+    got = {}
+    for r in records:
+        key = (r.get('run'), r.get('attempt'))
+        if r.get('kind') == 'send':
+            got[key] = ('uncertain', 'its POST was sent and no outcome was recorded after it', True)
+        elif r.get('kind') == 'outcome':
+            got[key] = (r['outcome'], r.get('why'), r.get('sent'))
+    return got
+
+
+def step_result(path, head):
+    got = read_json(path, 'step result')
+    if isinstance(got, dict) and isinstance(got.get('error'), str) and got['error'].strip():
+        return got
+    if isinstance(got, dict) and got.get('held') == [] and got.get('status') == 'none' and got.get('head') == head:
+        return got
+    raise Unusable(f'the step result {path} is neither an {{"error"}} nor `held: []` for {head}: {json.dumps(got)[:200]}')
+
+
+def report(a, repo):
+    head = a.expected_head
+    ended = step_result(a.step_result, head) if a.step_result else None
+    receipts = receipts_path(repo, a.pr)
+    ours = approves_of(receipt_records(receipts), head)
+    path = inspection_path(repo, a.pr, head)
+    insp = read_json(path, 'inspection') if path.exists() else {}
+    names = {(r.get('id'), r.get('attempt')): r.get('name') for r in insp.get('runs', [])}
+    states = states_of(r for _, rs in ours for r in rs)
+    out = {'status': 'reported', 'repo': repo, 'pr': a.pr, 'head': head,
+           'receipts': receipts.as_posix() if receipts.exists() else None}
+    earlier, runs = [], {}
+    if ended is not None:
+        earlier = [{'at': ap.get('at'), 'inspection': ap.get('inspection'), **({'refused': ap['refused']} if ap.get('refused') else {}),
+                    'runs': [run_report(k, names, *v) for k, v in outcomes_of(rs).items()]} for ap, rs in ours]
+    if ended is None and ours:
+        approve_record, records = ours[-1]
+        out.update(result='approve', **({'refused': approve_record['refused']} if approve_record.get('refused') else {}))
+        runs = outcomes_of(records)
+    elif ended is None:
+        out['result'] = 'not-inspected'
+    elif 'error' in ended:
+        out.update(result='error', error=ended['error'])
+        for key in [*names, *(k for _, rs in ours for k in outcomes_of(rs))]:
+            state = states.get(key)
+            runs[key] = ((state, 'settled by an earlier approve', None) if state in SETTLED else
+                         ('uncertain', f"an earlier POST was sent and never settled: not sent again; withheld: {ended['error']}", None)
+                         if state in UNSETTLED else ('withheld', ended['error'], False))
+    else:
+        out['result'] = 'none'
+    for key, state in states.items():
+        if state in UNSETTLED and runs.get(key, ('',))[0] != 'uncertain':
+            was = runs.get(key)
+            runs[key] = ('uncertain', 'an earlier POST was sent and never settled' + (f'; the receipts read {was[0]}: {was[1]}' if was else ''), None)
+    return {**out, 'runs': [run_report(k, names, *v) for k, v in runs.items()], 'earlier': earlier}
+
+
 def collect(argv):
     p = Parser(prog='ci_approval.py')
-    p.add_argument('command', choices=('inspect', 'approve'))
+    p.add_argument('command', choices=('inspect', 'approve', 'report'))
     p.add_argument('--pr', type=int, required=True)
     p.add_argument('--repo')
     p.add_argument('--expected-head', required=True)
@@ -567,11 +667,16 @@ def collect(argv):
     p.add_argument('--assessment')
     p.add_argument('--grant')
     p.add_argument('--withhold')
+    p.add_argument('--step-result')
     a = p.parse_args(argv)
     if not FULL_SHA.match(a.expected_head):
         raise Unusable(f'--expected-head must be a full SHA, not {a.expected_head!r}')
-    if a.command == 'inspect' and (a.assessment or a.grant or a.withhold is not None):
+    if a.command != 'approve' and (a.assessment or a.grant or a.withhold is not None):
         raise Unusable('--assessment, --grant and --withhold are for approve')
+    if a.step_result is not None and a.command != 'report':
+        raise Unusable('--step-result is for report')
+    if a.command == 'report' and a.source:
+        raise Unusable('--source is for inspect')
     if a.command == 'approve':
         if a.source:
             raise Unusable('--source is for inspect: the assessment names the sources it relied on')
@@ -580,7 +685,7 @@ def collect(argv):
         if a.withhold is not None and not a.withhold.strip():
             raise Unusable('--withhold needs the reason')
     repo = repo_of(a.repo)
-    return inspect(a, repo) if a.command == 'inspect' else approve(a, repo)
+    return {'inspect': inspect, 'approve': approve, 'report': report}[a.command](a, repo)
 
 
 def main(argv):
@@ -590,7 +695,7 @@ def main(argv):
         print(json.dumps({'error': str(e)}))
         return 2
     print(json.dumps(out))
-    return 0 if out['status'] in ('none', 'held', 'approved') else 1
+    return 0 if out['status'] in ('none', 'held', 'approved', 'reported') else 1
 
 
 if __name__ == '__main__':

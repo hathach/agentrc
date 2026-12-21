@@ -4552,6 +4552,16 @@ class CiApproval(Case):
     def outcomes(self, got):
         return [(r['id'], r['outcome'], r['sent']) for r in got['runs']]
 
+    def report(self, step=None):
+        extra = []
+        if step is not None:
+            (self.tmp / 'step.json').write_text(json.dumps(step))
+            extra = ['--step-result', str(self.tmp / 'step.json')]
+        return self.ci('report', '--expected-head', self.head, *extra)
+
+    def reported(self, runs):
+        return [(r['id'], r['outcome']) for r in runs]
+
     def assertRefused(self, got, want, runs):
         """`runs`: the ids of the inspection's held runs, each of which the refusal withholds in stdout and the receipts."""
         self.assertEqual(got['status'], 'incomplete')
@@ -5061,6 +5071,65 @@ class CiApproval(Case):
         grant = json.loads(paths[1].read_text())
         for r in (records[0], records[5]):
             self.assertEqual((r['grant'], r['assessment']['verdict'], r['inspection']), (grant, 'safe', insp['digest']))
+
+
+    def test_report_reads_the_last_approve_of_the_head_and_its_refusal(self):
+        self.assertEqual((self.report()['result'], self.report()['runs'], self.report()['receipts']), ('not-inspected', [], None))
+        paths = self.inputs(self.inspect())
+        self.gh.approve_fails = {A: 'refused'}
+        self.approve(paths)
+        got = self.report()
+        self.assertEqual((got['result'], got['earlier']), ('approve', []))
+        self.assertEqual([(r['id'], r['name'], r['outcome'], r['sent']) for r in got['runs']],
+                         [(A, 'build', 'failed', True), (B, 'pre-commit', 'approved', True)], 'a partial batch reads as it ended')
+        self.assertIn('HTTP 403', got['runs'][0]['why'])
+        refused = self.approve(paths, '--withhold', 'boards conflict with approve-ci')
+        got = self.report()
+        self.assertEqual((got['result'], got['refused']), ('approve', refused['refused']))
+        self.assertEqual(self.reported(got['runs']), [(A, 'withheld'), (B, 'approved')], 'only the last approve of the head')
+        with contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(ci_approval, 'collect', return_value={'status': 'reported'}):
+            self.assertEqual(ci_approval.main([]), 0)
+
+    def test_report_of_a_handed_in_held_none_or_error_lists_earlier_approves_apart(self):
+        insp = self.inspect()
+        self.approve(self.inputs(insp))
+        got = self.report({'status': 'none', 'repo': REPO, 'pr': PR, 'head': self.head, 'held': []})
+        self.assertEqual((got['result'], got['runs']), ('none', []), 'an earlier approve is not this launch\'s')
+        self.assertEqual([(e['inspection'], self.reported(e['runs'])) for e in got['earlier']],
+                         [(insp['digest'], [(A, 'approved'), (B, 'approved')])])
+        error = 'the PR head moved to ' + 'f' * 40
+        got = self.report({'error': error})
+        self.assertEqual((got['result'], got['error'], self.reported(got['runs'])), ('error', error, [(A, 'approved'), (B, 'approved')]))
+        self.assertEqual(len(got['earlier']), 1)
+        for bad in ({'status': 'held', 'held': [{'id': A}]}, {'status': 'none', 'head': 'f' * 40, 'held': []}, {'error': ' '}):
+            with self.subTest(bad), self.assertRaisesRegex(facts.Unusable, 'neither an {"error"} nor `held: \\[\\]`'):
+                self.report(bad)
+
+    def test_report_reads_an_unsettled_send_as_uncertain_whatever_follows(self):
+        paths = self.inputs(self.inspect())
+        self.gh.approve_fails = {A: 'lost'}
+
+        def crash(rid):
+            raise KeyboardInterrupt
+        self.gh.on_approve = crash
+        with self.assertRaises(KeyboardInterrupt):
+            self.approve(paths)
+        got = self.report()
+        self.assertEqual([(r['id'], r['outcome'], r['sent']) for r in got['runs']], [(A, 'uncertain', True)],
+                         'a batch cut after its first POST: the send, no outcome')
+        error = 'gh: Bad Gateway (HTTP 502)'
+        got = self.report({'error': error})
+        self.assertEqual(self.reported(got['runs']), [(A, 'uncertain'), (B, 'withheld')])
+        self.assertEqual(got['runs'][1]['why'], error)
+        self.assertEqual(self.report({'status': 'none', 'repo': REPO, 'pr': PR, 'head': self.head, 'held': []})['runs'][0]['outcome'],
+                         'uncertain', 'held: [] settles no earlier send')
+        self.gh.on_approve, self.gh.approve_fails = None, {}
+        receipts = Path(self.approve(paths, '--withhold', 'boards conflict with approve-ci')['receipts'])
+        ci_approval.append(receipts, {'kind': 'outcome', 'run': A, 'attempt': 1, 'outcome': 'withheld', 'sent': False, 'why': 'x'})
+        got = self.report()
+        self.assertEqual(self.reported(got['runs']), [(A, 'uncertain'), (B, 'withheld')])
+        self.assertRegex(got['runs'][0]['why'], 'never settled; the receipts read withheld: x')
 
 
 if __name__ == '__main__':
