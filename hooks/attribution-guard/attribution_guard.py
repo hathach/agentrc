@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Claude Code PreToolUse hook on Bash: deny (exit 2) a `git commit` message from -m or -F, or a `gh pr|issue` body from
--b or -F, whose footer carries AI-agent attribution (lib/attribution.py). Any text it cannot read as a literal, and any
-shell construct it does not model, is allowed (exit 0); a check that fails lets the call through too (exit 1).
+"""Claude Code PreToolUse hook on Bash: deny (exit 2) a `git commit` message from -m or -F, or a trailer from --trailer,
+or a `gh pr|issue` body from -b or -F, whose footer carries AI-agent attribution (lib/attribution.py). Any text it
+cannot read as a literal, and any shell construct it does not model, is allowed (exit 0); a check that fails lets the
+call through too (exit 1).
 """
 import os
 import sys
 
 if __name__ == '__main__':
     RAW = sys.stdin.buffer.read()
-    # every Bash call reaches this hook: leave before importing even json unless the command can publish text; a
-    # backslash-newline (JSON-escaped) may split any of its words
-    if not (b'commit' in RAW or b'\\\\\\n' in RAW or
-            (b'gh' in RAW and any(v in RAW for v in (b'create', b'edit', b'comment', b'review')))):
+    # every Bash call reaches this hook: leave before importing even json unless the command can publish text; quotes,
+    # a backslash and a backslash-newline (each JSON-escaped) may split any of its words
+    PROBE = RAW.replace(b'\\\\\\n', b'').translate(None, b'\'"\\')
+    if not (b'commit' in PROBE or
+            (b'gh' in PROBE and any(v in PROBE for v in (b'create', b'edit', b'comment', b'review')))):
         sys.exit(0)
     import json
 
@@ -30,14 +32,14 @@ QUOTED_OP = re.compile(r'''(['"])[;&|()<>\n]+\1|\\[;&|()<>]''')
 CAT = re.compile(r'\$\(\s*cat\s*<<\s*(@@heredoc\d+@@)\s*\)')
 ASSIGNMENT = re.compile(r'[A-Za-z_]\w*=')
 STDIN = {'<', '<<', '<<<', '<&', '<>'}
-IO_NUMBER = re.compile(r'@@fd(\d+)@@')  # a descriptor number written against its `<`, which shlex splits off
+IO_NUMBER = re.compile(r'@@fd(\d+)@@')  # a descriptor number written against its `<` or `>`, which shlex splits off
 # a command led by one of these runs, or not, as the shell decides
 CONSTRUCTS = {'{', '}', 'function', 'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done', 'case',
               'esac', 'select', '[[', '!', 'eval', 'exec'}
 GIT_VALUED = {'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env'}
 COMMIT_SHORT = re.compile(r'-[apsneiovqz]*([mFcCt])(.*)', re.S)  # a valued short option after the boolean ones
 COMMIT_LONG = {'--message': 'm', '--file': 'F', '--template': '', '--reuse-message': '', '--reedit-message': '',
-               '--fixup': '', '--squash': '', '--author': '', '--date': '', '--cleanup': '', '--trailer': '',
+               '--fixup': '', '--squash': '', '--author': '', '--date': '', '--cleanup': '', '--trailer': 'T',
                '--pathspec-from-file': ''}
 GH_BODY = {'-b': 'm', '--body': 'm', '-F': 'f', '--body-file': 'f'}
 GH_FLAGS = {'--draft', '--fill', '--fill-first', '--fill-verbose', '--web', '--dry-run', '--no-maintainer-edit',
@@ -45,6 +47,7 @@ GH_FLAGS = {'--draft', '--fill', '--fill-first', '--fill-verbose', '--web', '--d
             '-d', '-e', '-f', '-w'}
 GH_REVIEW_FLAGS = GH_FLAGS | {'-a', '-c', '-r'}  # gh pr create takes a value after -a and -r
 HELP = {'-h', '--help'}  # as an option, not another option's value: git and gh print usage and publish nothing
+ENV_VALUED = {'-u', '--unset'}
 GH = {'pr': {'create', 'edit', 'comment', 'review'}, 'issue': {'create', 'edit', 'comment'}}
 FILE_MAX = 1 << 20  # bytes
 
@@ -113,7 +116,7 @@ def tokens(command):
     text = joined(command)
     if QUOTED_OP.search(text):
         raise ValueError('a quoted operator')
-    text = re.sub(r'(?<!\S)(\d+)(?=<)', r'@@fd\1@@', text)
+    text = re.sub(r'(?<!\S)(\d+)(?=[<>])', r'@@fd\1@@', text)
     lex = shlex.shlex(text, posix=True, punctuation_chars=''.join(OPS))
     lex.whitespace, lex.whitespace_split, lex.commenters = ' \t', True, ''
     toks = (t if IO_NUMBER.fullmatch(t) else IO_NUMBER.sub(r'\1', t) for t in lex)  # a quoted one stays literal
@@ -141,6 +144,8 @@ def commands(toks, bodies):
                 if '<<' in t and t != '<<<' and not (t == '<<' and i + 1 < len(toks) and toks[i + 1] in bodies):
                     return None
                 fd = IO_NUMBER.fullmatch(toks[i - 1]) if words and words[-1] == i - 1 else None
+                if fd:
+                    words.pop()
                 if t in STDIN and not (fd and fd[1].strip('0')):  # the last stdin redirection is what the command reads
                     stdin = bodies[toks[i + 1]] if t == '<<' else None
                 i += 1
@@ -165,8 +170,8 @@ def git_globals(args):
 
 
 def commit_parts(args):
-    """[('m' message | 'f' file | 'h' help, raw value)] of git commit's arguments, each valued option's value consumed
-    with it; parsing stops at help."""
+    """[('m' message | 'f' file | 't' trailer | 'h' help, raw value)] of git commit's arguments, each valued option's
+    value consumed with it; parsing stops at help."""
     parts, i = [], 0
     while i < len(args) and args[i] != '--':
         if args[i] in HELP:
@@ -179,7 +184,7 @@ def commit_parts(args):
             if not (v or eq):
                 i += 1
                 v = args[i] if i < len(args) else None
-            if kind in ('m', 'F'):
+            if kind in ('m', 'F', 'T'):
                 parts.append((kind.lower(), v))
         i += 1
     return parts
@@ -210,6 +215,30 @@ def gh_parts(args, flags):
     return parts
 
 
+def unwrapped(words):
+    """words without the `command` and `env` wrappers leading them and their options; from an option it does not model
+    on, as given."""
+    while words and words[0] in ('command', 'env'):
+        n = 1
+        while n < len(words):
+            w = words[n]
+            if words[0] == 'env' and w in ENV_VALUED:
+                n += 2
+            elif words[0] == 'command' and w == '-p' or words[0] == 'env' and (
+                    w in ('-i', '-', '--ignore-environment') or w.startswith('--unset=') or ASSIGNMENT.match(w)):
+                n += 1
+            else:
+                break
+        words = words[n + (words[n:n + 1] == ['--']):]
+    return words
+
+
+def trailer(v):
+    """A --trailer value as git writes it into the footer: `token: value`, its `=` read as `:`."""
+    m = re.match(r'([^:=]*)[:=]?(.*)', v, re.S)
+    return f'{m[1].strip()}: {m[2].strip()}'
+
+
 def read(name, stdin, cwd, moved, elsewhere):
     """The text of a file option: stdin's here-document for `-`, else the file; None when it cannot be read, when the
     shell may have changed directory first or when another command of the line names the file (it may write it first)."""
@@ -238,7 +267,8 @@ def texts(command, cwd):
     line = commands(toks, bodies)
     if line is None:
         return []
-    line = [([toks[i] for i in w], set(w), stdin) for w, stdin in line]
+    line = [([os.path.basename(words[0]), *words[1:]], set(w), stdin) for w, stdin in line
+            if (words := unwrapped([toks[i] for i in w]))]
     moved = any(words[0] in ('cd', 'pushd', 'popd') or words[0] == 'git' and
                 any(x.startswith('-C') for x in words[1:1 + git_globals(words[1:])[0]]) for words, _, _ in line)
     out = []
@@ -266,6 +296,9 @@ def texts(command, cwd):
         elsewhere = {os.path.basename(t) for i, t in enumerate(toks) if i not in where}
         # git, like gh, takes the last file given
         out += [(what, read(v, stdin, cwd, moved, elsewhere), commit) for v in [v for kind, v in parts if kind == 'f'][-1:]]
+        trailers = [value(v, bodies) for kind, v in parts if kind == 't']
+        if trailers:  # git adds them to the footer whatever the message, so they are judged as a footer of their own
+            out.append((what, None if None in trailers else '\n'.join(map(trailer, trailers)), False))
     return out
 
 

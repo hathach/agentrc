@@ -67,7 +67,7 @@ def lines_of(text):
                 fence = None
             quoted = True
         elif m and not (m[1][0] == '`' and '`' in line[m.end():]):
-            fence, indent, quoted = m[1], item.end() if item else 0, True
+            fence, indent, quoted, quote = m[1], item.end() if item else 0, True, False  # a fence ends the quote
         elif line.lstrip().startswith('>') or (line.strip() and lines and lines[-1].strip() and quote
                                                and not HEADING.match(line)):
             quoted = quote = True   # a quote runs on through its paragraph: Markdown's lazy continuation

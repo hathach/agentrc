@@ -136,8 +136,34 @@ class AttributionGuard(unittest.TestCase):
                         f"git commit -m 'Refuse attribution' -m 'A trailer such as {T} is refused.' -m 'More.'",
                         f"git commit -m '{T}'",  # a title is no footer
                         'gh pr create --title t --body-file clean.md', 'git commit -F msg', f"git log --grep '{T}'",
-                        'git commit --amend --no-edit', f"git commit -m Fix --trailer '{T}'"):
+                        'git commit --amend --no-edit', "git commit -m Fix --trailer 'Reviewed-by: A <a@b.c>'"):
             self.allowed(command)
+
+    def test_a_trailer_is_judged_as_the_footer(self):
+        coauthor = 'Co-Authored-By: Claude <noreply@anthropic.com>'
+        for command in (f"git commit -m Fix --trailer '{T}'", f"git commit -F msg --trailer='{T}'",
+                        f"git commit --trail '{T}'",
+                        f"git commit -m 'Fix' -m '{T}' --trailer x", f'git commit -m Fix --trailer "$X" -m \'{T}\''):
+            self.denied(command)
+        self.denied(f"git commit -m Fix --trailer '{coauthor}'", coauthor)
+        self.denied("git commit -m Fix --trailer 'Co-authored-by=Claude <noreply@anthropic.com>'",
+                    'Co-authored-by: Claude <noreply@anthropic.com>')
+        self.allowed('git commit -m Fix --trailer "$T"')
+        self.allowed(f"git commit -m Fix --trailer '{T}' --help")
+
+    def test_a_wrapped_or_path_spelled_command_is_read(self):
+        for command in (f"env git commit -m Fix -m '{T}'", f"command git commit -m Fix -m '{T}'",
+                        f"/usr/bin/git commit -m Fix -m '{T}'", f"env -i -u HOME FOO=1 -- git commit -m Fix -m '{T}'",
+                        f"command -p env git commit -m Fix -m '{T}'"):
+            self.denied(command)
+        self.denied(f"command gh pr create -b 'Summary.\n\n{GENERATED}'", GENERATED)
+        self.allowed(f"command -v git commit -m Fix -m '{T}'")
+        self.allowed('env git -C sub commit -F msg')
+
+    def test_a_redirection_descriptor_is_no_word(self):
+        self.denied(f"git 2>/dev/null commit -m Fix -m '{GENERATED}'", GENERATED)
+        self.denied(f"git commit -m Fix -m 2>/dev/null '{GENERATED}'", GENERATED)
+        self.denied(f"git commit -m Fix -m \"x 2>y\" -m '{T}'")
 
     def test_text_it_cannot_read_is_allowed(self):
         for command in ('git commit -m "$MSG"', 'git commit -m "Fix x" -m "$T"', 'git commit -m "$(./message.sh)"',
@@ -229,6 +255,14 @@ class AsAHook(unittest.TestCase):
         done = self.run_hook(json.dumps({'tool_name': 'Bash', 'cwd': '/', 'tool_input': {'command': f"git com\\\nmit -m Fix -m '{GENERATED}'"}}))
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertIn(f'carries {GENERATED!r}', done.stderr)
+
+    def test_a_keyword_split_by_quotes_or_a_backslash_is_checked(self):
+        for command in (f"git comm\"it\" -m Fix -m '{GENERATED}'", f"git 'comm'it -m Fix -m '{GENERATED}'",
+                        f"git com\\mit -m Fix -m '{GENERATED}'", f"gh pr com'ment' 3 -b 'Summary.\n\n{GENERATED}'",
+                        f"gh pr cre\"ate\" -b 'Summary.\n\n{GENERATED}'"):
+            done = self.run_hook(json.dumps({'tool_name': 'Bash', 'cwd': '/', 'tool_input': {'command': command}}))
+            self.assertEqual(done.returncode, 2, command)
+            self.assertIn(f'carries {GENERATED!r}', done.stderr)
 
     def test_a_command_that_publishes_nothing_leaves_before_loading_the_checker(self):
         for command in ('ls -la', f"echo '{T}' | grep github", 'gh pr view 3'):
