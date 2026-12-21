@@ -61,8 +61,11 @@ in FILE, when it ended in an {"error"} or `held: []` (`result` error or none): t
 approve record for SHA an earlier launch's, listed apart in `earlier` with its outcomes; under an error each run the
 inspection or those records hold is withheld for it, but one an earlier approve left approved, no longer held or
 unsettled. Without it, `result` approve is the last approve record for SHA, with its `refused` and the outcomes up to
-the next approve record; with no such record, `result` is not-inspected. A run whose last send has no outcome after it
-but uncertain or withheld reads uncertain in `runs` whatever else this launch says, `held: []` included.
+the next approve record; with no such record, `result` is not-inspected. An approve that stopped before recording every
+run of the inspection it read, the one report reads, adds `coverage` incomplete and each run it never reached as
+not-processed (`sent` false) or, when an earlier approve settled it, as that; `coverage` unknown when the inspection
+report reads is not the one that approve read. A run whose last send has no outcome after it but uncertain or withheld
+reads uncertain in `runs` whatever else this launch says, `held: []` included.
 
 stdout ends with one JSON line; exit 0 when inspect read, approve left every run approved or report read, 1 when
 approve left any otherwise or refused, 2 with {"error"} when it recorded and sent nothing: inspect's refusals,
@@ -639,6 +642,15 @@ def report(a, repo):
         approve_record, records = ours[-1]
         out.update(result='approve', **({'refused': approve_record['refused']} if approve_record.get('refused') else {}))
         runs = outcomes_of(records)
+        if approve_record.get('inspection') is not None:
+            if approve_record['inspection'] != insp.get('digest'):
+                out['coverage'] = 'unknown'
+            elif any(key not in runs for key in names):
+                out['coverage'] = 'incomplete'
+                for key in names:
+                    state = states.get(key)
+                    runs.setdefault(key, (state, 'settled by an earlier approve', None) if state in SETTLED else
+                                    ('not-processed', 'the approve stopped before reaching it', False))
     elif ended is None:
         out['result'] = 'not-inspected'
     elif 'error' in ended:
