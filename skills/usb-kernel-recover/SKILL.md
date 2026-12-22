@@ -404,8 +404,7 @@ its busport with a readable serial, and the kernel log quiet of new enumeration 
 - **`authorized` on anything wedged** — same uninterruptible lock. Driver
   unbind/bind (`/sys/bus/usb/drivers/usb/{unbind,bind}`) does the same
   unconfigure/reconfigure via `usb_generic_driver_disconnect` (generic.c) but ALSO
-  takes the parent hub's lock (`need_parent_lock`), so it is strictly worse; it was
-  removed from `usb_recover.sh` for that reason.
+  takes the parent hub's lock (`need_parent_lock`), so it is strictly worse.
 - **`pci-rebind` for a wedged DEVICE.** It is the cure for a dead CONTROLLER (see
   above), not for a device-lock convoy. A usbfs URB that drops the device lock
   while it waits did not strand it (§3b), but a holder that keeps the

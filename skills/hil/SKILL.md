@@ -105,7 +105,7 @@ nothing in it through a link.
   (`role: cleanup-holder`) still holds its flock and never frees on its own:
   a taker refuses it as a recovery blocker and never waits on it, and the
   contract's Recovery ends it with that project's `hil_lock.py release
-  --token <token>`. `hil_lock.py hold --take-over` is gone.
+  --token <token>`.
 - The cleanup log, `<lock>.cleanup.jsonl` in the lock dir (0666, never
   removed), keeps one JSON line per event: `failed` (its `id`; `how`,
   `ended-failed` or `found-left`; the task's record, `detail`, the `receipts`

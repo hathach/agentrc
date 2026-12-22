@@ -124,10 +124,11 @@ RTT write, so reset, settle ~500 ms, then start. Read AND write validated on
 the ci rig's 8 native-probe boards (ST-Link + CMSIS-DAP, incl. RP2350),
 end-to-end through this script's backend on all 8 — per-board rows in
 boards.md. OpenOCD polls, and host-side loss is invisible
-to the target's overflow counter: at the default 100 ms interval a busy
+to the target's overflow counter: at OpenOCD's default 100 ms interval a busy
 stream loses most samples (measured 2066 of 5064 events/s delivered on
-stm32f407disco) — `rtt polling_interval 1` is mandatory for quantitative
-capture, not a tuning nicety. Prefer SEGGER tools where a J-Link exists.
+stm32f407disco). The script sets `rtt polling_interval 1`; an openocd you
+launch by hand for quantitative capture needs it too. Prefer SEGGER tools
+where a J-Link exists.
 
 ## Post-mortem: reading the ring without a live server
 
