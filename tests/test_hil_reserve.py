@@ -415,7 +415,7 @@ class Rosters(Fixture):
         self.assertEqual(r['locks'], ['mimxrt1064_evk', 'raspberry_pi_pico2', 'stm32f303disco', 'stm32h743eval'])
         self.assertEqual(r['identities']['e6633861a3978538'], {'raspberry_pi_pico2'})
         self.assertEqual(r['identities']['000725299165'], {'mimxrt1064_evk'})   # tinyuf2 flasher.uid
-        self.assertNotIn('820000000000000045b46338', r['identities'])   # dev_attached: the DUT's own host port
+        self.assertNotIn('\u0459', r['identities'])   # the registry's dev_attached: the DUT's own host port
         self.assertEqual(r['identities']['uart-1064'], {'mimxrt1064_evk'})
 
     def test_a_probe_shared_by_two_entries_maps_to_both_locks(self):
@@ -530,27 +530,21 @@ class Rosters(Fixture):
         roster.write_text(json.dumps({'boards': [{'name': 'its-repo-name', 'uid': 'X', 'probe': probe}]}))
         self.assertEqual(hr.load_rosters([str(roster)])['locks'], [entry['name']])
 
-    def test_attached_devices_are_no_identities_registry_or_roster_copy(self):
+    def test_attached_devices_are_no_identities(self):
         probe = next(p for p, e in hr.hil_boards.registry().items() if 'dev_attached' in e)
         roster = Path(self.td.name) / 'r.json'
-        roster.write_text(json.dumps({'boards': [{'name': 'x', 'uid': 'DUT-UID', 'probe': probe, 'tests': {
-            'dev_attached': [{'vid_pid': '1a86_7523', 'serial': '0'}]}}]}))
+        roster.write_text(json.dumps({'boards': [{'name': 'x', 'uid': 'DUT-UID', 'probe': probe}]}))
         ids = hr.load_rosters([str(roster)])['identities']
         self.assertEqual(set(ids), {'dut-uid', probe.lower()})
 
-    def test_each_rosters_legacy_copy_warns_naming_its_file(self):
+    def test_a_rosters_copy_of_the_registrys_dev_attached_refuses(self):
         probe, entry = next((p, e) for p, e in hr.hil_boards.registry().items() if 'dev_attached' in e)
-        a, b = Path(self.td.name) / 'a.json', Path(self.td.name) / 'b.json'
-        for roster in (a, b):
-            roster.write_text(json.dumps({'boards': [{'name': 'x', 'uid': 'DUT-UID', 'probe': probe,
-                                                      'tests': {'dev_attached': entry['dev_attached']}}]}))
-        hr.hil_boards._warned.clear()
-        err = io.StringIO()
-        with redirect_stderr(err):
-            hr.load_rosters([str(a), str(b)])
-        self.assertEqual(err.getvalue().splitlines(), [f'hil_boards: roster {r}: x: tests.dev_attached duplicates '
-                                                       f"agentrc's board registry ({entry['name']}); drop it from the roster"
-                                                       for r in (a, b)])
+        roster = Path(self.td.name) / 'r.json'
+        roster.write_text(json.dumps({'boards': [{'name': 'x', 'uid': 'DUT-UID', 'probe': probe,
+                                                  'tests': {'dev_attached': entry['dev_attached']}}]}))
+        with self.assertRaisesRegex(hr.Refused, f"roster {roster}: x: tests.dev_attached copies agentrc's board "
+                                                f"registry \\({entry['name']}\\) dev_attached"):
+            hr.load_rosters([str(roster)])
 
     def test_a_roster_carrying_a_registered_boards_flasher_refuses(self):
         probe, entry = next(iter(hr.hil_boards.registry().items()))
@@ -655,10 +649,10 @@ class Check(Fixture):
         self.assertEqual((rc, 'no device at 3-1.9' in out), (1, True), out)
 
     def test_an_attached_devices_serial_covers_no_host_node(self):
-        self.dev('3-1.4', serial='820000000000000045B46338')   # the pico2 roster's dev_attached serial
+        self.dev('3-1.4', serial='\u0409')   # the pico2 registry dev_attached serial
         rc, out = main('check', '3-1.1', *self.rosters())
         self.assertEqual(rc, 1)
-        self.assertIn('3-1.4: serial 820000000000000045B46338 matches no roster identity', out)
+        self.assertIn('3-1.4: serial \u0409 matches no roster identity', out)
 
     def test_an_unknown_sibling_refuses_naming_it(self):
         self.dev('3-1.4', serial='stranger')

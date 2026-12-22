@@ -335,12 +335,11 @@ or a rig one project owns) keeps a flasher of its own. A reader that needs only 
 that needs a lock name takes `lock_name(entry)`, or `hil_boards.py lock FILE BOARD`, which prints the registry name, or
 a bench board's roster name. A board joins the farm, or its wiring changes (a replaced thumb drive included), by an
 agentrc commit to `boards.json`, then the project's agentrc pin. The
-resolved entry carries the registry's `dev_attached` at its top level; a roster that still
-keeps its own copy (tinyusb's `tests.dev_attached`, Arduino's `arduino.dev_attached`) keeps
-it for the consumers that read it, with a warning on stderr naming whether it matches,
-until each project reads the registry's. The resolved entry carries the registry's `debug` the same way; a
+resolved entry carries the registry's `dev_attached` at its top level; a roster entry that keeps its own copy (top-level,
+`tests.dev_attached` or `arduino.dev_attached`) is refused, naming the board and the field: the registry owns it, so
+drop the copy. The resolved entry carries the registry's `debug` the same way; a
 roster's own `debug` for that board that differs from it (`note` aside) is refused as drift, and an equal one is
-accepted with that warning until the roster drops it. Without a registry `debug` (an Espressif USB-Serial/JTAG
+accepted with a warning on stderr until the roster drops it. Without a registry `debug` (an Espressif USB-Serial/JTAG
 route, say) the roster's stands.
 
 ## Flashers

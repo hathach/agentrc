@@ -2,7 +2,7 @@
 board's flasher by probe serial. The shipped registry validates, a probe matches exactly, and
 a registered board's own flasher, an unknown probe, an entry with neither, or a bench board
 claiming a registered probe are refused. Its `dev_attached` reaches the resolved entry's top
-level; a roster's own copy is compared and warned about, never refused, during the migration.
+level; a roster's own copy of it is refused.
 Its `debug` route does too; a roster's own that differs is refused as drift, an equal one warned about.
 Every shipped `flasher_recover` records its hardware demonstration in its `note`."""
 import contextlib
@@ -291,52 +291,22 @@ class DevAttached(Base):
         self.assertEqual(hb.registry(self.path)['E663']['dev_attached'][0], UDISK)
         self.assertNotIn('dev_attached', self.resolve({'name': 'k', 'uid': 'K', 'probe': '000621000000'})[0])
 
-    def test_an_equal_legacy_copy_stays_nested_with_a_warning(self):
+    def test_a_copy_at_any_path_is_refused_naming_board_and_field(self):
         tinyusb = [{**UDISK, 'vid_pid': 'ABCD_1234'}, {'vid_pid': '1a86_7523', 'serial': '0'}]
-        arduino = [{'vid_pid': 'abcd:1234', 'serial': '\u0409'}, {'vid_pid': '1a86:7523', 'serial': '0'}]
-        entry = {'name': 'p', 'uid': 'P', 'probe': 'E663', 'tests': {'dev_attached': tinyusb},
-                 'arduino': {'dev_attached': arduino}}
-        out, err = self.resolve(entry)
-        self.assertEqual((out['tests']['dev_attached'], out['arduino']['dev_attached']), (tinyusb, arduino))
-        self.assertEqual(out['dev_attached'], [UDISK, CH340])
-        self.assertIn('p: tests.dev_attached duplicates agentrc', err)
-        self.assertIn('p: arduino.dev_attached duplicates agentrc', err)
-        self.assertEqual(self.resolve(entry)[1], '')   # once per message
-
-    def test_each_rosters_copy_warns_naming_its_file(self):
-        entry = {'name': 'p', 'uid': 'P', 'probe': 'E663', 'tests': {'dev_attached': [UDISK, CH340]}}
-        for roster in ('a.json', 'b.json'):
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                hb.resolve(entry, self.path, roster=roster)
-            self.assertEqual(err.getvalue(), f'hil_boards: roster {roster}: p: tests.dev_attached duplicates '
-                                             "agentrc's board registry (pico2); drop it from the roster\n")
-
-    def test_a_differing_or_malformed_legacy_copy_warns_and_is_kept(self):
-        for local, why in (([{'vid_pid': '0951:1603', 'serial': 'K'}], "0951:1603 'K'"),
-                           ([{'vid_pid': 'abcd:1234', 'serial': '\u0409'}], '1a86:7523 \\(no serial\\)'),
-                           ([{**UDISK, 'block_count': 1}, CH340], 'block_count differ'),
-                           ([UDISK, UDISK, CH340], 'listed twice'),
-                           ([{'serial': 'x'}], 'without a vid_pid'),
-                           ('nope', 'not a list of objects')):
-            with self.subTest(local):
-                hb._warned.clear()
-                out, err = self.resolve({'name': 'p', 'uid': 'P', 'probe': 'E663', 'arduino': {'dev_attached': local}})
-                self.assertEqual((out['arduino']['dev_attached'], out['dev_attached']), (local, [UDISK, CH340]))
-                self.assertRegex(err, f'p: arduino.dev_attached differs from .*{why}.*still get the roster')
-
-    def test_a_null_legacy_copy_warns_at_every_path(self):
-        for where, entry in (('dev_attached', {'dev_attached': None}),
-                             ('tests.dev_attached', {'tests': {'dev_attached': None}}),
+        for where, entry in (('dev_attached', {'dev_attached': [UDISK, CH340]}),
+                             ('tests.dev_attached', {'tests': {'dev_attached': tinyusb}}),
+                             ('arduino.dev_attached', {'arduino': {'dev_attached': [{'vid_pid': '0951:1603'}]}}),
                              ('arduino.dev_attached', {'arduino': {'dev_attached': None}})):
-            with self.subTest(where):
-                err = self.resolve({'name': 'p', 'uid': 'P', 'probe': 'E663', **entry})[1]
-                self.assertIn(f'p: {where} differs from agentrc\'s board registry (pico2): not a list of objects', err)
+            with self.subTest(entry), self.assertRaisesRegex(
+                    ValueError, f"^p: {where} copies agentrc's board registry \\(pico2\\) dev_attached, which the "
+                                'registry owns; drop it from the roster$'):
+                self.resolve({'name': 'p', 'uid': 'P', 'probe': 'E663', **entry})
 
-    def test_a_top_level_copy_is_replaced_by_the_registrys(self):
-        out, err = self.resolve({'name': 'p', 'uid': 'P', 'probe': 'E663', 'dev_attached': [UDISK]})
-        self.assertEqual(out['dev_attached'], [UDISK, CH340])
-        self.assertIn("the registry's replaces it", err)
+    def test_a_roster_with_copies_refuses_naming_each(self):
+        entry = {'name': 'p', 'uid': 'P', 'probe': 'E663', 'tests': {'dev_attached': [UDISK, CH340]},
+                 'arduino': {'dev_attached': [UDISK, CH340]}}
+        with self.assertRaisesRegex(ValueError, '^p: tests.dev_attached and arduino.dev_attached copies '):
+            hb.resolve_roster({'boards': [entry]}, self.path)
 
     def test_without_a_registry_copy_and_on_a_bench_board_the_rosters_stands(self):
         legacy = {'tests': {'dev_attached': [{'vid_pid': '0951_1603', 'serial': 'K'}]}}
