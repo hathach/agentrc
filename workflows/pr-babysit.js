@@ -2668,7 +2668,13 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
     return quota ? waitTurn(next, Date.parse(t.at)) : retryLater(cr, next - Date.parse(t.at))
   }
   // notLimited waits too: what changed since the harvest is for the next harvest to read.
-  if (quota && outcome === 'notLimited') { cr.done = false; return }
+  if (quota && outcome === 'notLimited') {
+    cr.done = false
+    if (cap > observed) waitTurn(turn, observed)
+    return
+  }
+  // A registration that reports no post is no attempt: the earlier request stays the one on record.
+  if (joining && asked && (!t || outcome === 'notDue')) return waitTurn(turn, observed)
   const asking = ['requested', 'already', 'notLimited'].includes(outcome) && atOk
   reviewClock.requests = requestCount(reviewClock) + 1
   // The script reads CodeRabbit again and asks a no-files skip for a full review: its receipt names the command.
