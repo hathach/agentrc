@@ -600,12 +600,27 @@ class Prepare(Case):
             with self.subTest(foreign):
                 sh(self.clone, 'git', 'worktree', 'lock', *(('--reason', foreign) if foreign else ()), tree)
                 for extra in ([], ['--token', token]):
-                    with self.assertRaisesRegex(facts.Unusable, re.escape(f'is locked by something else ({foreign or "no reason given"})')):
+                    with self.assertRaisesRegex(facts.Unusable, re.escape(f'is locked by something else ({foreign or "no reason given"})') +
+                                                '.*report it for the human, never unlock it yourself'):
                         self.prepare(*extra)
                 self.assertEqual(sh(tree, 'git', 'rev-parse', 'HEAD'), p['head'])
                 self.assertEqual(self.release(token)['released'], [])
                 self.assertEqual(self.reason(tree), foreign)
                 sh(self.clone, 'git', 'worktree', 'unlock', tree)
+
+    def test_a_foreign_lock_taken_after_the_tree_was_checked_refuses_prepare(self):
+        self.commit('src/core/a.c', 'int b;\n', 'b')
+        self.push_pr()
+        real, trees = prepare.worktree, []
+
+        def then_locked(*args):
+            tree, branch = real(*args)
+            trees.append(tree)
+            sh(self.clone, 'git', 'worktree', 'lock', '--reason', 'kept by hand', tree)
+            return tree, branch
+        with mock.patch.object(prepare, 'worktree', then_locked), self.assertRaisesRegex(facts.Unusable, 'kept by hand'):
+            self.prepare()
+        self.assertEqual(self.reason(trees[0]), 'kept by hand')
 
     def test_release_refuses_a_tree_that_is_not_the_prs_review_tree_and_a_missing_or_malformed_token(self):
         other = self.tmp / 'clone--elsewhere'

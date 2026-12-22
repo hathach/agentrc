@@ -516,8 +516,9 @@ def worktree(top, pr, head, token):
     reason = locks().get(os.path.realpath(path))
     other = run_of(reason, pr)
     if reason is not None and not other:
-        raise Unusable(f'{path} is locked by something else ({reason or "no reason given"}), so this run cannot hold it: once '
-                       f'its owner no longer needs that lock, git worktree unlock {path}, then prepare again')
+        raise Unusable(f'{path} is locked by something else ({reason or "no reason given"}), so this run cannot hold it: stop '
+                       'and report it for the human, never unlock it yourself. Theirs to run once its owner no longer needs that lock: '
+                       f'git worktree unlock {path}')
     if other and other != token:
         raise Unusable(f'{path} is locked by pr-review run {other} of PR {pr}: once you know that run ended, release it with '
                        f'prepare.py --release --pr {pr} --token {other}, then prepare again')
