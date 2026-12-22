@@ -58,16 +58,19 @@ progress runs on until FETCH_TIMEOUT; one that reports none for TIMEOUT seconds,
 
 coverage measures a pytest suite's per-test Python coverage at the run's start head, in the checkout at --repo
 (default .), which must be the run's repository, at start_head and clean, untracked paths included. PATH is relative
-to its top level. It collects `pytest --collect-only -q PATH` into DIR/tests.txt, writes DIR/coverage.rc
-(dynamic_context = test_function, branch = True, data in DIR/.coverage) and runs `coverage run -m pytest -p
-no:cacheprovider -p no:xdist -q PATH` there, serially and in-process: subprocesses are not measured, and a suite whose
-configuration passes -n fails collection. Then it writes DIR/provenance.json {complete, problems, revision, tests,
-command, scope, pytest_exit, coverage, pytest, python} and, when complete, runs coverage_overlap.py into
-DIR/overlap.json, printing its table. A pytest run that exits non-zero, writes no data, or whose checkout left
-start_head or changed a tracked path meanwhile keeps DIR/.coverage but records complete false with those problems,
-runs no overlap and exits 1. It refuses, writing nothing, a DIR without run.json or already holding an output, a
-checkout that is not the run's at start_head or is dirty, coverage or pytest not installed for this Python, and a
-collection that fails. Exit 0 done, 1 incomplete, 2 refused (coverage_overlap's refusal included).
+to its top level. It collects `pytest --collect-only PATH`, refused unless it lists node ids (path::name), into
+DIR/tests.txt, writes DIR/coverage.rc (dynamic_context = test_function, branch = True, data in DIR/.coverage) and runs
+`coverage run -m pytest PATH` there, serially and in-process: subprocesses are not measured, and a suite whose
+configuration passes -n fails collection. Both pytest runs take -p no:cacheprovider -p no:xdist --verbosity=-1, which,
+last, overrides any -q or -v in addopts or PYTEST_ADDOPTS, and an environment without COVERAGE_* variables, so none
+redirects the data or the configuration or starts subprocess measurement. Then it writes DIR/provenance.json
+{complete, problems, revision, tests, command, scope, pytest_exit, coverage, pytest, python} and, when complete, runs
+coverage_overlap.py into DIR/overlap.json, printing its table. A pytest run that exits non-zero, writes no data, or
+whose checkout left start_head or changed a tracked path meanwhile keeps DIR/.coverage but records complete false
+with those problems, runs no overlap and exits 1. It refuses, writing nothing, a DIR without run.json or already
+holding an output (a dangling link included), a checkout that is not the run's at start_head or is dirty, coverage or
+pytest not installed for this Python, and a collection that fails. Exit 0 done, 1 incomplete, 2 refused
+(coverage_overlap's refusal included).
 
 FILE is one JSON object; a field the schema does not name is refused at any depth:
   range       "<base>..<R>" in full SHAs: the run's range, so a review written before R moved refuses
@@ -1371,7 +1374,7 @@ def finish(args):
 
 
 COVERAGE_OUTPUTS = ('coverage.rc', '.coverage', 'tests.txt', 'provenance.json', 'overlap.json')
-PYTEST_OPTS = ('-p', 'no:cacheprovider', '-p', 'no:xdist', '-q')
+PYTEST_OPTS = ('-p', 'no:cacheprovider', '-p', 'no:xdist', '--verbosity=-1')
 
 
 def installed(name):
@@ -1397,7 +1400,7 @@ def measured_checkout(repo, head, untracked=True):
 def coverage(args):
     out = Path(args.run).resolve()
     run = read_run(out)
-    held = [n for n in COVERAGE_OUTPUTS if (out / n).exists()]
+    held = [n for n in COVERAGE_OUTPUTS if os.path.lexists(out / n)]
     if held:
         raise Refused(f'{out} already holds {", ".join(held)}: remove them to measure again')
     repo = toplevel(args.repo)
@@ -1408,17 +1411,22 @@ def coverage(args):
     if problems:
         raise Refused('\n'.join(problems))
     versions = {name: installed(name) for name in ('coverage', 'pytest')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('COVERAGE_')}
     listed = subprocess.run([sys.executable, '-m', 'pytest', '--collect-only', *PYTEST_OPTS, args.tests], cwd=repo,
-                            capture_output=True, text=True, encoding='utf-8', errors='replace')
+                            env=env, capture_output=True, text=True, encoding='utf-8', errors='replace')
     if listed.returncode:
         why = '\n'.join((listed.stdout + listed.stderr).strip().splitlines()[-10:])
         raise Refused(f'pytest --collect-only {args.tests} exited {listed.returncode}:\n{why}')
+    nodes = listed.stdout.lstrip('\n').split('\n\n')[0].splitlines()     # the ids, then a blank line and the count
+    odd = [n for n in nodes if '::' not in n] if nodes else ['(none)']
+    if odd:
+        raise Refused(f'pytest --collect-only {args.tests} printed {odd[0]!r}, not a node id (path::name)')
     create(out / 'tests.txt', listed.stdout)
     rc = out / 'coverage.rc'
     create(rc, f'[run]\ndynamic_context = test_function\nbranch = True\ndata_file = {out / ".coverage"}\n')
     command = [sys.executable, '-m', 'coverage', 'run', f'--rcfile={rc}', '-m', 'pytest', *PYTEST_OPTS, args.tests]
     sys.stdout.flush()
-    measured = subprocess.run(command, cwd=repo)
+    measured = subprocess.run(command, cwd=repo, env=env)
     problems = [f'pytest exited {measured.returncode}'] if measured.returncode else []
     if not (out / '.coverage').is_file():
         problems.append('coverage wrote no data')
@@ -1435,7 +1443,7 @@ def coverage(args):
     overlap = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / 'coverage_overlap.py'),
                               '--repo', str(repo), '--data', str(out / '.coverage'), '--tests', str(out / 'tests.txt'),
                               '--out', str(out / 'overlap.json')],
-                             capture_output=True, text=True, encoding='utf-8', errors='replace')
+                             env=env, capture_output=True, text=True, encoding='utf-8', errors='replace')
     print(overlap.stdout, end='')
     print(overlap.stderr, end='', file=sys.stderr)
     return 0 if overlap.returncode == 0 else 2

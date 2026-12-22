@@ -44,9 +44,9 @@ def setUpModule():
     guard_survivors(__name__)
 
 
-def run(main, *argv):
+def run(main, *argv, env=None):
     out, err = io.StringIO(), io.StringIO()
-    with mock.patch.dict(os.environ, git_env(), clear=True), contextlib.redirect_stdout(out), \
+    with mock.patch.dict(os.environ, git_env(**(env or {})), clear=True), contextlib.redirect_stdout(out), \
             contextlib.redirect_stderr(err):
         code = main(list(argv))
     return code, out.getvalue(), err.getvalue()
@@ -1909,8 +1909,14 @@ class Coverage(unittest.TestCase):
         self.out = tmpdir(self) / 'run'
         self.assertEqual(start(self.repo.path, self.out, '--base', self.base)[0], 0)
 
-    def coverage(self, *extra, out=None):
-        return run(audit.main, 'coverage', '--run', str(out or self.out), '--repo', str(self.repo.path), *extra)
+    def coverage(self, *extra, out=None, env=None):
+        return run(audit.main, 'coverage', '--run', str(out or self.out), '--repo', str(self.repo.path), *extra,
+                   env=env)
+
+    def restart(self, files):
+        self.repo.commit(files)
+        self.out = tmpdir(self) / 'run'
+        self.assertEqual(start(self.repo.path, self.out, '--base', self.base)[0], 0)
 
     def provenance(self):
         return json.loads((self.out / 'provenance.json').read_text(encoding='utf-8'))
@@ -1976,6 +1982,50 @@ class Coverage(unittest.TestCase):
         self.assertEqual((code, f'not the run\'s start head {self.head[:12]}' in err), (2, True), err)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             audit.main(['coverage', '--run', str(self.out)])
+
+    def test_inherited_coverage_settings_neither_redirect_the_data_nor_measure_subprocesses(self):
+        self.restart({'tests/test_env.py': textwrap.dedent('''\
+            import os
+            def test_env():
+                assert not {'COVERAGE_FILE', 'COVERAGE_RCFILE', 'COVERAGE_PROCESS_START'} & set(os.environ)
+            ''')})
+        work = tmpdir(self)
+        (work / 'decoy').write_text('keep')
+        (work / 'rc').write_text(f'[run]\ndata_file = {work}/elsewhere\n')
+        code, _, err = self.coverage('--tests', 'tests', env={
+            'COVERAGE_FILE': str(work / 'decoy'), 'COVERAGE_RCFILE': str(work / 'rc'),
+            'COVERAGE_PROCESS_START': str(work / 'rc')})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(((work / 'decoy').read_text(), (work / 'elsewhere').exists()), ('keep', False))
+        self.assertTrue(self.provenance()['complete'])
+
+    def test_quiet_addopts_still_list_node_ids(self):
+        self.restart({'pytest.ini': '[pytest]\naddopts = -q -q\n'})
+        code, _, err = self.coverage('--tests', 'tests', env={'PYTEST_ADDOPTS': '-q'})
+        self.assertEqual(code, 0, err)
+        self.assertIn('tests/test_m.py::test_two', (self.out / 'tests.txt').read_text())
+        self.assertTrue(json.loads((self.out / 'overlap.json').read_text())['tests_inventory'])
+
+    def test_a_collection_without_node_ids_is_refused(self):
+        real = subprocess.run
+
+        def per_file(argv, **kw):
+            if '--collect-only' in argv:
+                return subprocess.CompletedProcess(argv, 0, 'tests/test_m.py: 2\n\n2 tests collected\n', '')
+            return real(argv, **kw)
+        with mock.patch.object(audit.subprocess, 'run', per_file):
+            code, _, err = self.coverage('--tests', 'tests')
+        self.assertEqual((code, 'not a node id' in err), (2, True), err)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ['carried.json', 'inventory.json', 'run.json'])
+
+    def test_a_dangling_link_at_an_output_is_refused_before_any_write(self):
+        try:
+            (self.out / 'overlap.json').symlink_to(self.out / 'nowhere')
+        except OSError:
+            self.skipTest('no symbolic links here')
+        code, _, err = self.coverage('--tests', 'tests')
+        self.assertEqual((code, 'already holds overlap.json' in err), (2, True), err)
+        self.assertFalse((self.out / 'tests.txt').exists())
 
     def test_a_suite_configured_for_xdist_is_refused_not_run_in_parallel(self):
         self.repo.commit({'pytest.ini': '[pytest]\naddopts = -n 2\n'})
