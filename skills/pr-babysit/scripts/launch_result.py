@@ -45,7 +45,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
 import windows  # noqa: E402
-from facts import Parser, Unusable, git, report, synced_dirs, unpacked  # noqa: E402
+from facts import IDE_DRIFT, Parser, Unusable, git, report, synced_dirs, unpacked  # noqa: E402
 from state_transfer import MAX  # noqa: E402
 
 CONDENSED = ('history', 'observation', 'state')
@@ -58,7 +58,6 @@ SETTLED = re.compile(r"^cycle \d+: comment (?P<c>\d+) settled on the caller's re
 COLLAPSED = (re.compile(r'^(?P<pre>cycle \d+: accepted failure )(?P<value>\S+)(?P<post> matches no failure on this head)$'),
              re.compile(r'^(?P<pre>accepted failure not renewed by this launch, no longer accepted: key )(?P<value>\S+)(?P<post>)$'))
 SUMMARY = re.compile(r'^cycle \d+ summary — ')
-IDE_DRIFT = re.compile(r'(?:.*/)?\.idea/')
 CUT = 300
 ADOPTION_REFUSED = 'the adoption was refused: investigate and report it, never answer it with a reset or a fabricated state'
 BASE_FETCH = ('; this one lacks the base: fetch the base branch from the PR\'s base repository (not assuming the push remote, '
