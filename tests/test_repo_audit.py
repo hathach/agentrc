@@ -1895,5 +1895,96 @@ class Overlap(unittest.TestCase):
         self.assertEqual((code, 'no such' in err), (2, True))
 
 
+class Coverage(unittest.TestCase):
+    def setUp(self):
+        self.repo = Repo(self)
+        self.base = self.repo.commit({'.gitignore': '__pycache__/\n'})
+        self.head = self.repo.commit({'lib.py': 'def f(x):\n    return x + 1\n', 'tests/test_m.py': textwrap.dedent('''\
+            from lib import f
+            def test_one():
+                assert f(1) == 2
+            def test_two():
+                assert f(2) == 3
+            ''')})
+        self.out = tmpdir(self) / 'run'
+        self.assertEqual(start(self.repo.path, self.out, '--base', self.base)[0], 0)
+
+    def coverage(self, *extra, out=None):
+        return run(audit.main, 'coverage', '--run', str(out or self.out), '--repo', str(self.repo.path), *extra)
+
+    def provenance(self):
+        return json.loads((self.out / 'provenance.json').read_text(encoding='utf-8'))
+
+    def test_it_measures_the_suite_and_runs_the_overlap(self):
+        code, out, err = self.coverage('--tests', 'tests')
+        self.assertEqual(code, 0, err)
+        prov = self.provenance()
+        self.assertEqual((prov['complete'], prov['revision'], prov['pytest_exit'], prov['problems']),
+                         (True, self.head, 0, []))
+        self.assertIn('subprocesses', prov['scope'])
+        self.assertIn('-p no:xdist', ' '.join(prov['command']))
+        self.assertIn('dynamic_context = test_function', (self.out / 'coverage.rc').read_text())
+        self.assertIn('tests/test_m.py::test_one', (self.out / 'tests.txt').read_text())
+        report = json.loads((self.out / 'overlap.json').read_text())
+        self.assertEqual((report['provenance'], report['unit']), (prov, 'arc'))
+        self.assertEqual(report['modules']['test_m']['measured'], 2)
+        self.assertIn('test_m', out)
+
+    def test_a_failing_run_keeps_its_data_and_records_incomplete_provenance(self):
+        head = self.repo.commit({'tests/test_m.py': 'def test_bad():\n    assert False\n'})
+        out = tmpdir(self) / 'run'
+        self.assertEqual(start(self.repo.path, out, '--base', self.base)[0], 0)
+        self.out = out
+        code, _, err = self.coverage('--tests', 'tests')
+        self.assertEqual(code, 1)
+        self.assertIn('pytest exited 1', err)
+        prov = self.provenance()
+        self.assertEqual((prov['complete'], prov['revision'], prov['pytest_exit']), (False, head, 1))
+        self.assertTrue((out / '.coverage').is_file())
+        self.assertFalse((out / 'overlap.json').exists())
+
+    def test_it_refuses_before_running_anything(self):
+        empty = tmpdir(self)
+        code, _, err = self.coverage('--tests', 'tests', out=empty)
+        self.assertEqual((code, 'no run.json' in err), (2, True), err)
+        real = audit.importlib.metadata.version
+
+        def no_pytest(name):
+            if name == 'pytest':
+                raise audit.importlib.metadata.PackageNotFoundError(name)
+            return real(name)
+        with mock.patch.object(audit.importlib.metadata, 'version', no_pytest):
+            code, _, err = self.coverage('--tests', 'tests')
+        self.assertEqual((code, 'pytest is not installed' in err), (2, True), err)
+        (self.repo.path / 'stray.py').write_text('')
+        code, _, err = self.coverage('--tests', 'tests')
+        self.assertEqual((code, '1 uncommitted paths (first: stray.py)' in err), (2, True), err)
+        (self.repo.path / 'stray.py').unlink()
+        (self.repo.path / 'lib.py').write_text('changed\n')
+        code, _, err = self.coverage('--tests', 'tests')
+        self.assertEqual((code, 'uncommitted paths (first: lib.py)' in err), (2, True), err)
+        self.repo.git('checkout', '--', 'lib.py')
+        code, _, err = self.coverage('--tests', 'missing')
+        self.assertEqual((code, 'pytest --collect-only' in err), (2, True), err)
+        (self.out / 'tests.txt').write_text('')
+        code, _, err = self.coverage('--tests', 'tests')
+        self.assertEqual((code, 'already holds tests.txt' in err), (2, True), err)
+        (self.out / 'tests.txt').unlink()
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ['carried.json', 'inventory.json', 'run.json'])
+        self.repo.commit({'pytest.ini': '[pytest]\naddopts = -n 2\n'})
+        code, _, err = self.coverage('--tests', 'tests')
+        self.assertEqual((code, f'not the run\'s start head {self.head[:12]}' in err), (2, True), err)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            audit.main(['coverage', '--run', str(self.out)])
+
+    def test_a_suite_configured_for_xdist_is_refused_not_run_in_parallel(self):
+        self.repo.commit({'pytest.ini': '[pytest]\naddopts = -n 2\n'})
+        out = tmpdir(self) / 'run'
+        self.assertEqual(start(self.repo.path, out, '--base', self.base)[0], 0)
+        code, _, err = self.coverage('--tests', 'tests', out=out)
+        self.assertEqual((code, 'pytest --collect-only' in err), (2, True), err)
+        self.assertFalse((out / '.coverage').exists())
+
+
 if __name__ == '__main__':
     unittest.main()
