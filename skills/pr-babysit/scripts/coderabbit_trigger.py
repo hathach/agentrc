@@ -15,11 +15,14 @@ Run from the PR checkout; PR N is --repo's, else the checkout's one repository
 
   ticked    the box was unticked; the comment was edited to tick it and read back
   already   the box is already ticked
+  notDue    another PR's turn (below): nothing edited, and again is the time
+            to call next
   notSkipped  CodeRabbit's newest status or check run on SHA is not that skip,
             cannot be told (undated, or a tie that reads differently), or SHA is
-            not PR N's head: nothing to do
-  failed    the edit failed, its read-back disagrees, or not exactly one
-            CodeRabbit comment holds the box; detail says which
+            not PR N's open head: nothing to do
+  failed    the edit failed, its read-back disagrees, not exactly one
+            CodeRabbit comment holds the box, or the owner's turn record did
+            not read, was not written or stayed locked; detail says which
 
 With --request, CodeRabbit is read as harvest.py reads it, and a rate-limit
 notice leaves no box to tick (CodeRabbit's docs: comment `@coderabbitai review`
@@ -49,14 +52,17 @@ after its last request, or after it first saw a limit with no reset time),
 moves the reset later, never earlier: a request is posted only once both have
 passed, and only one posted at or after both counts as already.
 
-A limited head also takes its turn among this host's launches that share the
-repository owner's allowance (coderabbit_turn.py, #664): the call registers
-the wait in the owner's record, and the request is posted only once the
-record gives this PR the turn, the record's lock held from that read to the
-comment's read-back, and each gh command under it given what is left of
-BUDGET seconds. A limited line adds again, the time the record gives this PR
-to ask: notDue when it is still ahead, whether the reset, --not-before or
-another PR's turn holds it, and the next one on requested and already.
+Every ask, a tick included, goes by the turn record this host's launches
+share for the repository owner's allowance (coderabbit_turn.py, #664): the
+call registers the head in the owner's record, and the box is ticked or the
+request posted only once the record gives this PR the turn, the record's lock
+held from that read to the write's read-back, and each gh command under it
+given what is left of BUDGET seconds. A limited head waits its turn; any other
+waits only while another PR waits out a limit, and else asks at once. Each ask
+is recorded as the window's. A limited line adds again, the time the record
+gives this PR to ask: notDue when it is still ahead, whether the reset,
+--not-before or another PR's turn holds it, and the next one on requested and
+already. Any other head's line adds again only on notDue.
   notLimited  the PR is not open, SHA is not its head (both read again just
               before posting), or CodeRabbit is neither rate-limited on it,
               skipped it for a manual review or with no files to review, nor
@@ -159,29 +165,46 @@ def manual_skip(pr, head):
     return None, comments
 
 
-def trigger(pr, head):
+def trigger(repo, pr, head):
     why, comments = manual_skip(pr, head)
     if why:
         return {'outcome': 'notSkipped', 'detail': why}
     holders = [c for c in comments if by_coderabbit(c) and len(BOX.findall(c.get('body') or '')) == 1]
     if len(holders) != 1:
         raise Failed(f'{len(holders)} CodeRabbit comments hold one Trigger review box, not 1')
-    c = holders[0]
-    if BOX.search(c['body'])['mark'] != ' ':
-        return on_comment('already', c)
+    if BOX.search(holders[0]['body'])['mark'] != ' ':
+        return on_comment('already', holders[0])
+    path = f'repos/{{owner}}/{{repo}}/issues/comments/{holders[0]["id"]}'
+
+    def fresh(mine):
+        # Read again under the lock: a body from before its wait would write over what CodeRabbit edited since.
+        c = gh_json('api', path)
+        if not by_coderabbit(c) or len(BOX.findall(c.get('body') or '')) != 1:
+            raise Failed(f"comment {c['id']} no longer holds one Trigger review box", 'read')
+        if BOX.search(c['body'])['mark'] != ' ':
+            return on_comment('already', c), None
+        return None, lambda: tick(path, c)
+
+    try:
+        return in_turn(repo, pr, head, fresh, gone='notSkipped')
+    except (Unusable, OSError) as e:
+        raise Failed(str(e))
+
+
+def tick(path, c):
+    """Comment C's box ticked at PATH and read back: in_turn's write."""
     body = BOX.sub(lambda m: f"{m['pre']}x{m['post']}", c['body'])
-    path = f'repos/{{owner}}/{{repo}}/issues/comments/{c["id"]}'
     # On stdin: a long summary comment can pass the kernel's 128 KiB limit on one argument.
-    code, out, err = attempt('gh', 'api', '-X', 'PATCH', path, '--input', '-', input=json.dumps({'body': body}))
+    code, out, err = sent = attempt('gh', 'api', '-X', 'PATCH', path, '--input', '-', input=json.dumps({'body': body}))
     if code:
-        raise Failed(f'gh api {path}: {err.strip() or f"exit {code}"}')
+        raise Failed(f'gh api {path}: {err.strip() or f"exit {code}"}', 'read' if sent == NOT_STARTED else 'post')
     try:
         m = BOX.search(json.loads(out).get('body') or '')
     except (ValueError, AttributeError):
         m = None
     if not m or m['mark'] == ' ':
         raise Failed(f'comment {c["id"]} reads back without the box ticked')
-    return on_comment('ticked', c)
+    return on_comment('ticked', c), None, c['id']
 
 
 def pull_at(pr, head):
@@ -197,23 +220,24 @@ def unopened(pr, head):
     return pull_at(pr, head)[1]
 
 
-def unasked(repo, pr, head, not_before=None):
-    """(None, (the comment body, the retryAt member)) when a skip or a failed review is to be asked about now, else (the
-    outcome, None), a rate limit's from limited(), which posts its own request; the rest only reads."""
-    why = unopened(pr, head)
-    if why:
-        return {'outcome': 'notLimited', 'detail': why}, None
-    seen = observe(repo, pr, ['coderabbit'], ['coderabbit'])
-    cr = seen['bots'][0]
-    if seen['headSha'] == head and skipped(cr, SKIP):
-        return unasked_skip(pr, head, seen['headEventAt'])
-    if seen['headSha'] == head and (cr['state'], cr['kind']) == ('settled', 'failed'):
-        return unasked_skip(pr, head, seen['headEventAt'], box=False)
-    if seen['headSha'] == head and skipped(cr, NO_FILES):
-        return unasked_skip(pr, head, seen['headEventAt'], box=False, ask=FULL_REQUEST)
-    if seen['headSha'] != head or (cr['state'], cr['kind']) != ('settled', 'limited'):
-        return {'outcome': 'notLimited', 'detail': f"{state_of(cr)} on {seen['headSha'][:9]}: {cr['reason']}"}, None
-    return limited(repo, pr, head, seen, not_before), None
+def request(repo, pr, head, not_before=None):
+    try:
+        why = unopened(pr, head)
+        if why:
+            return {'outcome': 'notLimited', 'detail': why}
+        seen = observe(repo, pr, ['coderabbit'], ['coderabbit'])
+        cr = seen['bots'][0]
+        if seen['headSha'] == head and skipped(cr, SKIP):
+            return unasked_skip(repo, pr, head, seen['headEventAt'])
+        if seen['headSha'] == head and (cr['state'], cr['kind']) == ('settled', 'failed'):
+            return unasked_skip(repo, pr, head, seen['headEventAt'], box=False)
+        if seen['headSha'] == head and skipped(cr, NO_FILES):
+            return unasked_skip(repo, pr, head, seen['headEventAt'], box=False, ask=FULL_REQUEST)
+        if seen['headSha'] != head or (cr['state'], cr['kind']) != ('settled', 'limited'):
+            return {'outcome': 'notLimited', 'detail': f"{state_of(cr)} on {seen['headSha'][:9]}: {cr['reason']}"}
+        return limited(repo, pr, head, seen, not_before)
+    except (Unusable, OSError) as e:
+        raise Failed(str(e), 'read')
 
 
 @contextmanager
@@ -227,8 +251,7 @@ def budget(seconds):
 
 
 def limited(repo, pr, head, seen, not_before):
-    """request()'s outcome on a head harvest.py's reading SEEN shows rate-limited: its turn taken from the owner's record
-    and, when it has come, the request posted, all under that record's lock."""
+    """request()'s outcome on a head harvest.py's reading SEEN shows rate-limited."""
     cr = seen['bots'][0]
     reset = {'retryAt': cr['retryAt']}
     reset_at, caller = stamp(cr['retryAt']), not_before and stamp(not_before)
@@ -237,62 +260,97 @@ def limited(repo, pr, head, seen, not_before):
     # Posted only a margin past the reset; a request at or after the reset already counts.
     window = max(t for t in (reset_at, caller) if t)
     due = max(t for t in (reset_at and reset_at + turn.MARGIN, caller) if t)
-    now, key, path = stamp(seen['observedAt']), f'{repo}#{pr}', turn.record_path(repo)
-    with locked(path, timeout=LOCK_WAIT), budget(BUDGET):
-        record = turn.load(path)
-        again = taken(path, record, key, head, due, now)
-        if due > now:
-            return {'outcome': 'notDue', 'detail': cr['reason'], **reset, 'again': turn.iso(again)}
-        later = {'outcome': 'notDue', 'detail': f"{cr['reason']}; this host's launches ask in turn, this one after {turn.iso(again)}",
-                 **reset, 'again': turn.iso(again)}
-        claimed = record['asked'] and (record['asked']['key'], record['asked']['head'])
-        # Another head's window: nothing of this PR's to read. Its own claim may be a request whose line was lost.
-        if again > now and claimed != (key, head):
-            return later
+
+    def fresh(mine):
         comments = pages(f'repos/{{owner}}/{{repo}}/issues/{pr}/comments')
         ask = limited_ask(comments, seen['headEventAt'])
-        asked = [c for c in comments if (c.get('body') or '').strip() == ask and stamp(c['created_at']) >= window]
-        if asked:
-            # One typed by hand, or a lost line's, spent the window too: the newest dates it.
-            last = max(asked, key=lambda c: stamp(c['created_at']))
-            if not record['asked'] or turn.parsed(record['asked']['at']) < stamp(last['created_at']):
-                turn.claim(record, key, head, stamp(last['created_at']), last['id'])
-            return on_comment('already', asked[0], at=asked[0]['created_at'], **full(ask), **reset, **turned(path, record, key, head, now))
+        return standing([c for c in comments if (c.get('body') or '').strip() == ask and stamp(c['created_at']) >= window], pr, ask)
+
+    return in_turn(repo, pr, head, fresh, due, stamp(seen['observedAt']), cr['reason'], reset)
+
+
+def standing(asked, pr, ask):
+    """fresh()'s answer on a request: the ASK comments ASKED stand, or ASK is to be posted on PR N."""
+    if asked:
+        # One typed by hand, or a lost line's, spent the window too: the newest dates it.
+        last = max(asked, key=lambda c: stamp(c['created_at']))
+        return on_comment('already', asked[0], at=asked[0]['created_at'], **full(ask)), (stamp(last['created_at']), last['id'])
+    return None, lambda: posted(pr, ask)
+
+
+def posted(pr, ask):
+    """ASK posted on PR N: in_turn's write."""
+    comment, back = post(pr, ask)
+    return on_comment('requested', comment, at=back['created_at'], **full(ask)), stamp(back['created_at']), comment['id']
+
+
+def in_turn(repo, pr, head, fresh, due=None, now=None, reason=None, members=None, gone='notLimited'):
+    """An ask's outcome by the owner's turn record, its lock held from that read to the write's receipt: notDue with
+    `again` while the turn is another head's; else FRESH(mine) reads the PR again, MINE when the record's claim is this
+    head's own, so maybe a write whose line was lost, and answers (an outcome, the (time, comment id) of the ask it found
+    standing or None) or (None, the write to make), which answers (its outcome, the comment's time or None for the time
+    it was sent, the comment id). DUE at NOW is a limited head's, with REASON and its MEMBERS; without them the head is
+    not limited and waits only behind one that is (coderabbit_turn.take). GONE is the outcome of a PR no longer open at
+    HEAD."""
+    limited, members = due is not None, members or {}
+    key, path = f'{repo}#{pr}', turn.record_path(repo)
+    with locked(path, timeout=LOCK_WAIT), budget(BUDGET):
+        record = turn.load(path)
+        if not limited:
+            due = now = clock()
+        again = taken(path, record, key, head, due, now, limited)
+        wait = {'outcome': 'notDue', 'detail': reason, **members, 'again': turn.iso(again)}
+        if due > now:
+            return wait
+        wait['detail'] = '; '.join(filter(None, (reason, f"this host's launches ask in turn, this one after {turn.iso(again)}")))
+        mine = bool(record['asked']) and (record['asked']['key'], record['asked']['head']) == (key, head)
+        # Another head's window: nothing of this PR's to read.
+        if again > now and not mine:
+            return wait
+        out, then = fresh(mine)
+        if out:
+            if not then:
+                return out
+            if not record['asked'] or turn.parsed(record['asked']['at']) < then[0]:
+                turn.claim(record, key, head, *then)
+            return {**out, **members, **turned(path, record, key, head, now, limited)}
         if again > now:
-            return later
+            return wait
         # The reads above take a while: a PR closed or pushed meanwhile is not asked about.
         why = unopened(pr, head)
         if why:
-            return {'outcome': 'notLimited', 'detail': why}
-        # Claimed before the POST, at the time it is sent: one whose answer is lost is not asked over by the next PR in turn.
-        before = record['asked']
-        turn.claim(record, key, head, clock())
-        turned(path, record, key, head, now)
+            return {'outcome': gone, 'detail': why}
+        # Claimed before the write, at the time it is sent: one whose answer is lost is not asked over by the next PR in turn.
+        before, sent = record['asked'], clock()
+        turn.claim(record, key, head, sent)
+        turned(path, record, key, head, now, limited)
         try:
-            posted, back = post(pr, ask)
+            out, at, comment = then()
         except Failed as e:
             if e.phase == 'read':
                 record['asked'] = before
-                taken(path, record, key, head, due, now)
+                taken(path, record, key, head, due, now, limited)
             raise
         try:
-            turn.claim(record, key, head, stamp(back['created_at']), posted['id'])
-            again = turned(path, record, key, head, now)
+            turn.claim(record, key, head, at or sent, comment)
+            again = turned(path, record, key, head, now, limited)
         except (Unusable, OSError) as e:
-            raise Failed(f"comment {posted['id']} is posted, the turn record not written ({e})")
-        return on_comment('requested', posted, at=back['created_at'], **full(ask), **reset, **again)
+            raise Failed(f"comment {comment} is {'ticked' if out['outcome'] == 'ticked' else 'posted'}, the turn record not written ({e})")
+        return {**out, **members, **again}
 
 
-def taken(path, record, key, head, due, now):
+def taken(path, record, key, head, due, now, limited=True):
     """KEY's turn by RECORD, its wait registered or refreshed as due at DUE and the record written."""
-    again = turn.take(record, key, head, due, now)
+    again = turn.take(record, key, head, due, now, limited)
     write_record(path, record)
     return again
 
 
-def turned(path, record, key, head, now):
-    """The again member once RECORD holds KEY's ask: the time it may ask next."""
-    return {'again': turn.iso(taken(path, record, key, head, turn.spent_until(record['asked']), now))}
+def turned(path, record, key, head, now, limited):
+    """The again member once RECORD holds KEY's ask, the time it may ask next: a limited head's alone, as a head that
+    is not limited is free to ask again, but its entry is advanced as far, to keep its place should a limit follow."""
+    again = taken(path, record, key, head, turn.spent_until(record['asked']), now, limited)
+    return {'again': turn.iso(again)} if limited else {}
 
 
 def limited_ask(comments, event_at):
@@ -303,39 +361,23 @@ def limited_ask(comments, event_at):
     return FULL_REQUEST if asks and asks[-1]['body'].strip() == FULL_REQUEST else REQUEST
 
 
-def unasked_skip(pr, head, event_at, box=True, ask=REQUEST):
-    """unasked's answer on a manual-review skip: an ask stands when the box is ticked or an ASK comment follows the head
-    event; on a failed review or a no-files skip (box False) only the comment counts, as a ticked box may be what started
-    the review that failed, and none asks for a no-files skip again."""
-    comments = pages(f'repos/{{owner}}/{{repo}}/issues/{pr}/comments')
-    reset = {'retryAt': None}
-    ticked = [c for c in comments if box and by_coderabbit(c) and any(m['mark'] != ' ' for m in BOX.finditer(c.get('body') or ''))]
-    if ticked:
-        c = ticked[0]
-        return on_comment('already', c, detail=f"comment {c['id']} has its Trigger review box ticked", at=c['updated_at'], **reset), None
-    standing = [c for c in comments if (c.get('body') or '').strip() == ask]
-    if standing and event_at is None:
-        raise Failed(f"the head event time is unknown, so comment {standing[-1]['id']} cannot be placed before or after it: nothing posted", 'read')
-    # One at the head event's own second is taken as asked: a duplicate comment is the worse error here.
-    asked = [c for c in standing if stamp(c['created_at']) >= stamp(event_at)]
-    if asked:
-        return on_comment('already', asked[0], at=asked[0]['created_at'], **full(ask), **reset), None
-    why = unopened(pr, head)
-    if why:
-        return {'outcome': 'notLimited', 'detail': why}, None
-    return None, (ask, reset)
+def unasked_skip(repo, pr, head, event_at, box=True, ask=REQUEST):
+    """request()'s outcome on a manual-review skip: an ask stands when the box is ticked or an ASK comment follows the
+    head event; on a failed review or a no-files skip (box False) only the comment counts, as a ticked box may be what
+    started the review that failed, and none asks for a no-files skip again."""
+    def fresh(mine):
+        comments = pages(f'repos/{{owner}}/{{repo}}/issues/{pr}/comments')
+        ticked = [c for c in comments if box and by_coderabbit(c) and any(m['mark'] != ' ' for m in BOX.finditer(c.get('body') or ''))]
+        if ticked:
+            c = ticked[0]
+            return on_comment('already', c, detail=f"comment {c['id']} has its Trigger review box ticked", at=c['updated_at']), None
+        asks = [c for c in comments if (c.get('body') or '').strip() == ask]
+        if asks and event_at is None:
+            raise Failed(f"the head event time is unknown, so comment {asks[-1]['id']} cannot be placed before or after it: nothing posted", 'read')
+        # One at the head event's own second is taken as asked: a duplicate comment is the worse error here.
+        return standing([c for c in asks if stamp(c['created_at']) >= stamp(event_at)], pr, ask)
 
-
-def request(repo, pr, head, not_before=None):
-    try:
-        out, ask = unasked(repo, pr, head, not_before)
-    except (Unusable, OSError) as e:
-        raise Failed(str(e), 'read')
-    if out:
-        return out
-    body, reset = ask
-    posted, back = post(pr, body)
-    return on_comment('requested', posted, at=back['created_at'], **full(body), **reset)
+    return in_turn(repo, pr, head, fresh)
 
 
 def post(pr, body):
@@ -368,7 +410,7 @@ def collect(argv):
         raise Unusable(f'--not-before takes a UTC time like 2026-10-13T11:00:00Z, with --request: {a.not_before!r}')
     repo = bind_repo(a.repo)
     try:
-        out = request(repo, a.pr, a.head, a.not_before) if a.request else trigger(a.pr, a.head)
+        out = request(repo, a.pr, a.head, a.not_before) if a.request else trigger(repo, a.pr, a.head)
     except Failed as e:
         out = {'outcome': 'failed', 'detail': str(e), **({'phase': e.phase} if a.request else {})}
     except (KeyError, TypeError, AttributeError) as e:
