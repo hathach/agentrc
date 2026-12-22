@@ -135,6 +135,7 @@ Board caveats (beyond the table):
   after; Ozone logged one `Invalid trace timestamp detected` at halt. One
   run does not clear the regression: repeat 3x plus the cdc_msc_throughput
   soak before calling the link clean.
+  Fly wires in place of the carrier capped TRACECLK at 24-40 MHz.
   **Other rates need a hand-built clock** (the compile definitions: the project's
   build contract). Measured: 180000 = 90 MHz TRACECLK, loaded eye
   +4000..+5000 ps (3/3); 240000 = **the J-Trace PRO V2 ceiling** (120 MHz
@@ -157,10 +158,9 @@ Board caveats (beyond the table):
   still until the clear); (b) compile-time pin-conflict checks — #error if
   the UART console lands on a trace pin GP1-5, #pragma message if the
   default I2C does. The console itself is full-duplex on GP12/13 (the
-  carrier routes it off GP0/1; the old TX-only fallback is gone with the
-  fly-wire rig). PCB A/B validation did remove the 12 mA fast-slew trace
-  pads (default pads pass 3/3 with a wider idle eye) — do not re-add
-  without fresh PCB evidence. A runtime clk_sys switch **silently
+  carrier routes it off GP0/1). PCB A/B validation removed the 12 mA
+  fast-slew trace pads (default pads pass 3/3 with a wider idle eye) — do
+  not re-add without fresh PCB evidence. A runtime clk_sys switch **silently
   truncates the capture at the switch** (no decoder error — profile just
   ends; verified 3/3 with a board_init-time 120->156 step), so nothing may
   re-switch the clock at runtime.
@@ -176,10 +176,7 @@ Board caveats (beyond the table):
   reference: the bootrom must run the IMAGE_DEF (setting SP/PC from the
   vector table bypasses it and the pico-sdk runtime never comes up). If
   the chip ends up wedged/un-attachable: J-Link `erase` + reset drops it
-  into BOOTSEL (2e8a:000f) for picotool. *Historical*: bring-up used a
-  fly-wire rig (same GPIO1-5 -> MIPI20 map) whose wire SI capped TRACECLK
-  at 24-40 MHz and motivated the removed workarounds; it is retired —
-  details in git history (the 48/80 MHz PLL rows left with it).
+  into BOOTSEL (2e8a:000f) for picotool.
 - **same54_xplained**: the CM4 trace unit is clocked from **GCLK channel 47
   (GCLK_CM4_TRACE)** — with it disabled the pins mux fine, TPIU/ETM arm
   fine, and the port stays perfectly silent (zero fetches, no errors);
