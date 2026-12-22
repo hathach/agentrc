@@ -5072,7 +5072,7 @@ class CiApproval(Case):
         with mock.patch.object(ci_approval, 'run_now', unreadable):
             got = self.approve(paths)
         self.assertEqual(self.outcomes(got), [(A, 'uncertain', False), (B, 'approved', False)])
-        self.assertRegex(got['runs'][0]['why'], 'never settled: not sent again; withheld: .*temporary read failure')
+        self.assertRegex(got['runs'][0]['why'], 'may have been sent and never settled: not sent again; withheld: .*temporary read failure')
         self.gh.approve_fails = {}
         self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'uncertain', False), (B, 'approved', False)])
         self.assertEqual(self.gh.approves, [A, B])
@@ -5108,7 +5108,7 @@ class CiApproval(Case):
         self.gh.runs[A].update(conclusion='cancelled')
         got = self.approve(paths, '--withhold', 'no hardware conflicts with approve-ci')
         self.assertEqual(self.outcomes(got), [(A, 'no-longer-held', False), (B, 'withheld', False)])
-        self.assertRegex(got['runs'][0]['why'], 'never settled, and the run no longer waits: withheld: the launcher withheld it')
+        self.assertRegex(got['runs'][0]['why'], 'may have been sent and never settled, and the run no longer waits: withheld: the launcher withheld it')
         self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'no-longer-held', False), (B, 'approved', True)])
         self.assertEqual(self.gh.approves, [A, B])
 
@@ -5177,9 +5177,11 @@ class CiApproval(Case):
         with self.assertRaises(KeyboardInterrupt):
             self.approve(paths)
         got = self.report()
-        self.assertEqual((got['coverage'], [(r['id'], r['outcome'], r['sent']) for r in got['runs']]),
-                         ('incomplete', [(A, 'uncertain', True), (B, 'not-processed', False)]),
+        self.assertEqual((got['coverage'], [(r['id'], r['outcome'], r.get('sent')) for r in got['runs']]),
+                         ('incomplete', [(A, 'uncertain', None), (B, 'not-processed', False)]),
                          'a batch cut after its first POST: the send, no outcome, and the run it never reached')
+        self.assertNotIn('sent', got['runs'][0], 'the receipts hold the send intent, not whether the POST went out')
+        self.assertRegex(got['runs'][0]['why'], 'may have been sent')
         error = 'gh: Bad Gateway (HTTP 502)'
         got = self.report({'error': error})
         self.assertEqual(self.reported(got['runs']), [(A, 'uncertain'), (B, 'withheld')])
@@ -5191,7 +5193,7 @@ class CiApproval(Case):
         ci_approval.append(receipts, {'kind': 'outcome', 'run': A, 'attempt': 1, 'outcome': 'withheld', 'sent': False, 'why': 'x'})
         got = self.report()
         self.assertEqual(self.reported(got['runs']), [(A, 'uncertain'), (B, 'withheld')])
-        self.assertRegex(got['runs'][0]['why'], 'never settled; the receipts read withheld: x')
+        self.assertRegex(got['runs'][0]['why'], 'may have been sent and never settled; the receipts read withheld: x')
 
     def read_approve(self, insp):
         """The approve record an approve that read `insp`, the current inspection, appends before its runs'."""

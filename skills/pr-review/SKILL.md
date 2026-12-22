@@ -122,10 +122,10 @@ grant or assessment of this PR and head to record, or with an unreadable receipt
 the launcher keeps that line in a file for `ci_approval.py report --step-result`, which gives it as why each run is
 withheld (§4 step 7). An `approve` that ends with no output line (killed or crashed) leaves no line to keep: the
 launcher runs `report` without `--step-result`, which reads the inspection no approve record read as `not-approved`,
-each inspected run `not-processed` unless an earlier approve settled it, or `uncertain` when an earlier POST was sent
-and never settled, and earlier approves apart; an approve that recorded before dying reads `approve`, with `coverage`
-`incomplete` when it stopped before some runs. An approval is never a HIL row or green CI: the run reads CI as it
-stands after it (§4 step 1).
+each inspected run `not-processed` unless an earlier approve settled it, or `uncertain` when an earlier POST may have
+been sent and never settled, and earlier approves apart; an approve that recorded before dying reads `approve`,
+with `coverage` `incomplete` when it stopped before some runs. An approval is never a HIL row or green CI: the run reads
+CI as it stands after it (§4 step 1).
 
 ## 2. Read the choices
 

@@ -50,8 +50,8 @@ and the run again after it. Each run ends:
   our approval;
 - withheld: not sent, `why` naming the check that failed; a moved head, another PR on it or a changed fingerprint
   withholds every run left. A run whose earlier POST never settled is read again instead: no-longer-held or uncertain.
-A run approved or no longer held is not sent again, nor one whose POST was sent and never settled (uncertain, or a run
-that died in it), which is only read again, whatever a later approve withheld. A new run or attempt needs a new
+A run approved or no longer held is not sent again, nor one whose POST may have been sent and never settled (uncertain,
+or a run that died in it), which is only read again, whatever a later approve withheld. A new run or attempt needs a new
 inspection and assessment.
 
 The receipts, ci-approval.jsonl beside the inspection, are appended, never rewritten: each approve's grant, assessment,
@@ -522,7 +522,7 @@ def approve_run(repo, pr, head, row, prior, insp, receipts):
     if not awaiting_approval(got):
         return 'no-longer-held', f"it reads {got.get('status')}/{got.get('conclusion')}, no longer held", False, False
     if prior in UNSETTLED:
-        return 'uncertain', 'an earlier POST was sent and never settled, and the run still waits: not sent again', False, False
+        return 'uncertain', 'an earlier POST may have been sent and never settled, and the run still waits: not sent again', False, False
     return (*send(repo, row, head, receipts), False)
 
 
@@ -582,9 +582,10 @@ def approve(a, repo):
                 stop = why if halt else None
             if outcome == 'withheld' and prior.get(key) in UNSETTLED:
                 if still_held(repo, r, head) is False:
-                    outcome, why = 'no-longer-held', f'an earlier POST was sent and never settled, and the run no longer waits: withheld: {why}'
+                    outcome, why = 'no-longer-held', ('an earlier POST may have been sent and never settled, and the run no longer waits: '
+                                                      f'withheld: {why}')
                 else:
-                    outcome, why = 'uncertain', f'an earlier POST was sent and never settled: not sent again; withheld: {why}'
+                    outcome, why = 'uncertain', f'an earlier POST may have been sent and never settled: not sent again; withheld: {why}'
             append(receipts, {'kind': 'outcome', 'at': now(), 'run': r['id'], 'attempt': r['attempt'], 'outcome': outcome,
                               'sent': sent, 'why': why})
             rows.append({**row, 'outcome': outcome, 'sent': sent, **({'why': why} if why else {})})
@@ -616,7 +617,7 @@ def outcomes_of(records):
     for r in records:
         key = (r.get('run'), r.get('attempt'))
         if r.get('kind') == 'send':
-            got[key] = ('uncertain', 'its POST was sent and no outcome was recorded after it', True)
+            got[key] = ('uncertain', 'its POST may have been sent: no outcome was recorded after it', None)
         elif r.get('kind') == 'outcome':
             got[key] = (r['outcome'], r.get('why'), r.get('sent'))
     return got
@@ -674,14 +675,15 @@ def report(a, repo):
     elif 'error' in ended:
         out.update(result='error', error=ended['error'])
         for key in names:
-            runs[key] = (('uncertain', f"an earlier POST was sent and never settled: not sent again; withheld: {ended['error']}", None)
+            runs[key] = (('uncertain', f"an earlier POST may have been sent and never settled: not sent again; withheld: {ended['error']}", None)
                          if states.get(key) in UNSETTLED else ('withheld', ended['error'], False))
     else:
         out['result'] = 'none'
     for key, state in states.items():
         if state in UNSETTLED and runs.get(key, ('',))[0] != 'uncertain':
             was = runs.get(key)
-            runs[key] = ('uncertain', 'an earlier POST was sent and never settled' + (f'; the receipts read {was[0]}: {was[1]}' if was else ''), None)
+            runs[key] = ('uncertain', 'an earlier POST may have been sent and never settled' +
+                         (f'; the receipts read {was[0]}: {was[1]}' if was else ''), None)
     return {**out, 'runs': [run_report(k, names, *v) for k, v in runs.items()], 'earlier': earlier}
 
 
