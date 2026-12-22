@@ -2543,6 +2543,8 @@ const triggerCodeRabbit = async (cycle, r, bots, ended, held) => {
   }
   if (limited(cr)) return requestCodeRabbit(cycle, r, cr, ended, held)
   if (manual || reviewFailed(cr) || nothingToReview(cr)) await requestCodeRabbit(cycle, r, cr, ended, held)
+  // A request waiting for its turn is still to make: an earlier tick's spent cap does not end the wait.
+  if (cr.turnWait) return
   // Waits like a queued bot, its cap counted from the latest ask; working and reviewed go by settleBots alone. Any skip or
   // failed review after the ask is waited on too: the one asked about reads so until CodeRabbit starts again.
   const asks = [reviewClock.triggeredAt, reviewClock.request && reviewClock.request.at].filter(t => typeof t === 'string')
