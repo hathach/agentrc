@@ -164,8 +164,9 @@ with the cleanup outside gdb (builds without the end-of-stack watchpoint, 2026-1
   the debug module's active flag surviving core resets (inferred from the boot loops, not read from the hardware; TRM
   6567 defines `ASSIST_DEBUG_CORE_0_DEBUG_MODULE_ACTIVE` as a status bit and does not say). A FreeRTOS build with the
   end-of-stack watchpoint makes that call on every context switch.
-- Host side: a USJ shares the hub with other DUTs on a bench; a wedge there is recovered per device (unbind, authorize,
-  port power), never by a hub or controller reset that carries the other boards.
+- Host side: a USJ shares the hub with other DUTs on a bench. Recover a wedged one only through the `usb-kernel-recover`
+  skill: a raw unbind, `authorized` write or port power-off can block on a held lock and spread the wedge, and a hub or
+  controller reset carries the other boards.
 
 ### After an abnormal end
 
