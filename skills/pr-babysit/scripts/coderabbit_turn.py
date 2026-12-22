@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""The turn order of this host's pr-babysit launches waiting out CodeRabbit's rate limit (#664), which
+coderabbit_trigger.py --request takes its turn from.
+
+CodeRabbit's included reviews come one about every hour for all of an account's repositories, so launches that each ask
+at the reset race for it. Launches on one host share a record per repository owner,
+
+  ${XDG_STATE_HOME:-~/.local/state}/agentrc/pr-babysit/coderabbit/<owner>.json
+
+  {"version": 1,
+   "asked": {"at", "key", "head", "commentId"} | null,
+   "entries": {"<owner>/<repo>#<pr>": {"head", "joined", "seen", "due", "again"}}}
+
+which the caller reads and writes under facts.locked, held from this read to its POST's receipt. The owner is the
+coordination scope, not a reading of CodeRabbit's account mapping: owners that share one allowance still race, and so do
+asks typed by hand, launches on another host, and the tick and once-per-head requests, which take no turn here.
+
+An entry is a PR's wait for a review of `head`: `joined` when its launch first called for that head, which orders the
+entries (a call for another head joins again, at the back), `seen` its last call, `due` the earliest time its own clock
+lets it ask, `again` the time it was last told to call. `asked` is the last ask a launch here made or found standing.
+The front may ask once it is due, each later entry GRACE after the one ahead, and none within an hour and MARGIN of
+`asked`. So a front that does not ask (a launch that ended, or is late) costs the rest GRACE: it keeps its place and is
+dropped STALE after the later of its last call and `again`, the entry `asked` names GRACE after it, as a refused one
+calls again by then and a reviewed one never does. An entry that returns after it was due to be dropped joins again, at
+the back. `asked` is written before the POST with no comment id, so a lost answer is not asked over; such a claim blocks
+GRACE longer, for a POST that lands after its script died.
+
+Times are UTC as GitHub writes them. A record that does not read in this shape is Unusable: it is never replaced by an
+empty one, which would let every launch ask at once.
+"""
+
+import os
+import re
+import sys
+from datetime import timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from facts import Unusable, read_record, synced_dirs, utc  # noqa: E402
+from harvest import stamp  # noqa: E402
+
+VERSION = 1
+HOUR = timedelta(hours=1)
+# Asked a minute past the reset, not at it, as pr-babysit naps to it.
+MARGIN = timedelta(minutes=1)
+GRACE = timedelta(minutes=5)
+STALE = timedelta(minutes=90)
+ISO = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ')
+OWNER = re.compile(r'[A-Za-z0-9-]+')
+
+
+def parsed(text):
+    """TEXT as a time; ValueError unless it is a real UTC time written as GitHub writes one."""
+    if not isinstance(text, str) or not ISO.fullmatch(text):
+        raise ValueError(f'not a UTC time: {text!r}')
+    return stamp(text)
+
+
+def iso(at):
+    return utc(at.timestamp())
+
+
+def record_path(repo):
+    """The turn record REPO's launches share: one per repository owner."""
+    owner = repo.split('/')[0]
+    if not OWNER.fullmatch(owner):
+        raise Unusable(f'no repository owner to key the CodeRabbit turn record by in {repo!r}')
+    state = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state')
+    return state / 'agentrc' / 'pr-babysit' / 'coderabbit' / f'{owner.lower()}.json'
+
+
+def valid(record):
+    try:
+        asked, entries = record['asked'], record['entries']
+        if record['version'] != VERSION or not isinstance(entries, dict):
+            return False
+        if asked is not None:
+            parsed(asked['at'])
+            if not isinstance(asked['key'], str) or not isinstance(asked['head'], str) or \
+                    not (asked['commentId'] is None or isinstance(asked['commentId'], int)):
+                return False
+        for e in entries.values():
+            if not isinstance(e['head'], str):
+                return False
+            for member in ('joined', 'seen', 'due', 'again'):
+                parsed(e[member])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
+def load(path):
+    """The record at PATH, an empty one when there is none yet, the directories locked() made for it then durable, so a
+    first claim survives a host crash; on every such call, as an earlier one may have stopped before its sync."""
+    record = read_record(path)
+    # A file holding JSON null reads as None too, and is no empty record.
+    if record is None and not path.exists():
+        synced_dirs(path.parents[1])  # write_record syncs coderabbit/ itself
+        return {'version': VERSION, 'asked': None, 'entries': {}}
+    if not valid(record):
+        raise Unusable(f'{path} does not read as a CodeRabbit turn record: nothing is asked until it is repaired or moved aside')
+    return record
+
+
+def spent_until(asked):
+    """When the window ASKED spent is over, None when nothing was asked."""
+    if asked is None:
+        return None
+    return parsed(asked['at']) + HOUR + MARGIN + (GRACE if asked['commentId'] is None else timedelta(0))
+
+
+def take(record, key, head, due, now):
+    """The time KEY may ask for HEAD, its entry refreshed in RECORD at NOW with DUE and the stale entries dropped."""
+    entries, asked = record['entries'], record['asked']
+    asker = asked and (asked['key'], asked['head'])
+    for k in [k for k, e in entries.items()
+              if max(parsed(e['seen']), parsed(e['again'])) + (GRACE if (k, e['head']) == asker else STALE) <= now]:
+        del entries[k]
+    mine = entries.get(key)
+    if not mine or mine['head'] != head:
+        mine = entries[key] = {'head': head, 'joined': iso(now)}
+    mine.update(seen=iso(now), due=iso(due))
+    floor = spent_until(asked)
+    at = None
+    for k, e in sorted(entries.items(), key=lambda item: (item[1]['joined'], item[0])):
+        own = max(t for t in (parsed(e['due']), floor) if t)
+        at = own if at is None else max(own, at + GRACE)
+        if k == key:
+            break
+    mine['again'] = iso(at)
+    return at
+
+
+def claim(record, key, head, at, comment_id=None):
+    """The window spent by KEY's ask for HEAD at AT: before the POST with no comment id, then as the comment reads back."""
+    record['asked'] = {'at': iso(at), 'key': key, 'head': head, 'commentId': comment_id}

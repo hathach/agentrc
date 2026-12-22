@@ -223,6 +223,18 @@ def fsync_dir(path):
         os.close(fd)
 
 
+def synced_dirs(directory):
+    """fsync directory, where a file was renamed in, and each ancestor up to the root: a rename or mkdir is durable only
+    once its parent's entry is, and which of them this or an earlier attempt made is unknown. One this user can neither
+    open nor write, as /home may be, is passed over: no attempt of theirs made an entry in it."""
+    for d in (directory, *directory.parents):
+        try:
+            fsync_dir(d)
+        except PermissionError:
+            if os.access(d, os.W_OK, effective_ids=True):  # the ids os.open goes by
+                raise
+
+
 def record_dir(kind):
     """pr-babysit/<kind> under the checkout's git common dir, where a script keeps the records of what it sent; each
     directory on it durable in its parent on every call, so one an earlier call made and did not sync is synced too."""

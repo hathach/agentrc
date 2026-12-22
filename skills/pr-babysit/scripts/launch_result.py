@@ -45,7 +45,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
 import windows  # noqa: E402
-from facts import Parser, Unusable, git, report, unpacked  # noqa: E402
+from facts import Parser, Unusable, git, report, synced_dirs, unpacked  # noqa: E402
 from state_transfer import MAX  # noqa: E402
 
 CONDENSED = ('history', 'observation', 'state')
@@ -126,6 +126,11 @@ STALLED = {
                              "requirement; GitHub refuses the merge until it passes, and that decision is the user's",
     'github-rate-limited': 'GitHub refused a call for a rate limit (`rateLimit`): relaunch from the stateRef after its resetAt, '
                            'or after a few minutes for a secondary limit',
+    'coderabbit-rate-limited': 'CodeRabbit stayed rate-limited on the head, and `waitHours` hours after the limit was first seen '
+                               '(`limitedSince`) ended before this launch could ask again (its turn among this host\'s launches: '
+                               '`coderabbitAsk.nextAt`), so nothing more was asked: a relaunch from the stateRef stops the same way, and '
+                               'waits on only with a larger coderabbitWaitHours, which the user grants by asking to keep waiting; '
+                               "shipping the head unreviewed is the user's decision",
     'unactionable': 'the launch found nothing to act on: relaunch only on a named change (a push, a review, a CI result)',
     'fixes-withheld': 'the fixes named in `withheld` needed a path the launch may not change (a protected one) or had no file '
                       'scope it could determine, so no writer got them; the verified fixes beside them, if any, were pushed '
@@ -202,6 +207,9 @@ def relaunch_ask(ask):
     already spent)."""
     if ask.get('relaunchAsks') == 'tick':
         return 'it skipped the head for a manual review and this run never ticked its box on it: a relaunch with coderabbitTrigger ticks it once'
+    if ask.get('relaunchAsks') == 'request' and ask.get('pastWait') is True:
+        return (f"it is rate-limited and the run's coderabbitWaitHours ran out before it could ask again (its turn: {ask.get('nextAt')}): "
+                "a relaunch stops coderabbit-rate-limited unless it is given a larger one, the user's to grant")
     if ask.get('relaunchAsks') == 'request' and 'nextAt' in ask:
         asked = sum(a.get('requests') or 0 for a in ask.get('asked') or [] if a.get('ask') == 'request')
         when = f"next after {ask['nextAt']}" if ask['nextAt'] else 'next once a launch dates the limit'
@@ -494,7 +502,7 @@ def summarize(output, output_path, state_ref=None, tree=None, keys=False):
                 blockers.append(GREPTILE_RETRY)
             elif result.get('reason') in STALLED:
                 blockers.append(STALLED[result['reason']])
-            if ask:
+            if ask and result.get('reason') != 'coderabbit-rate-limited':
                 notes.append(f'CodeRabbit has not reviewed the head; {relaunch_ask(ask)}')
         if result.get('reason') == 'ci-stuck' and isinstance(result.get('ciRecovery'), dict):
             blockers.append(ci_recovery(result['ciRecovery']))
@@ -564,20 +572,6 @@ def summarize(output, output_path, state_ref=None, tree=None, keys=False):
         notes.append('this launch returned no new state: continue from the stateRef it was given')
         summary['pinned'] = pinned_by(state_ref, notes)
     return summary
-
-
-def synced_dirs(directory):
-    """fsync directory, where a file was renamed in, and each ancestor up to the root: a rename or mkdir is durable only
-    once its parent's entry is, and which of them this or an earlier attempt made is unknown. Skipped on Windows, where
-    os.open cannot open a directory."""
-    if os.name == 'nt':
-        return
-    for d in (directory, *directory.parents):
-        fd = os.open(d, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
 
 
 def kept(output_path, digest):

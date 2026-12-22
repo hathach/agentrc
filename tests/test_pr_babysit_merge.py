@@ -406,6 +406,38 @@ class MergeTest(unittest.TestCase):
         self.world.inventory.update(status='red', checks=[{'name': 'build'}])
         self.assertBlocked(self.run_it(stopped(), '--waive', 'coderabbit'), '^ci: status red')
 
+    def test_a_waiver_of_coderabbit_lifts_its_rate_limited_stop(self):
+        observation = launch_output()['result']['observation']
+        limited = bot('coderabbit', 'settled', None, 'limited')
+        def stopped(**over):
+            return launch_output(None, {'status': 'blocked', 'pass': False, 'reason': 'coderabbit-rate-limited', 'head': HEAD, 'bots': [limited],
+                                        'waitHours': 6, 'limitedSince': '2026-12-21T10:00:00Z',
+                                        'coderabbitAsk': {'relaunchAsks': 'request', 'asked': [], 'nextAt': '2026-12-21T16:27:00Z', 'pastWait': True}, **over})
+        unsettled = {**observation, 'reviews': {**observation['reviews'], 'findings': [
+            {'findingId': '1#1', 'commentId': 1, 'commentDigest': 'd1', 'verdict': 'valid'}]}}
+        red = {'status': 'red', 'checks': [{'name': 'build'}]}
+        cases = {
+            'waived': (('coderabbit',), stopped(), {}, None),
+            'no waiver': ((), stopped(), {}, 'stopped coderabbit-rate-limited'),
+            'the other bot waived': (('greptile',), stopped(), {}, 'stopped coderabbit-rate-limited'),
+            'a second bot it names unwaived': (('coderabbit',), stopped(bots=[limited, bot('greptile', 'absent', None)]), {}, 'stopped coderabbit-rate-limited'),
+            'a reviews lane': (('coderabbit',), stopped(observation={**observation, 'lane': 'reviews'}), {}, 'lane reviews'),
+            'an unsettled finding': (('coderabbit',), stopped(observation=unsettled), {}, r'finding\(s\) 1#1 of its last harvest'),
+            'red CI': (('coderabbit',), stopped(), red, '^ci: status red'),
+            "a rate limit under the other bot's name": (('greptile',), stopped(reason='greptile-rate-limited', bots=[bot('greptile', 'settled', None, 'limited')]), {},
+                                                        'stopped greptile-rate-limited'),
+        }
+        for name, (waive, output, inventory, pattern) in cases.items():
+            with self.subTest(name):
+                self.world.__init__()
+                self.world.fresh['bots'][0] = limited
+                self.world.inventory.update(inventory)
+                got = self.run_it(output, *(a for w in waive for a in ('--waive', w)))
+                if pattern:
+                    self.assertBlocked(got, pattern)
+                else:
+                    self.assertEqual((got['outcome'], got['blockers'], got['waived']), ('ready', [], ['coderabbit']), got)
+
     def test_review_evidence_changed_since_the_launch(self):
         self.world.fresh['fingerprint'] = FP[:-1] + '1'
         self.assertBlocked(self.run_it(None, '--merge'), '^fingerprint: .*relaunch a `both` launch')

@@ -490,6 +490,9 @@ class LaunchResultTest(unittest.TestCase):
                 ({'relaunchAsks': 'request', 'asked': [{'ask': 'request', 'at': None, 'requests': 1}], 'nextAt': '2026-10-23T03:08:00Z'},
                  'next after 2026-10-23T03:08:00Z (1 request attempt on this head so far)'),
                 ({'relaunchAsks': 'request', 'asked': [], 'nextAt': '2026-10-23T02:08:00Z'}, 'next after 2026-10-23T02:08:00Z'),
+                ({'relaunchAsks': 'request', 'asked': [], 'nextAt': '2026-10-23T09:08:00Z', 'pastWait': True},
+                 "the run's coderabbitWaitHours ran out before it could ask again (its turn: 2026-10-23T09:08:00Z): a relaunch stops "
+                 'coderabbit-rate-limited'),
                 ({'relaunchAsks': 'request', 'asked': [], 'nextAt': None}, 'it is rate-limited, and a launch with coderabbitTrigger waits it out, '
                  'commenting `@coderabbitai review` once per reset window, next once a launch dates the limit'),
                 ({'relaunchAsks': 'request', 'asked': [{'ask': 'tick', 'at': None}], 'retryAt': None},
@@ -512,6 +515,12 @@ class LaunchResultTest(unittest.TestCase):
                     s = self.run_it(data)[1]
                     self.assertEqual(s['notes'], [says])
                     self.assertFalse([b for b in s['blockers'] if 'CodeRabbit' in b], s['blockers'])
+        # #664: a wait that ran out is no ask to relaunch for, and says nothing of waiting it out.
+        data = stopped({'relaunchAsks': 'request', 'asked': [], 'nextAt': '2026-10-23T08:08:00Z', 'pastWait': True})
+        data['result'].update(reason='coderabbit-rate-limited', waitHours=6, limitedSince='2026-10-23T01:00:00Z')
+        s = self.run_it(data)[1]
+        self.assertEqual((s['blockers'], s['notes']), ([launch_result.STALLED['coderabbit-rate-limited']], []))
+        self.assertIn('waits on only with a larger coderabbitWaitHours, which the user grants', s['blockers'][0])
         # An output without the record: a failed tick leaves nothing on the PR, so its ask cannot be read there.
         blockers = self.run_it(stopped(None))[1]['blockers']
         self.assertEqual(len(blockers), 1, blockers)
