@@ -6,8 +6,9 @@
 chief's, under its merge exception (agents/chief.md): URL and BRANCH are the PR and base branch the grant names,
 FILE the last launch's saved Workflow output and D its stateDigest. Every condition is read again here: the launch
 (complete, a `both` lane, pass, or a `both` launch blocked only on the `<bot>-unreviewed` stop of bots --waive names,
-every finding of its last harvest settled in its state; no blocker launch_result.py reads, no deferral, hold, reply
-debt or pending publication, its state matching D and its own digest, pinned to that PR), one head everywhere (the
+or, CodeRabbit among them, on `coderabbit-rate-limited`, every finding of its last harvest settled in its state;
+no blocker launch_result.py reads, no deferral, hold, reply debt or pending publication, its state matching D and
+its own digest, pinned to that PR), one head everywhere (the
 checkout's, the state's, the reviewed one, the reviews', CI's and the PR's), a fresh harvest (harvest.py with the
 launch's reviewers, from its fingerprint: the same fingerprint, CodeRabbit and Greptile both `reviewed` on the head
 and in its auto-run list, but for a bot --waive names: the owner's word that the merge goes without it, which a bot
@@ -73,10 +74,11 @@ def state_digest(state):
 
 
 def waived_stop(result, obs, waived):
-    """The bot whose `<bot>-unreviewed` stop the owner waived, else None: a `both` launch blocked on that stop alone, every
-    bot it names unreviewed waived."""
+    """The bot whose `<bot>-unreviewed` stop, or `coderabbit-rate-limited`, the owner waived, else None: a `both` launch
+    blocked on that stop alone, every bot it names unreviewed waived."""
     named = [b.get('bot') for b in result.get('bots') or [] if isinstance(b, dict)]
-    bot = next((b for b in waived if result.get('reason') == f'{b}-unreviewed'), None)
+    stops = {'coderabbit-rate-limited': 'coderabbit', **{f'{b}-unreviewed': b for b in BOTS}}
+    bot = stops.get(result.get('reason'))
     if bot in named and set(named) <= set(waived) and (result.get('status'), result.get('pass'), obs.get('lane')) == ('blocked', False, 'both'):
         return bot
     return None
