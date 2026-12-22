@@ -5,6 +5,7 @@ import io
 import json
 import ntpath
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -205,6 +206,7 @@ class FoldTest(unittest.TestCase):
                      ['+refs/heads/*:refs/remotes/other/*']),
                  'a pruned tag': ([], ['+refs/heads/none/*:refs/remotes/origin/*'],
                                   ['+refs/heads/*:refs/remotes/other/*'])}
+        batches = tuple(map(int, re.search(r'(\d+)\.(\d+)', self.git('version')).groups())) >= (2, 51)
         for case, (setup, ours, theirs) in cases.items():
             with self.subTest(case):
                 for ref in self.git('for-each-ref', '--format=%(refname)', 'refs/shared', 'refs/remotes',
@@ -223,7 +225,7 @@ class FoldTest(unittest.TestCase):
                                        ('remote.other.pruneTags', 'true')):
                         self.git('config', key, value)
                 code, out = self.plan()
-                if case == 'a symbolic destination in one fetch' and code:
+                if case == 'a symbolic destination in one fetch' and batches and code:
                     self.refused((code, out), 'cannot fetch origin, so what it holds is unknown')
                     continue
                 self.assertEqual((code, out['onto'], [c['sha'] for c in out['commits']]), (0, pushed, [later]), out)
