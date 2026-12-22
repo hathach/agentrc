@@ -10,7 +10,8 @@
   `@AGENTS.md`; the `arduino` skill's Adding a library has the layout.
 
 # Working rules
-Bias toward caution over speed. For trivial tasks, use judgment.
+Match caution to the consequences and reversibility of the action. For trivial
+tasks, use judgment.
 
 - Think first: state assumptions; ask if unclear; when a choice matters, name
   it and recommend one rather than picking silently or surveying every option.

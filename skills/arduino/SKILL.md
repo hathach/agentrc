@@ -1,6 +1,6 @@
 ---
 name: arduino
-description: Shared mechanics of an Arduino library's or core's build and HIL contracts (Adafruit TinyUSB Arduino, Adafruit SPIFlash, the Adafruit SAMD core) - arduino-cli builds against the checkout, prepared dependencies, the HIL build record, the HIL harness and its remote runs. Use when a library's or core's build or HIL contract names it, when adding agent build/HIL support to another Arduino library or core, or when a record, dependency or identity refusal from one of those contracts needs explaining; also before changing those libraries' C/C++ (format rules).
+description: Shared mechanics of an Arduino library's or core's build and HIL contracts - arduino-cli builds against the checkout, prepared dependencies, the HIL build record, the HIL harness and its remote runs. Use when a library's or core's build or HIL contract names it, when adding agent build/HIL support to another Arduino library or core, or when a record, dependency or identity refusal from one of those contracts needs explaining; also before changing Adafruit TinyUSB Arduino's or Adafruit SPIFlash's C/C++ (format rules).
 ---
 
 # arduino — the shared Arduino library contract mechanics
@@ -135,7 +135,8 @@ retries, recovery) apply unchanged; these scripts load its `hil_*` scripts throu
   the hook's `exclude` list; CI runs the same hook. Format through it, never a `clang-format` from `PATH` (another
   version formats differently): `pre-commit run --files <changed files>` rewrites them in place and reports failed
   when it changed any; read the rewrite.
-- Neither library has a `.clang-format`, so clang-format falls back to LLVM style; never add one or copy tinyusb's.
+- Neither Adafruit TinyUSB Arduino nor Adafruit SPIFlash has a `.clang-format`, so clang-format falls back to LLVM
+  style; never add one or copy tinyusb's.
   clang-format takes the first `.clang-format` above the file, so format only in a checkout with none above its root
   (`~/Arduino/libraries/<lib>`, its `.worktrees/`): one nested under tinyusb or a core's `libraries/` (arduino-esp32
   has its own) formats in that tree's style, and v15 cannot parse tinyusb's file.

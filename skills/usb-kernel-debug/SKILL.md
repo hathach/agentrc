@@ -13,7 +13,7 @@ Two kernel facilities, by the role Linux plays in the link:
 | gadget peer    | no — a UDC has no usbmon         | yes — `dwc2`/`dwc3` + `udc_core` + `libcomposite` |
 
 Neither sees inside the device's firmware or the wire itself: pair this
-with a wire sniffer (the `usb-sniffer` skill, if installed) and target-side
+with a wire sniffer (the `usb-sniffer` skill) and target-side
 debugging (GDB on the MCU) for those.
 
 On the host of a rig another account owns (Rig owners of the shared `hil`
