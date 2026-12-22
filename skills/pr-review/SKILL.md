@@ -272,7 +272,7 @@ sequence:
    the boards withheld and why.
 
 Then `ledger.py next` names each step, from the ledger, the PR's live head and the files the run has so far: pass
-`--head` (the run's last prepare's), `--publish` (the request's words), `--token` when `lock.token` is set, and
+`--head` (the run's last prepare's), `--publish` (the request's words), `--token <lock.token>`, and
 `--review-output`, `--manifest` and `--babysit-reading` once they exist. Do its step and run it again until it names
 `report`. Run its `argv` yourself, never through a unit; a command that exits 2, and a `blocked` step, which the
 recipe does not settle, go to step 7 with their error or `why`.
@@ -341,7 +341,7 @@ recipe does not settle, go to step 7 with their error or `why`.
    stands and blocks, which only the human clears; resolved threads do not
    clear it. A pr-babysit stop `ci-awaiting-approval` names the approver as the next step: a request naming
    `approve-ci` (§1).
-8. When `lock.token` is set, `prepare.py --release --pr N --token <it>`,
+8. `prepare.py --release --pr N --token <lock.token>`,
    whatever the run ended with. A run killed before this step keeps the lock,
    and so the tree, until it is released by hand.
 
