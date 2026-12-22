@@ -35,8 +35,8 @@ beside this skill), a core.hooksPath that is empty, holds `..`, or is relative a
 untracked or ignored under it, with no link or special file on its way or under it, and the same names, bytes and
 executability in every group's rebuilt tree as in the checkout (a layout the script cannot prove is left to the user;
 what a hook reads outside that folder is not compared), a hooks path, the name of a remote or of a ref the fold reads, a
-fetch refspec, or a commit's author or message once git re-encodes it, that is not UTF-8, and git's location variables
-set (GIT_DIR, GIT_INDEX_FILE, ...: a hook's environment).
+fetch refspec, or a commit's author or message once git re-encodes it, that is not UTF-8, a given message UTF-8 cannot
+encode (a lone surrogate), and git's location variables set (GIT_DIR, GIT_INDEX_FILE, ...: a hook's environment).
 
 stdout ends with one JSON line. plan: {"outcome": "planned" | "nothing", "branch", "base", "head", "onto", "commits":
 [{"sha", "subject", "author", "date", "paths"}], "remotes", "alsoOn"}, onto the parent the range would be rebuilt on,
@@ -271,6 +271,11 @@ def read_groups(path):
 
 
 def checked(message, n):
+    try:
+        message.encode('utf-8')
+    except UnicodeEncodeError as e:
+        # JSON's \ud800 escape names a lone surrogate
+        raise Refused(f'group {n}: its message is not valid Unicode: {e}') from None
     subject = message.split('\n', 1)[0].strip()
     if not subject:
         raise Refused(f'group {n}: its message has no subject')

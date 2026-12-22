@@ -59,10 +59,28 @@ class FoldTest(unittest.TestCase):
         hook.write_text(f'#!/bin/sh\n{body}\n')
         hook.chmod(0o755)
 
-    def run_script(self, *argv, env=ENV, cwd=None):
+    def state(self):
+        """What a refusal leaves alone: HEAD and its branch, the index, the worktrees' number, the checkout's files."""
+        def read(*argv):
+            # bytes: a branch or folder name may not be UTF-8
+            return subprocess.run(['git', *argv], cwd=self.repo, env=ENV, check=True, capture_output=True).stdout
+        files = {}
+        for path in self.repo.rglob('*'):
+            name = path.relative_to(self.repo)
+            if name.parts[0] != '.git' and (path.is_symlink() or path.is_file()):
+                files[str(name)] = (path.lstat().st_mode, os.readlink(path) if path.is_symlink() else path.read_bytes())
+        return {'head': read('rev-parse', 'HEAD', '--symbolic-full-name', 'HEAD'), 'index': read('ls-files', '-s'),
+                'worktrees': len(read('worktree', 'list').splitlines()), 'files': files}
+
+    def run_script(self, *argv, env=ENV, cwd=None, hook_moves=False):
+        """The script's exit code and JSON line; a refusal must leave state() as it was, unless a hook_moves it."""
+        before = self.state()
         done = subprocess.run([sys.executable, str(SCRIPT), *argv], cwd=cwd or self.repo, env=env,
                               capture_output=True, encoding='utf-8')
-        return done.returncode, json.loads(done.stdout.splitlines()[-1])
+        out = json.loads(done.stdout.splitlines()[-1])
+        if out['outcome'] == 'refused' and not hook_moves:
+            self.assertEqual(self.state(), before, f'changed by a refusal: {out}')
+        return done.returncode, out
 
     def plan(self, base=None):
         return self.run_script('plan', '--base', base or self.base)
@@ -87,12 +105,11 @@ class FoldTest(unittest.TestCase):
                 self.commit('fix the reader', msc='1\n2\n'), self.commit('fix the parser', hid='1\n2\n')]
 
     def refused(self, result, *said):
-        """A refusal naming said, the branch, its worktrees and its files as they were."""
+        """A refusal naming said; run_script checked that it changed nothing."""
         code, out = result
         self.assertEqual((code, out['outcome']), (2, 'refused'), out)
         for phrase in said:
             self.assertIn(phrase, out['error'])
-        self.assertEqual(len(self.git('worktree', 'list').splitlines()), 1, 'the temporary worktree is gone')
 
     def test_plan_lists_only_what_no_remote_or_base_holds(self):
         pushed = self.commit('pushed', b='b\n')
@@ -612,20 +629,20 @@ class FoldTest(unittest.TestCase):
         commits = self.series()
         self.hook('echo "the hook ran" >&2; exit 1')
         old, groups = self.head(), self.groups_file(commits)
-        odd = self.repo.with_name(os.fsdecode(b'caf\xe9'))
+        plain, odd = self.repo, self.repo.with_name(os.fsdecode(b'caf\xe9'))
         for case, path in (('unset', None), ('absolute', str(odd / '.git' / 'hooks')), ('relative', '.hooks')):
             with self.subTest(case):
                 self.git('reset', '-q', '--hard', old)
                 if path:
                     self.git('config', 'core.hooksPath', path)
                 try:
-                    self.repo.rename(odd)
+                    self.repo = plain.rename(odd)
                 except OSError:
                     self.skipTest('this filesystem refuses a non-UTF-8 name')
                 try:
-                    result = self.run_script('apply', '--groups', groups, cwd=odd)
+                    result = self.run_script('apply', '--groups', groups)
                 finally:
-                    odd.rename(self.repo)
+                    self.repo = odd.rename(plain)
                 self.refused(result, 'not UTF-8')
                 self.assertEqual(self.head(), old)
 
@@ -707,11 +724,9 @@ class FoldTest(unittest.TestCase):
         self.make_branch(b'caf\xe9', old)
         self.git('branch', 'caf\ufffd', old)   # what a replaced byte would name
         self.git('checkout', '-q', b'caf\xe9')
-        results = self.plan(), self.apply(commits)
+        self.refused(self.plan(), 'not UTF-8')
+        self.refused(self.apply(commits), 'not UTF-8')
         self.assertEqual((self.head(), self.git('rev-parse', 'refs/heads/caf\ufffd').strip()), (old, old))
-        self.git('checkout', '-q', 'task')   # refused lists the worktrees, their branches named
-        for result in results:
-            self.refused(result, 'not UTF-8')
 
     def test_metadata_that_is_not_utf8_refuses(self):
         made = self.commit('to be redone', b='1\n')
@@ -743,6 +758,8 @@ class FoldTest(unittest.TestCase):
                  self.apply({'commits': commits, 'message': 'fixup! x'})),
                 (('group 1: its message has no subject',), self.apply({'commits': commits, 'message': '\nbody'})),
                 (('group 1: its message has no subject',), self.apply({'commits': commits, 'message': ''})),
+                (('group 1: its message is not valid Unicode',),
+                 self.apply({'commits': commits, 'message': 'x \ud800'})),
                 (('group 2: its message credits an agent or links a session',),
                  self.apply([reader, fix_reader],
                             {'commits': [parser, fix_parser],
@@ -823,7 +840,9 @@ class FoldTest(unittest.TestCase):
             self.git('fetch', '-q', '--prune', 'origin')
             self.hook(f'{ELSEWHERE}\ncd "{self.repo.as_posix()}" && [ -f later ] || '
                       '{ echo l > later && git add later && git commit -q --no-verify -m later; }')
-            self.refused(self.apply([reader, fix_reader], [parser, fix_parser]), 'changed while folding')
+            groups = self.groups_file([reader, fix_reader], [parser, fix_parser])
+            self.refused(self.run_script('apply', '--groups', groups, hook_moves=True), 'changed while folding')
+            self.assertEqual(self.state()['worktrees'], 1, 'the temporary worktree is gone')
             self.assertEqual(self.git('log', '-1', '--format=%s').strip(), 'later')
             self.assertEqual(self.git('rev-parse', 'HEAD^').strip(), old)
 
