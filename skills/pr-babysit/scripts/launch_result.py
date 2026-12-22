@@ -126,9 +126,10 @@ STALLED = {
                              "requirement; GitHub refuses the merge until it passes, and that decision is the user's",
     'github-rate-limited': 'GitHub refused a call for a rate limit (`rateLimit`): relaunch from the stateRef after its resetAt, '
                            'or after a few minutes for a secondary limit',
-    'coderabbit-rate-limited': 'CodeRabbit stayed rate-limited on the head, and `waitHours` hours after the limit was first seen '
-                               '(`limitedSince`) ended before this launch could ask again (its turn among this host\'s launches: '
-                               '`coderabbitAsk.nextAt`), so nothing more was asked: a relaunch from the stateRef stops the same way, and '
+    'coderabbit-rate-limited': 'the head waited `waitHours` hours for CodeRabbit\'s allowance (since `waitingSince`; rate-limited '
+                               'itself since `limitedSince`, when set) and they ended before this launch could ask (its turn among '
+                               'this host\'s launches: `coderabbitAsk.nextAt`), so nothing more was asked: a relaunch from the stateRef '
+                               'stops the same way, and '
                                'waits on only with a larger coderabbitWaitHours, which the user grants by asking to keep waiting; '
                                "shipping the head unreviewed is the user's decision",
     'unactionable': 'the launch found nothing to act on: relaunch only on a named change (a push, a review, a CI result)',
@@ -205,6 +206,14 @@ FULL_ASKS = dict(ASKS, request='an `@coderabbitai full review` comment')
 def relaunch_ask(ask):
     """Whether a relaunch asks CodeRabbit on the head, from the run's own record of its asks (#243: a relaunch for an ask
     already spent)."""
+    if ask.get('deferred') is True:
+        what = 'the tick of its Trigger review box' if ask.get('relaunchAsks') == 'tick' else 'the one request for its review'
+        if ask.get('pastWait') is True:
+            return (f"{what} waited for its turn among this host's launches, behind a PR waiting out CodeRabbit's rate limit, and the "
+                    f"run's coderabbitWaitHours ran out first (its turn: {ask.get('nextAt')}): a relaunch stops coderabbit-rate-limited "
+                    "unless it is given a larger one, the user's to grant")
+        return (f"{what} waits for its turn among this host's launches, behind a PR waiting out CodeRabbit's rate limit: a relaunch "
+                f"with coderabbitTrigger makes it once, after {ask.get('nextAt')}")
     if ask.get('relaunchAsks') == 'tick':
         return 'it skipped the head for a manual review and this run never ticked its box on it: a relaunch with coderabbitTrigger ticks it once'
     if ask.get('relaunchAsks') == 'request' and ask.get('pastWait') is True:

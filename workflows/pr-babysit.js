@@ -533,7 +533,7 @@ if (args.state !== undefined && args.state !== null) {
       (st.reviewClock.greptileRetried === undefined || st.reviewClock.greptileRetried === true) &&
       (st.reviewClock.greptileRetries === undefined || (Number.isInteger(st.reviewClock.greptileRetries) && st.reviewClock.greptileRetries >= 0)) &&
       (st.reviewClock.limitSeen === undefined || Number.isFinite(Date.parse(st.reviewClock.limitSeen))) &&
-      (st.reviewClock.turnAt === undefined || Number.isFinite(Date.parse(st.reviewClock.turnAt))) &&
+      ['turnAt', 'askAt', 'waitSince'].every(k => st.reviewClock[k] === undefined || Number.isFinite(Date.parse(st.reviewClock[k]))) &&
       (st.reviewClock.registered === undefined || st.reviewClock.registered === true) &&
       (st.reviewClock.requests === undefined || (Number.isInteger(st.reviewClock.requests) && st.reviewClock.requests >= 0)) &&
       (st.reviewClock.request === undefined || (st.reviewClock.request &&
@@ -1281,7 +1281,8 @@ let pin = restored ? restored.pin : null
 // `at` an earlier ask's when the attempt failed inside that one's cap), requests counts attempts on this head.
 // requestUnposted holds the one pre-POST retry allowance until that attempt is recorded;
 // greptileRetried marks this head's one Greptile request retried after a read failed before its claim; registered marks
-// a head whose rate-limit call may have put its wait in the host's turn record.
+// a head whose rate-limit call may have put its wait in the host's turn record. askAt is the turn a tick or once-per-head
+// request was last told to wait for, waitSince when the head's wait for CodeRabbit's allowance began, if before any limit.
 let reviewClock = restored ? restored.reviewClock : null
 // An earlier shape counted that retry (greptileRetries).
 if (reviewClock && reviewClock.greptileRetries !== undefined) {
@@ -1645,6 +1646,7 @@ const botCell = (b, headWaitedMin) => {
       : `review triggered (${b.reason}, ${Math.max(0, REVIEW_CAP_MIN - waitedMin)}m to cap)`
   }
   if (b.waitSpent) return `settled (${b.kind}: ${b.reason}; its next turn, ${b.waitSpent}, is past the ${coderabbitWaitHours}h wait)`
+  if (b.turnWait) return `settled (${b.kind}: ${b.reason}; asking in its turn among this host's launches, after ${reviewClock.askAt})`
   if (b.retryWaitMs !== undefined) return `settled (${b.kind}: ${b.reason}; asking again ${b.retryAt ? `after ${b.retryAt}` : 'next cycle'})`
   if (b.state === 'settled') return `settled (${b.kind}: ${b.reason})`
   if (b.state === 'queued' || b.state === 'absent') {
@@ -1653,7 +1655,7 @@ const botCell = (b, headWaitedMin) => {
   }
   return `${b.state} (${b.reason})`
 }
-const botOut = ({ done, triggeredMin, retryWaitMs, unknownMin, waitSpent, ...b }) => b
+const botOut = ({ done, triggeredMin, retryWaitMs, unknownMin, waitSpent, turnWait, ...b }) => b
 const botsLine = (rs) => rs.bots.length === 0 ? 'no bot gates done'
   : rs.bots.map(b => `${b.bot} ${botCell(b, rs.waitedMin)}`).join(' · ')
 
@@ -2520,8 +2522,8 @@ const requestDeadline = (cr, clock) => {
 // When the head next asks: its deadline, or the later turn coderabbit_trigger.py last gave it among the host's launches
 // (#664). turnAt only times the call; the script, given the deadline alone, decides the order again under its lock.
 const requestTurn = (cr, clock) => Math.max(requestDeadline(cr, clock), clock.turnAt ? Date.parse(clock.turnAt) : -Infinity)
-// The end of a head's rate-limit wait (#664): nothing is asked and no nap begun for a turn later than it.
-const waitEnds = (clock) => Date.parse(clock.limitSeen ?? clock.since) + coderabbitWaitHours * HOUR_MS
+// The end of a head's wait for CodeRabbit's allowance (#664): nothing is asked and no nap begun for a turn later than it.
+const waitEnds = (clock) => Date.parse(clock.waitSince ?? clock.limitSeen ?? clock.since) + coderabbitWaitHours * HOUR_MS
 // Whole seconds, as coderabbit_trigger.py reads them.
 const isoSeconds = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
 // held(): the CI judge's hold of the people's comments, checked just before each ask (#591).
@@ -2531,11 +2533,13 @@ const triggerCodeRabbit = async (cycle, r, bots, ended, held) => {
   const manual = manualSkip(cr)
   // Once per head, whatever the outcome: a failed tick is not retried into a storm. Without the switch, only an earlier ask is waited on.
   if (coderabbitTrigger && coderabbitAskable(cr, reviewClock) === 'tick') {
+    if (askAhead(cr, r)) return
     if (await ended('crtrigger') || held()) return
     const { t, outcome } = await relayTrigger(cycle, 'crtrigger', CRTRIGGER_SCRIPT, `Tick CodeRabbit's Trigger review box on PR #${args.pr}`, '',
-      ['ticked', 'already', 'notSkipped', 'failed'])
+      ['ticked', 'already', 'notDue', 'notSkipped', 'failed'])
+    if (deferred(cr, t, outcome)) return
     // notSkipped waits too: a review that started since the harvest, or a newer head, is for the next harvest to read.
-    reviewClock.triggeredAt = outcome === 'failed' ? null : Number.isFinite(Date.parse(t.at)) ? t.at : r.observedAt
+    reviewClock.triggeredAt = ['failed', 'notDue'].includes(outcome) ? null : Number.isFinite(Date.parse(t.at)) ? t.at : r.observedAt
   }
   if (limited(cr)) return requestCodeRabbit(cycle, r, cr, ended, held)
   if (manual || reviewFailed(cr) || nothingToReview(cr)) await requestCodeRabbit(cycle, r, cr, ended, held)
@@ -2587,14 +2591,17 @@ const coderabbitAskOf = (cr) => {
   const asked = [...(clock.triggeredAt !== undefined ? [{ ask: 'tick', at: clock.triggeredAt }] : []),
     ...(clock.request ? [{ ask: 'request', at: clock.request.at, requests: requestCount(clock), ...(clock.request.full ? { full: true } : {}) }] : [])]
   const relaunchAsks = coderabbitAskable(cr, clock)
-  // A limit always reports nextAt, null when no clock of this head dates it.
-  const next = limited(cr) ? requestTurn(cr, clock) : NaN
+  // A limit always reports nextAt, null when no clock of this head dates it; a tick or request still waiting for its
+  // turn (deferred) reports that turn.
+  const deferredAsk = !limited(cr) && !!relaunchAsks && clock.askAt !== undefined
+  const next = limited(cr) ? requestTurn(cr, clock) : deferredAsk ? Date.parse(clock.askAt) : NaN
   // The wait this launch's last reading of the head found over, a turn already behind it included, else by the turn alone.
   const read = history.slice(launchFrom).reverse().find(e => e.bots && e.head === expectedHead)
   const pastWait = !!(read && read.bots.bots.some(b => b.bot === 'coderabbit' && b.waitSpent)) || next > waitEnds(clock)
   return { relaunchAsks, asked, ...(nothingToReview(cr) ? { nothingToReview: true } : {}),
     ...(limited(cr) ? { nextAt: Number.isFinite(next) ? isoSeconds(next) : null, ...(pastWait ? { pastWait: true } : {}) }
-      : relaunchAsks === 'request' ? { retryAt: cr.retryAt } : {}) }
+      : deferredAsk ? { deferred: true, nextAt: clock.askAt, ...(pastWait ? { pastWait: true } : {}) }
+        : relaunchAsks === 'request' ? { retryAt: cr.retryAt } : {}) }
 }
 const waitAfter = (cr, askedAt, observedAt) => {
   cr.triggeredMin = Math.floor((Date.parse(observedAt) - Date.parse(askedAt)) / 60000)
@@ -2613,6 +2620,32 @@ const spent = (cr, turn) => {
 }
 // A nap to the head's next turn, unless that is past its wait.
 const waitUntil = (cr, turn, from) => { if (!spent(cr, turn)) retryLater(cr, turn - from) }
+// A tick or once-per-head request the script deferred, notDue with `again`, is not the head's one ask: another PR waits
+// out a rate limit, so this one takes its turn among the host's launches (#664). No relay is made before askAt, and the
+// wait is a rate limit's: uncharged (turnWait) and bounded, from waitSince.
+const turnNap = (cr, turn, from) => {
+  waitUntil(cr, turn, from)
+  cr.turnWait = true
+}
+const askAhead = (cr, r) => {
+  if (reviewClock.askAt === undefined) return false
+  const observed = Date.parse(r.observedAt)
+  const turn = Math.max(Date.parse(reviewClock.askAt), observed)
+  if (turn === observed && turn <= waitEnds(reviewClock)) return false
+  turnNap(cr, turn, observed)
+  return true
+}
+const deferred = (cr, t, outcome) => {
+  const again = outcome === 'notDue' && t && Number.isFinite(Date.parse(t.again)) && Number.isFinite(Date.parse(t.at)) ? t.again : null
+  if (!again) {
+    if (t) delete reviewClock.askAt
+    return false
+  }
+  reviewClock.askAt = again
+  reviewClock.waitSince ??= reviewClock.limitSeen ?? t.at
+  turnNap(cr, Date.parse(again), Date.parse(t.at))
+  return true
+}
 const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   const asked = reviewClock.request
   const quota = limited(cr) && coderabbitTrigger
@@ -2621,6 +2654,7 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
     return
   }
   if (!coderabbitTrigger || coderabbitAskable(cr, reviewClock) !== 'request') return
+  if (!quota && askAhead(cr, r)) return
   const deadline = quota ? requestDeadline(cr, reviewClock) : null
   const turn = quota ? requestTurn(cr, reviewClock) : null
   const observed = Date.parse(r.observedAt)
@@ -2657,6 +2691,8 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   }
   const atOk = !!t && Number.isFinite(Date.parse(t.at))
   const reset = t && Number.isFinite(Date.parse(t.retryAt)) ? t.retryAt : null
+  // With a reset the script read a limit the harvest did not: that wait is the limit's, below.
+  if (!quota && !reset && deferred(cr, t, outcome)) return
   // The script's turn for this head: kept apart from CodeRabbit's reset, and no attempt when it is still ahead.
   const again = t && Number.isFinite(Date.parse(t.again)) ? t.again : null
   if (again) reviewClock.turnAt = again
@@ -2693,10 +2729,11 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
 const waitSpentStop = (cycle, pending) => {
   // A head pushed this cycle has no reading yet: the wait that ran out was the one before it.
   if (!pending.length || !pending.every(b => b.waitSpent) || reviewClock.sha !== expectedHead) return null
-  log(`cycle ${cycle}: CodeRabbit rate-limited since ${reviewClock.limitSeen} and its next turn, ${pending[0].waitSpent}, is past the ${coderabbitWaitHours}h wait — stopping`)
-  // finish() adds coderabbitAsk, whose nextAt is that turn.
-  return stop(cycle, 'coderabbit-rate-limited', { head: expectedHead, waitHours: coderabbitWaitHours, limitedSince: reviewClock.limitSeen,
-    bots: pending.map(botOut) })
+  const waitingSince = reviewClock.waitSince ?? reviewClock.limitSeen
+  log(`cycle ${cycle}: waiting for CodeRabbit's allowance since ${waitingSince} and its next turn, ${pending[0].waitSpent}, is past the ${coderabbitWaitHours}h wait — stopping`)
+  // finish() adds coderabbitAsk, whose nextAt is that turn. limitedSince is null on a head CodeRabbit never limited.
+  return stop(cycle, 'coderabbit-rate-limited', { head: expectedHead, waitHours: coderabbitWaitHours, waitingSince,
+    limitedSince: reviewClock.limitSeen ?? null, bots: pending.map(botOut) })
 }
 
 // A Greptile that reviews only on PR open never sees a pushed head unasked: under greptileTrigger, one `@greptileai` per
@@ -4313,7 +4350,7 @@ const worked = (e, exceptAsks = false) => Object.entries(actionsOf(e)).some(([k,
   !(exceptAsks && k === 'botAsks') && (Array.isArray(v) ? v.length > 0 : !!v)) ||
   !!(e.sonar && e.sonar.length) || !!e.ciReran
 const quotaPending = (bots) => coderabbitTrigger && bots.length > 0 &&
-  bots.every(b => b.bot === 'coderabbit' && limited(b) && b.retryWaitMs !== undefined)
+  bots.every(b => b.bot === 'coderabbit' && (limited(b) || b.turnWait) && b.retryWaitMs !== undefined)
 const quotaWait = (entry, before) => waited && entry.head === expectedHead && entry.bots &&
   quotaPending(entry.bots.bots.filter(b => !b.done)) && !worked(entry, true) &&
   (!ciLane || (!!entry.ci && !entry.ciRunning && entry.ci.status !== 'running' && entry.ci.infraRerun.length === 0)) &&
