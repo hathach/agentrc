@@ -20,7 +20,8 @@ reported as `lock`: `taken` (a new token, or --token's when a prepare for the
 same run is repeated), `held` when it already carries --token's lock, `foreign`
 when someone else's lock is there, left as it is. A tree, nested or sibling,
 another run of this PR has locked is refused before anything is checked
-out, naming that run's token, so two runs of one PR never overlap. It
+out, naming that run's token, so two runs of one PR never overlap, except
+under a `foreign` lock: this run then holds none, and a second is not refused. It
 first settles the pending reviews of ours on the ledger (post.py
 --sync): what the human submitted or deleted on GitHub is recorded, and one still
 pending, or a post never confirmed, refuses the run. Then it brings the last review's standing

@@ -66,8 +66,10 @@ The review tree is locked for the run, so worktree-remove's cleanup of the
 checkout keeps a sibling; `lock.token` names the lock. Pass `--token <it>` to a repeated prepare for the
 same run (`--full` after `same`), and release it with `--release` when no launch
 follows. A tree, nested or sibling, another run of this PR has locked refuses, naming that run's
-token, so two runs of one PR never overlap (their approve-ci steps share the inspection and receipts): once you know
-that run ended, release its lock with that token, then prepare again.
+token, so two runs of one PR never overlap (their approve-ci steps share the inspection and receipts) while one holds
+the lock: once you know that run ended, release its lock with that token, then prepare again. `lock.state` `foreign`
+means someone else's lock is on the tree and this run holds none, so nothing refuses a second launch of the PR: make
+sure yourself that no other run of it is going before you launch.
 
 When `tooling` is not empty, the PR changes code that runs when it is built or
 tested. Dispatch a read-only Sonnet unit in the review worktree to read
