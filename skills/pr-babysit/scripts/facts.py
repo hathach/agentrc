@@ -35,7 +35,7 @@ if __name__ == '__main__' and sys.argv[1:2] == ['stage']:
 from seal import CHUNKS, EMIT_TO, canonical, emit, emit_beside, fnv1a, module_text, rate_limit, sealed, stdin_bytes, unpacked, utc, write_beside  # noqa: E402,F401  re-exported for the scripts
 import gh_repo  # noqa: E402
 import windows  # noqa: E402
-from attribution import attribution_in  # noqa: E402,F401  re-exported for commits.py and followup-issue
+from attribution import attribution_in  # noqa: E402,F401  re-exported for commits.py
 from gh_repo import HOST, REPO, github_repo  # noqa: E402,F401  re-exported for the scripts
 
 FULL_SHA = re.compile(r'\A[0-9a-f]{40}\Z')  # \Z: $ would let a trailing newline through
