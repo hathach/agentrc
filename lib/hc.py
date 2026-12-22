@@ -1,93 +1,16 @@
-"""Transport primitives for herdr-core's CLI, `hc` (0.1.14), used by bin/claude-start to start an hc terminal, plus the
-process helpers worktree-remove uses. Judgment stays with the caller: these only ask hc, classify its answer, and name
-processes.
-
-Every call takes an explicit deadline in seconds. hc prints its result as JSON on stdout and `{error: {kind,
-message}}` on stderr; options go before `--`, so a terminal name never reads as one. A malformed answer,
-a timeout or an unknown failure stays a failure (Error), never an empty result; only `get` turns exit 3 with kind
-not_found into None.
+"""Process helpers worktree-remove uses: a process's start time, its parent and its ancestors, from Linux's /proc.
 
 A script reaches it through its resolved path: `sys.path.insert(0, str(Path(__file__).resolve().parents[N] /
 'lib'))`, then `import hc`."""
-import json
-import os
-import subprocess
 import sys
-
-import windows
-
-NOT_FOUND = 3   # hc's exit code for an unknown terminal
-# hc run refusals that start nothing; any other failure, a timeout included, may have started a terminal
-NOT_STARTED = ('name_taken', 'invalid_params', 'spawn_failed', 'not_found', 'invalid_template')
-STARTED, NOT_STARTED_OUTCOME, UNCERTAIN = 'started', 'not-started', 'uncertain'
 
 
 class Error(Exception):
-    """hc could not be asked, or answered something unusable; or /proc could not be read."""
+    """/proc could not be read."""
 
 
 class Gone(Exception):
-    """The process hc named has exited."""
-
-
-def program():
-    """hc to launch: 'hc', or on Windows the hc.exe PATH alone finds, never one in the working directory, which
-    CreateProcess tries first; None when there is none."""
-    return windows.on_path('hc', ('.exe',)) if os.name == 'nt' else 'hc'
-
-
-def run(*args, timeout):
-    """(exit status, parsed stdout or None, error kind or None, message) of `hc args`; exit None with kind 'timeout'
-    past the deadline, or 'spawn_failed' when hc did not start (not on PATH, an argument past the OS limit)."""
-    exe = program()
-    if exe is None:
-        return None, None, 'spawn_failed', f'hc {args[0]} did not start: no hc.exe on PATH'
-    try:
-        out = subprocess.run([exe, *args], capture_output=True, text=True, encoding='utf-8', errors='replace',
-                             timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None, None, 'timeout', f'hc {args[0]} gave no answer within {timeout} s'
-    except OSError as e:
-        return None, None, 'spawn_failed', f'hc {args[0]} did not start: {e}'
-    try:
-        body = json.loads(out.stdout) if out.stdout.strip() else None
-    except ValueError:
-        body = None
-    try:
-        err = json.loads(out.stderr).get('error')
-    except (ValueError, AttributeError):
-        err = None
-    if not isinstance(err, dict):   # no error object, or a malformed one: the kind stays unknown
-        err = {}
-    kind, message = err.get('kind'), err.get('message')
-    msg = (message if isinstance(message, str) else '') or out.stderr.strip() or out.stdout.strip()[:200]
-    return out.returncode, body, kind if isinstance(kind, str) else None, msg or f'exit {out.returncode}'
-
-
-def get(address, *, timeout):
-    """`hc get` of one terminal, None only when hc knows none by that address (exit 3, kind not_found)."""
-    rc, body, kind, msg = run('get', '--json', '--', address, timeout=timeout)
-    if rc == NOT_FOUND and kind == 'not_found':
-        return None
-    if rc != 0 or not isinstance(body, dict):
-        raise Error(f'hc get {address} failed: {msg if rc != 0 else "no JSON object in its answer"}')
-    return body
-
-
-def launch(*args, timeout):
-    """`hc run --json args`: (STARTED, its record) when hc answers exit 0 with a JSON object naming the terminal's
-    address, (NOT_STARTED_OUTCOME, detail) for a refusal that starts nothing, (UNCERTAIN, detail) otherwise."""
-    rc, body, kind, msg = run('run', '--json', *args, timeout=timeout)
-    if rc == 0 and isinstance(body, dict) and isinstance(body.get('address'), str) and body['address']:
-        return STARTED, body
-    if rc != 0 and kind in NOT_STARTED:
-        return NOT_STARTED_OUTCOME, f'{kind}: {msg}'
-    return UNCERTAIN, f'{kind or "unknown"}: {msg}' if rc != 0 else f'hc run answered {body!r}, no address'
-
-
-def is_local(address):
-    """Whether address names a terminal on this machine: remote ones read machine/t7."""
-    return isinstance(address, str) and bool(address) and '/' not in address
+    """The process has exited."""
 
 
 def proc_start(pid):

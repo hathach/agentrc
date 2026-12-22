@@ -1,4 +1,3 @@
-import json
 import os
 import subprocess
 import sys
@@ -10,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 import hc  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import cut_comm_stat, guard_survivors, make_stub, proc_open, tmpdir  # noqa: E402
+from helpers import cut_comm_stat, guard_survivors, proc_open  # noqa: E402
 
 LINUX = sys.platform.startswith('linux')
 
@@ -19,141 +18,7 @@ def setUpModule():
     guard_survivors(__name__)
 
 
-# A Python `hc` answering every call with the scenario in HC_STUB: stdout, stderr (JSON when not a string), exit
-# status and a delay; it logs its argv.
-STUB = r'''
-import json, os, sys, time
-with open(os.environ['HC_STUB'], encoding='utf-8') as f:
-    st = json.load(f)
-argv = sys.argv[1:]
-with open(st['log'], 'a', encoding='utf-8') as f:
-    f.write(json.dumps({'argv': argv}) + '\n')
-time.sleep(st.get('sleep', 0))
-for key, stream in (('out', sys.stdout), ('err', sys.stderr)):
-    if key in st:
-        stream.write(st[key] if isinstance(st[key], str) else json.dumps(st[key]))
-sys.exit(st.get('rc', 0))
-'''
-
-
-def err(kind, message='m'):
-    return {'error': {'kind': kind, 'message': message}}
-
-
-class StubbedHc(unittest.TestCase):
-    def setUp(self):
-        self.dir = tmpdir(self)
-        (self.dir / 'bin').mkdir()
-        make_stub(self.dir / 'bin', 'hc', STUB)
-        self.state, self.log = self.dir / 'state.json', self.dir / 'log'
-        env = mock.patch.dict('os.environ', {'PATH': str(self.dir / 'bin') + os.pathsep + os.environ['PATH'],
-                                             'HC_STUB': str(self.state)})
-        env.start()
-        self.addCleanup(env.stop)
-        self.answer()
-
-    def answer(self, **scenario):
-        self.state.write_text(json.dumps({'log': str(self.log), **scenario}), encoding='utf-8')
-
-    def calls(self):
-        return [json.loads(line) for line in self.log.read_text(encoding='utf-8').splitlines()]
-
-    def argv(self):
-        return [c['argv'] for c in self.calls()]
-
-
-class RunTest(StubbedHc):
-    def test_parses_the_answer_and_the_error(self):
-        self.answer(out={'a': 1})
-        self.assertEqual(hc.run('ls', '--json', timeout=5)[:3], (0, {'a': 1}, None))
-        self.answer(rc=10, err=err('status_mismatch', 't7 is working, not idle'))
-        self.assertEqual(hc.run('send', timeout=5), (10, None, 'status_mismatch', 't7 is working, not idle'))
-
-    def test_a_malformed_error_keeps_an_unknown_kind(self):
-        for stderr in ({'error': ['bad']}, {'error': 'bad'}, ['bad'], {'error': {'kind': ['not_found'], 'message': 3}}):
-            with self.subTest(stderr):
-                self.answer(rc=3, err=stderr)
-                rc, _, kind, msg = hc.run('get', timeout=5)
-                self.assertEqual((rc, kind), (3, None))
-                self.assertTrue(msg)
-                with self.assertRaises(hc.Error):
-                    hc.get('t7', timeout=5)
-
-    def test_a_deadline_and_a_missing_hc_are_failures_with_their_own_kind(self):
-        self.answer(sleep=10)
-        self.assertEqual(hc.run('ls', timeout=0.5)[::2], (None, 'timeout'))
-        with mock.patch.dict('os.environ', {'PATH': str(self.dir)}):
-            self.assertEqual(hc.run('ls', timeout=5)[::2], (None, 'spawn_failed'))
-
-
-class GetTest(StubbedHc):
-    def test_none_only_for_exit_3_with_kind_not_found(self):
-        self.answer(rc=3, err=err('not_found'))
-        self.assertIsNone(hc.get('t7', timeout=5))
-        self.assertEqual(self.argv()[-1], ['get', '--json', '--', 't7'])
-        for scenario in ({'rc': 3, 'err': err('machine_unknown')}, {'rc': 3, 'err': 'garbled'},
-                         {'rc': 1, 'err': err('not_found')}, {'out': 'garbled'}):
-            with self.subTest(scenario):
-                self.answer(**scenario)
-                with self.assertRaises(hc.Error):
-                    hc.get('t7', timeout=5)
-
-
-class LaunchTest(StubbedHc):
-    def test_outcomes(self):
-        for scenario, outcome in (
-                ({'out': {'address': 't9', 'state': 'live'}}, hc.STARTED),
-                ({'out': {'state': 'live'}}, hc.UNCERTAIN),          # no address to follow
-                ({'out': {'address': ''}}, hc.UNCERTAIN),
-                ({'out': 'garbled'}, hc.UNCERTAIN),
-                ({'rc': 4, 'err': err('name_taken')}, hc.NOT_STARTED_OUTCOME),
-                ({'rc': 2, 'err': err('invalid_params')}, hc.NOT_STARTED_OUTCOME),
-                ({'rc': 1, 'err': err('spawn_failed')}, hc.NOT_STARTED_OUTCOME),
-                ({'rc': 1, 'err': err('unavailable')}, hc.UNCERTAIN),
-                ({'rc': 1}, hc.UNCERTAIN),
-                ({'sleep': 10}, hc.UNCERTAIN)):
-            with self.subTest(scenario):
-                self.answer(**scenario)
-                self.assertEqual(hc.launch('--bg', '--', 'claude', timeout=0.5 if 'sleep' in scenario else 5)[0],
-                                 outcome)
-        self.assertEqual(self.argv()[0], ['run', '--json', '--bg', '--', 'claude'])
-
-    def test_hc_that_cannot_start_starts_nothing(self):
-        with mock.patch.dict('os.environ', {'PATH': str(self.dir)}):
-            self.assertEqual(hc.launch('--bg', timeout=5)[0], hc.NOT_STARTED_OUTCOME)
-
-
-class ProgramTest(StubbedHc):
-    @unittest.skipUnless(os.name == 'nt', 'CreateProcess tries the working directory before PATH')
-    def test_an_hc_in_the_working_directory_is_never_run(self):
-        checkout, empty = self.dir / 'checkout', self.dir / 'empty'
-        checkout.mkdir()
-        empty.mkdir()
-        make_stub(checkout, 'hc', STUB)
-        cwd = os.getcwd()
-        os.chdir(checkout)
-        self.addCleanup(os.chdir, cwd)
-        with mock.patch.dict('os.environ', {'PATH': os.pathsep.join(['', '.', str(empty)])}):
-            os.environ.pop('NoDefaultCurrentDirectoryInExePath', None)
-            self.assertEqual(hc.run('ls', timeout=5)[::2], (None, 'spawn_failed'))
-        self.assertFalse(self.log.exists(), 'the checkout-local hc ran')
-
-    def test_hc_on_path_is_run_by_its_path_on_windows_and_by_name_elsewhere(self):
-        if os.name != 'nt':
-            self.assertEqual(hc.program(), 'hc')
-            return
-        self.assertEqual(Path(hc.program()), self.dir / 'bin' / 'hc.exe')
-
-    def test_a_missing_hc_reads_as_not_started(self):
-        with mock.patch.object(hc, 'program', return_value=None), \
-             mock.patch.object(hc.subprocess, 'run', side_effect=AssertionError('a bare name was launched')):
-            self.assertEqual(hc.run('ls', timeout=5)[::2], (None, 'spawn_failed'))
-
-
 class ProcessTest(unittest.TestCase):
-    def test_is_local(self):
-        self.assertEqual([hc.is_local(a) for a in ('t7', 'ci/t3', '', None)], [True, False, False, False])
-
     @unittest.skipUnless(LINUX, '/proc is Linux-only')
     def test_start_time_is_an_int_and_an_exited_process_is_gone(self):
         with open(f'/proc/{os.getpid()}/stat') as f:
