@@ -225,9 +225,14 @@ def fsync_dir(path):
 
 def synced_dirs(directory):
     """fsync directory, where a file was renamed in, and each ancestor up to the root: a rename or mkdir is durable only
-    once its parent's entry is, and which of them this or an earlier attempt made is unknown."""
+    once its parent's entry is, and which of them this or an earlier attempt made is unknown. One this user can neither
+    open nor write, as /home may be, is passed over: no attempt of theirs made an entry in it."""
     for d in (directory, *directory.parents):
-        fsync_dir(d)
+        try:
+            fsync_dir(d)
+        except PermissionError:
+            if os.access(d, os.W_OK, effective_ids=True):  # the ids os.open goes by
+                raise
 
 
 def record_dir(kind):

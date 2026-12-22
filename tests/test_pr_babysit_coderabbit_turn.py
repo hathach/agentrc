@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import subprocess
@@ -78,6 +79,24 @@ class Load(unittest.TestCase):
         self.assertEqual(loads(), holders, 'again while there is no record: an earlier call may have stopped before its sync')
         facts.write_record(path, empty())
         self.assertEqual(loads(), [])
+
+    @unittest.skipIf(os.name == 'nt' or os.geteuid() == 0, 'needs a directory the user can neither read nor write')
+    def test_an_ancestor_that_cannot_be_opened_stops_a_first_record_only_when_it_could_hold_a_new_entry(self):
+        shut = tmpdir(self) / 'shut'
+        state, synced, real = shut / 'home' / 'state', [], os.fsync
+        state.parent.mkdir(parents=True)
+        self.addCleanup(shut.chmod, 0o700)
+        with mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(state)}):
+            path = turn.record_path('o/r')
+        shut.chmod(0o111)
+        with mock.patch.object(os, 'fsync', lambda fd: (synced.append(os.fstat(fd).st_ino), real(fd))), facts.locked(path):
+            self.assertEqual(turn.load(path), empty())
+        self.assertEqual(synced, [d.stat().st_ino for d in path.parents[1:] if d != shut], 'every other one, those above it too')
+        with mock.patch.object(os, 'fsync', side_effect=OSError(errno.EIO, 'EIO')), self.assertRaisesRegex(OSError, 'EIO'):
+            turn.load(path)
+        shut.chmod(0o333)
+        with self.assertRaises(PermissionError):
+            turn.load(path)
 
     def test_a_record_of_another_shape_is_refused_never_emptied(self):
         entry = {'head': HEAD, 'joined': turn.iso(at(0)), 'seen': turn.iso(at(0)), 'due': turn.iso(at(1)), 'again': turn.iso(at(1))}
