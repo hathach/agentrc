@@ -9101,6 +9101,58 @@ test('a wait the script could not register is waited out by the head\'s own cloc
   assert.equal(result.state.reviewClock.requestUnposted, undefined, 'the one retry of a request is not spent on it')
 })
 
+test('a head asked before its limit was first seen registers its wait then, and still waits for the review that ask may have started', async () => {
+  const skip = bot('coderabbit', { state: 'settled', kind: 'skipped', evidence: ['check run completed/skipped'], reason: 'check run skipped: No files to review: stub' })
+  const failed = bot('coderabbit', { state: 'settled', kind: 'failed', evidence: ['check run completed/neutral'], reason: 'check run: Review failed' })
+  const unregistered = { outcome: 'failed', detail: 'the turn record does not read', phase: 'read' }
+  const crQueue = () => turn('notDue', 66)
+  for (const [name, first, over, naps] of [
+    ['full review', skip, { crQueue }, [1, 9, 56, 10]],
+    ['review', failed, { crQueue }, [1, 9, 56, 10]],
+    ['registration failed', skip, { crQueue: unregistered }, [1, 9, 51, 10]],
+  ]) {
+    let n = 0
+    const { result, labels, calls, napMs } = await run({
+      args: { coderabbitTrigger: true, maxCycles: 3 }, napClock: true, ...over,
+      reviewsPerCycle: () => quiet([++n === 1 ? first : n < 5 ? limitedCr(at(20)) : bot('coderabbit')]),
+    })
+    assert.equal(result.pass, true, `${name}: ${result.reason}`)
+    assert.deepEqual([queues(labels), requests(labels)], [['crqueue#2'], ['crrequest#1', 'crrequest#4']], name)
+    assert.ok(calls.find(c => c.label === 'crqueue#2').prompt.includes(`--request --not-before '${atSeconds(61)}'`), `${name}: an hour and a minute after its request`)
+    assert.deepEqual(napMs, naps.map(m => m * 60000), name)
+  }
+  let n = 0
+  const lost = await run({
+    args: { coderabbitTrigger: true, maxCycles: 3 }, napClock: true, crQueue: null,
+    reviewsPerCycle: () => quiet([++n === 1 ? skip : n === 2 ? limitedCr(at(20)) : bot('coderabbit')]),
+  })
+  assert.deepEqual([queues(lost.labels), lost.napMs], [['crqueue#2'], [1, 9].map(m => m * 60000)], 'a registration whose line was lost')
+  // One that may have posted stopped its launch: the relaunch that first sees the limit registers it.
+  const args = { coderabbitTrigger: true, maxCycles: 3, yieldAfterCycle: true }
+  const a = await run({ args, crRequest: { outcome: 'failed', detail: 'post failed', phase: 'post' }, reviews: quiet([failed]) })
+  const b = await run({ args: { ...args, state: a.result.state }, clockOffset: 3, crQueue, reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual([queues(b.labels), requests(b.labels), b.result.history.at(-1).bots.bots[0].retryWaitMs], [['crqueue#2'], [], 7 * 60000])
+  // A turn already past the wait is not registered: the review is waited for, then the launch stops.
+  n = 0
+  const past = await run({
+    args: { coderabbitTrigger: true, coderabbitWaitHours: 1, maxCycles: 3 }, napClock: true,
+    reviewsPerCycle: () => quiet([++n === 1 ? skip : limitedCr(at(90))]),
+  })
+  assert.equal(past.result.reason, 'coderabbit-rate-limited')
+  assert.deepEqual([queues(past.labels), past.napMs], [[], [1, 9].map(m => m * 60000)])
+})
+
+test('a refused rate-limit request registers nothing again, its post failed or not', async () => {
+  for (const crRequest of [{ outcome: 'requested', detail: 'comment 99', commentId: 99 }, { outcome: 'failed', detail: 'post failed', phase: 'post' }, null]) {
+    const { result, labels } = await run({
+      args: { coderabbitTrigger: true, maxCycles: 1, coderabbitWaitHours: 2 }, napClock: true, crRequest, reviews: quiet([limitedCr(at(20))]),
+    })
+    assert.equal(result.reason, 'coderabbit-rate-limited')
+    if (crRequest) assert.equal(result.state.reviewClock.turnAt, undefined, 'no turn left to tell it registered')
+    assert.deepEqual([queues(labels), requests(labels)], [['crqueue#1'], ['crrequest#2', 'crrequest#4']])
+  }
+})
+
 test('a head never given its turn stops coderabbit-rate-limited once the next one is past coderabbitWaitHours', async () => {
   for (const [args, stopsAt, turns] of [[{}, 326, 6], [{ coderabbitWaitHours: 2 }, 82, 2]]) {
     const { result, labels, napMs, logs } = await run({

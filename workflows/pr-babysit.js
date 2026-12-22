@@ -2621,18 +2621,19 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   const deadline = quota ? requestDeadline(cr, reviewClock) : null
   const turn = quota ? requestTurn(cr, reviewClock) : null
   const observed = Date.parse(r.observedAt)
-  // A limited head with no turn yet calls ahead of its deadline, once: the script registers its wait in the host's turn
-  // record, so the order is by who began waiting first, and answers notDue with the time to ask.
-  const joining = quota && turn > observed && !asked && reviewClock.turnAt === undefined
-  if (quota && turn > observed && !joining) {
-    const cap = asked ? Date.parse(requestTried(reviewClock)) + REVIEW_CAP_MIN * 60000 : 0
-    // The review a request may have started is waited for whatever the wait.
-    if (cap > observed) {
-      if (asked.at !== null) waitAfter(cr, asked.at, r.observedAt)
-      return retryLater(cr, Math.min(turn, cap) - observed)
-    }
-    return waitUntil(cr, turn, observed)
+  const cap = asked ? Date.parse(requestTried(reviewClock)) + REVIEW_CAP_MIN * 60000 : 0
+  // The review an earlier request may have started is waited for whatever the wait.
+  const waitTurn = (next, from) => {
+    if (cap <= observed) return waitUntil(cr, next, from)
+    if (asked.at !== null) waitAfter(cr, asked.at, r.observedAt)
+    retryLater(cr, Math.min(next, cap) - from)
   }
+  // A limited head with no turn yet calls ahead of its deadline, once: the script registers its wait in the host's turn
+  // record, so the order is by who began waiting first, and answers notDue with the time to ask. A request made before the
+  // limit was seen took no turn there; one made after it did.
+  const joining = quota && turn > observed && turn <= waitEnds(reviewClock) && reviewClock.turnAt === undefined &&
+    (!asked || Date.parse(requestTried(reviewClock)) < Date.parse(reviewClock.limitSeen))
+  if (quota && turn > observed && !joining) return waitTurn(turn, observed)
   if (quota && spent(cr, Math.max(turn, observed))) return
   const kind = joining ? 'crqueue' : 'crrequest'
   if (await ended(kind) || held()) return
@@ -2643,7 +2644,7 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   // A wait that could not be registered is waited out by this head's own clock, its place in the order lost.
   if (joining && outcome === 'failed' && t && t.phase === 'read') {
     reviewClock.turnAt = isoSeconds(deadline)
-    return waitUntil(cr, deadline, observed)
+    return waitTurn(deadline, observed)
   }
   // A failure before the POST gets one retry (#276); a possibly posted attempt waits for the next window.
   if (outcome === 'failed' && t && t.phase === 'read' && !reviewClock.requestUnposted) {
@@ -2660,7 +2661,7 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   if (outcome === 'notDue' && (reset || again) && atOk) {
     if (reset && !(Date.parse(cr.retryAt) >= Date.parse(reset))) cr.retryAt = reset // reported and saved; an earlier one never shortens
     const next = Math.max(reset ? Date.parse(reset) + RESET_MARGIN_MS : 0, quota ? deadline : 0, again ? Date.parse(again) : 0)
-    return quota ? waitUntil(cr, next, Date.parse(t.at)) : retryLater(cr, next - Date.parse(t.at))
+    return quota ? waitTurn(next, Date.parse(t.at)) : retryLater(cr, next - Date.parse(t.at))
   }
   // notLimited waits too: what changed since the harvest is for the next harvest to read.
   if (quota && outcome === 'notLimited') { cr.done = false; return }
@@ -2673,7 +2674,7 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   if (asking) waitAfter(cr, t.at, r.observedAt)
   if (!quota) return
   if (asking) return retryLater(cr, REVIEW_CAP_MIN * 60000)
-  waitUntil(cr, requestTurn(cr, reviewClock), Date.parse(reviewClock.request.tried))
+  waitTurn(requestTurn(cr, reviewClock), Date.parse(reviewClock.request.tried))
 }
 // The stop of a launch left waiting only on a CodeRabbit whose next turn is past its wait (#664): reported, never passed.
 const waitSpentStop = (cycle, pending) => {
