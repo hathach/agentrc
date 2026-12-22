@@ -92,7 +92,8 @@ A key not listed here throws before anything runs.
   nothing more to ask) stops `coderabbit-unreviewed`, never a pass. That stop,
   and any other with CodeRabbit's last reading of the head no review, returns
   `coderabbitAsk`: the asks made on the head, the one a relaunch would still
-  make, if any, for a limit `nextAt`, when the next request is due, and
+  make, if any, for a limit `nextAt`, when the next request is due, with
+  `pastWait: true` when that is past `coderabbitWaitHours`, and
   `nothingToReview: true` when the reading is a no-files skip.
   Needs `autoPush` and `coderabbit` in `autoRun`; the switch itself is never
   restored from a state.
@@ -102,9 +103,10 @@ A key not listed here throws before anything runs.
   head. When the head's next turn to ask falls later, nothing more is asked
   and no wait begun, though the review a request already made may have started
   is still waited for up to the cap: once no other reviewer is waited on, the
-  launch stops `coderabbit-rate-limited`, never a pass, with `limitedSince`,
-  `nextAt` (that turn) and `waitHours`. A relaunch from its state stops the
-  same way; only a larger value, the user's to grant, waits on.
+  launch stops `coderabbit-rate-limited`, never a pass, with `limitedSince`
+  and `waitHours`, that turn in `coderabbitAsk.nextAt`. A relaunch from its
+  state stops the same way; only a larger value, the user's to grant, waits
+  on.
 - `greptileTrigger` (boolean, default false): set in the repository's
   `CLAUDE.md` when Greptile reviews only on PR open, so a pushed head is
   reviewed only on request. Greptile is then waited on, as if in `autoRun`.

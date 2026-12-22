@@ -490,6 +490,8 @@ class LaunchResultTest(unittest.TestCase):
                 ({'relaunchAsks': 'request', 'asked': [{'ask': 'request', 'at': None, 'requests': 1}], 'nextAt': '2026-10-23T03:08:00Z'},
                  'next after 2026-10-23T03:08:00Z (1 request attempt on this head so far)'),
                 ({'relaunchAsks': 'request', 'asked': [], 'nextAt': '2026-10-23T02:08:00Z'}, 'next after 2026-10-23T02:08:00Z'),
+                ({'relaunchAsks': 'request', 'asked': [], 'nextAt': '2026-10-23T09:08:00Z', 'pastWait': True},
+                 "its next turn to ask, 2026-10-23T09:08:00Z, is past the run's coderabbitWaitHours: a relaunch stops coderabbit-rate-limited"),
                 ({'relaunchAsks': 'request', 'asked': [], 'nextAt': None}, 'it is rate-limited, and a launch with coderabbitTrigger waits it out, '
                  'commenting `@coderabbitai review` once per reset window, next once a launch dates the limit'),
                 ({'relaunchAsks': 'request', 'asked': [{'ask': 'tick', 'at': None}], 'retryAt': None},
@@ -513,8 +515,8 @@ class LaunchResultTest(unittest.TestCase):
                     self.assertEqual(s['notes'], [says])
                     self.assertFalse([b for b in s['blockers'] if 'CodeRabbit' in b], s['blockers'])
         # #664: a wait that ran out is no ask to relaunch for, and says nothing of waiting it out.
-        data = stopped({'relaunchAsks': 'request', 'asked': [], 'nextAt': '2026-10-23T08:08:00Z'})
-        data['result'].update(reason='coderabbit-rate-limited', waitHours=6, limitedSince='2026-10-23T01:00:00Z', nextAt='2026-10-23T08:08:00Z')
+        data = stopped({'relaunchAsks': 'request', 'asked': [], 'nextAt': '2026-10-23T08:08:00Z', 'pastWait': True})
+        data['result'].update(reason='coderabbit-rate-limited', waitHours=6, limitedSince='2026-10-23T01:00:00Z')
         s = self.run_it(data)[1]
         self.assertEqual((s['blockers'], s['notes']), ([launch_result.STALLED['coderabbit-rate-limited']], []))
         self.assertIn('waits on only with a larger coderabbitWaitHours, which the user grants', s['blockers'][0])

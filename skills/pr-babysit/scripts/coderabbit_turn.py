@@ -36,7 +36,7 @@ from datetime import timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from facts import Unusable, read_record  # noqa: E402
+from facts import Unusable, read_record, utc  # noqa: E402
 from harvest import stamp  # noqa: E402
 
 VERSION = 1
@@ -57,7 +57,7 @@ def parsed(text):
 
 
 def iso(at):
-    return at.strftime('%Y-%m-%dT%H:%M:%SZ')
+    return utc(at.timestamp())
 
 
 def record_path(repo):
@@ -118,7 +118,7 @@ def take(record, key, head, due, now):
     if not mine or mine['head'] != head:
         mine = entries[key] = {'head': head, 'joined': iso(now)}
     mine.update(seen=iso(now), due=iso(due))
-    floor = spent_until(record['asked'])
+    floor = spent_until(asked)
     at = None
     for k, e in sorted(entries.items(), key=lambda item: (item[1]['joined'], item[0])):
         own = max(t for t in (parsed(e['due']), floor) if t)

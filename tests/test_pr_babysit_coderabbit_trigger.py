@@ -17,7 +17,7 @@ trigger = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(trigger)
 import harvest  # noqa: E402  the script's GET helpers, which call facts.run through harvest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import guard_survivors  # noqa: E402
+from helpers import guard_survivors, tmpdir  # noqa: E402
 from test_pr_babysit_harvest import EVENT_614, HISTORY_614, SKIP_RUN_614, edits_page, summary_614, threads_page  # noqa: E402
 
 HEAD = 'a' * 40
@@ -169,7 +169,7 @@ class RequestRig:
                  event_at='2026-10-13T09:00:00Z', body=trigger.REQUEST, turns=None, pr=7, posted_at='2026-10-13T11:00:01Z', sent=None):
         self.cr, self.observed, self.comments, self.state, self.head, self.event_at = dict(cr), observed, list(comments), state, head, event_at
         self.turns, self.pr, self.posted_at, self.sent = turns, pr, posted_at, sent
-        self.later, self.pulls = later, 0  # later: the PR's (state, head) on the read just before posting
+        self.later, self.pulls, self.lists = later, 0, 0  # later: the PR's (state, head) on the read just before posting
         self.body, self.readback, self.post_code, self.posts = body, body if readback is None else readback, post_code, []
 
     def observe(self, repo, n, reviewers, auto):
@@ -192,6 +192,7 @@ class RequestRig:
         if path.endswith('/issues/comments/99'):
             return 0, json.dumps({'id': 99, 'body': self.readback, 'created_at': self.posted_at})
         if '/comments?' in path:
+            self.lists += 1
             return 0, json.dumps([self.comments])
         raise trigger.Unusable(f'unexpected {path}')
 
@@ -448,10 +449,8 @@ class Turns(unittest.TestCase):
     LIMITED's reset is 10:55:19, so a PR's own clock lets it ask from 10:56:19."""
 
     def setUp(self):
-        home = tempfile.TemporaryDirectory()
-        self.addCleanup(home.cleanup)
-        self.turns = home.name
-        self.record = Path(home.name) / 'agentrc/pr-babysit/coderabbit/o.json'
+        home = tmpdir(self)
+        self.turns, self.record = str(home), home / 'agentrc/pr-babysit/coderabbit/o.json'
 
     def at(self, clock, pr=7, **rig):
         """(the line, the rig) of PR's --request observed at CLOCK on 2026-10-13."""
@@ -466,7 +465,7 @@ class Turns(unittest.TestCase):
     def test_a_call_before_the_reset_registers_the_wait_and_reads_no_comment(self):
         out, rig = self.at('10:10:00')
         self.assertEqual((out['outcome'], out['again'], out['retryAt']), ('notDue', '2026-10-13T10:56:19Z', LIMITED['retryAt']))
-        self.assertEqual((rig.posts, rig.pulls), ([], 1), 'the PR is read once, as open at the head')
+        self.assertEqual((rig.posts, rig.pulls, rig.lists), ([], 1, 0), 'the PR is read once, as open at the head')
         entry = json.loads(self.record.read_text())['entries']['o/r#7']
         self.assertEqual(entry, {'head': HEAD, 'joined': '2026-10-13T10:10:00Z', 'seen': '2026-10-13T10:10:00Z',
                                  'due': '2026-10-13T10:56:19Z', 'again': '2026-10-13T10:56:19Z'})
@@ -480,6 +479,7 @@ class Turns(unittest.TestCase):
         self.assertEqual(self.asked(), {'at': '2026-10-13T10:56:30Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': 99})
         waits, rig = self.at('11:01:19', pr=8)
         self.assertEqual((waits['outcome'], waits['again'], rig.posts), ('notDue', '2026-10-13T12:02:30Z', []))
+        self.assertEqual(rig.lists, 0, "in another head's window its comments are not read")
         self.assertIn("this host's launches ask in turn", waits['detail'])
         self.assertNotIn('commentId', waits)
         # PR 7 was reviewed and never calls again: a grace past its time, PR 8 asks.
@@ -576,6 +576,13 @@ class Turns(unittest.TestCase):
             out = requested(rig)[1]
         self.assertEqual((out['outcome'], out['phase'], len(rig.posts)), ('failed', 'post', 1))
         self.assertIsNone(self.asked()['commentId'])
+
+    def test_a_request_whose_line_was_lost_is_found_standing_in_its_own_window(self):
+        self.at('10:56:30', readback='else')
+        landed = {'id': 99, 'body': trigger.REQUEST, 'created_at': '2026-10-13T10:56:31Z'}
+        out, rig = self.at('10:58:00', comments=[landed])
+        self.assertEqual((out['outcome'], out['commentId'], rig.posts, rig.lists), ('already', 99, [], 1))
+        self.assertEqual(self.asked()['commentId'], 99)
 
     def test_a_post_that_may_have_landed_keeps_its_claim_a_grace_longer(self):
         for what, rig in (('post failed', {'post_code': 1}), ('timed out', {'post_code': 124}), ('read back differs', {'readback': 'else'})):

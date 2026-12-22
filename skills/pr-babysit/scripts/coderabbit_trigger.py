@@ -89,7 +89,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import coderabbit_turn as turn  # noqa: E402
 import facts  # noqa: E402
-from coderabbit_turn import MARGIN  # noqa: E402
 from facts import FULL_SHA, NOT_STARTED, Parser, Unusable, attempt, bind_repo, locked, report, write_record  # noqa: E402
 from harvest import CR_TRIGGER_BOX as BOX, coderabbit, gh_json, observe, pages, stamp  # noqa: E402
 
@@ -237,14 +236,19 @@ def limited(repo, pr, head, seen, not_before):
         return {'outcome': 'notDue', 'detail': cr['reason'], **reset}
     # Posted only a margin past the reset; a request at or after the reset already counts.
     window = max(t for t in (reset_at, caller) if t)
-    due = max(t for t in (reset_at and reset_at + MARGIN, caller) if t)
+    due = max(t for t in (reset_at and reset_at + turn.MARGIN, caller) if t)
     now, key, path = stamp(seen['observedAt']), f'{repo}#{pr}', turn.record_path(repo)
     with locked(path, timeout=LOCK_WAIT), budget(BUDGET):
         record = turn.load(path)
-        again = turn.take(record, key, head, due, now)
-        write_record(path, record)
+        again = taken(path, record, key, head, due, now)
         if due > now:
             return {'outcome': 'notDue', 'detail': cr['reason'], **reset, 'again': turn.iso(again)}
+        later = {'outcome': 'notDue', 'detail': f"{cr['reason']}; this host's launches ask in turn, this one after {turn.iso(again)}",
+                 **reset, 'again': turn.iso(again)}
+        claimed = record['asked'] and (record['asked']['key'], record['asked']['head'])
+        # Another head's window: nothing of this PR's to read. Its own claim may be a request whose line was lost.
+        if again > now and claimed != (key, head):
+            return later
         comments = pages(f'repos/{{owner}}/{{repo}}/issues/{pr}/comments')
         ask = limited_ask(comments, seen['headEventAt'])
         asked = [c for c in comments if (c.get('body') or '').strip() == ask and stamp(c['created_at']) >= window]
@@ -255,8 +259,7 @@ def limited(repo, pr, head, seen, not_before):
                 turn.claim(record, key, head, stamp(last['created_at']), last['id'])
             return on_comment('already', asked[0], at=asked[0]['created_at'], **full(ask), **reset, **turned(path, record, key, head, now))
         if again > now:
-            return {'outcome': 'notDue', 'detail': f"{cr['reason']}; this host's launches ask in turn, this one after {turn.iso(again)}",
-                    **reset, 'again': turn.iso(again)}
+            return later
         # The reads above take a while: a PR closed or pushed meanwhile is not asked about.
         why = unopened(pr, head)
         if why:
@@ -270,8 +273,7 @@ def limited(repo, pr, head, seen, not_before):
         except Failed as e:
             if e.phase == 'read':
                 record['asked'] = before
-                turn.take(record, key, head, due, now)
-                write_record(path, record)
+                taken(path, record, key, head, due, now)
             raise
         try:
             turn.claim(record, key, head, stamp(back['created_at']), posted['id'])
@@ -281,11 +283,16 @@ def limited(repo, pr, head, seen, not_before):
         return on_comment('requested', posted, at=back['created_at'], **full(ask), **reset, **again)
 
 
-def turned(path, record, key, head, now):
-    """The again member once RECORD holds KEY's ask: the time it may ask next, the record written."""
-    again = turn.take(record, key, head, turn.spent_until(record['asked']), now)
+def taken(path, record, key, head, due, now):
+    """KEY's turn by RECORD, its wait registered or refreshed as due at DUE and the record written."""
+    again = turn.take(record, key, head, due, now)
     write_record(path, record)
-    return {'again': turn.iso(again)}
+    return again
+
+
+def turned(path, record, key, head, now):
+    """The again member once RECORD holds KEY's ask: the time it may ask next."""
+    return {'again': turn.iso(taken(path, record, key, head, turn.spent_until(record['asked']), now))}
 
 
 def limited_ask(comments, event_at):

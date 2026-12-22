@@ -14,7 +14,7 @@ sys.path.insert(0, str(SCRIPTS))
 import coderabbit_turn as turn  # noqa: E402
 import facts  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import guard_survivors  # noqa: E402
+from helpers import guard_survivors, tmpdir  # noqa: E402
 
 A, B, C, D = 'o/r#1', 'o/r#2', 'o/tinyusb#3', 'o/r#4'
 HEAD, NEXT = 'a' * 40, 'b' * 40
@@ -50,9 +50,7 @@ class Path_(unittest.TestCase):
 
 class Load(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.dir.cleanup)
-        self.path = Path(self.dir.name) / 'o.json'
+        self.path = tmpdir(self) / 'o.json'
 
     def test_no_record_yet_is_an_empty_one_and_a_written_one_reads_back(self):
         record = turn.load(self.path)
