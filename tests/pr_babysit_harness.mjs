@@ -9148,6 +9148,17 @@ test('a relaunch stops again without asking until the caller raises coderabbitWa
   assert.equal(c.result.pass, true, c.result.reason)
   assert.deepEqual([requests(c.labels).length, c.napMs], [1, [52, 10].map(m => m * 60000)])
   assert.equal(c.result.state.coderabbitWaitHours, 3)
+  // A turn already behind a late relaunch is past the wait all the same, and reported so whatever the launch stops for.
+  const turned = await run({ args: { ...args, coderabbitWaitHours: 1, yieldAfterCycle: true }, crQueue: () => turn('notDue', 21), reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual([turned.result.reason, turned.result.coderabbitAsk.pastWait], ['yielded', undefined])
+  const late = await run({ args: { ...args, state: turned.result.state }, clockOffset: 70, reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual([late.result.reason, requests(late.labels)], ['coderabbit-rate-limited', []])
+  assert.deepEqual(late.result.coderabbitAsk, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(21), pastWait: true })
+  const both = { ...args, coderabbitWaitHours: 1, yieldAfterCycle: true, maxCycles: 3, reviewers: ['coderabbit', 'greptile'], autoRun: ['coderabbit', 'greptile'] }
+  const working = (offset) => ({ clockOffset: offset, crQueue: () => turn('notDue', 21), reviews: quiet([limitedCr(at(20)), bot('greptile', { state: 'working', reason: 'reviewing' })]) })
+  const early = await run({ args: both, ...working(0) })
+  const busy = await run({ args: { ...both, state: early.result.state }, ...working(70) })
+  assert.deepEqual([busy.result.reason, busy.result.coderabbitAsk.pastWait], ['yielded', true])
   const d = await run({ args: { ...args, yieldAfterCycle: true, state: c.result.state }, reviews: quiet([bot('coderabbit')]) })
   assert.equal(d.result.state.coderabbitWaitHours, 3, 'a launch that names none keeps the state\'s')
 })

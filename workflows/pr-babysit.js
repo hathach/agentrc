@@ -2586,8 +2586,11 @@ const coderabbitAskOf = (cr) => {
   const relaunchAsks = coderabbitAskable(cr, clock)
   // A limit always reports nextAt, null when no clock of this head dates it.
   const next = limited(cr) ? requestTurn(cr, clock) : NaN
+  // The wait this launch's last reading of the head found over, a turn already behind it included, else by the turn alone.
+  const read = history.slice(launchFrom).reverse().find(e => e.bots && e.head === expectedHead)
+  const pastWait = !!(read && read.bots.bots.some(b => b.bot === 'coderabbit' && b.waitSpent)) || next > waitEnds(clock)
   return { relaunchAsks, asked, ...(nothingToReview(cr) ? { nothingToReview: true } : {}),
-    ...(limited(cr) ? { nextAt: Number.isFinite(next) ? isoSeconds(next) : null, ...(next > waitEnds(clock) ? { pastWait: true } : {}) }
+    ...(limited(cr) ? { nextAt: Number.isFinite(next) ? isoSeconds(next) : null, ...(pastWait ? { pastWait: true } : {}) }
       : relaunchAsks === 'request' ? { retryAt: cr.retryAt } : {}) }
 }
 const waitAfter = (cr, askedAt, observedAt) => {

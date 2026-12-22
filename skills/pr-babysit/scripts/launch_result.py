@@ -126,9 +126,9 @@ STALLED = {
                              "requirement; GitHub refuses the merge until it passes, and that decision is the user's",
     'github-rate-limited': 'GitHub refused a call for a rate limit (`rateLimit`): relaunch from the stateRef after its resetAt, '
                            'or after a few minutes for a secondary limit',
-    'coderabbit-rate-limited': 'CodeRabbit stayed rate-limited on the head, and its next turn to ask (`coderabbitAsk.nextAt`) among this '
-                               "host's launches falls later than `waitHours` hours after the limit was first seen "
-                               '(`limitedSince`), so nothing more was asked: a relaunch from the stateRef stops the same way, and '
+    'coderabbit-rate-limited': 'CodeRabbit stayed rate-limited on the head, and `waitHours` hours after the limit was first seen '
+                               "(`limitedSince`) ran out before its next turn to ask among this host's launches "
+                               '(`coderabbitAsk.nextAt`), so nothing more was asked: a relaunch from the stateRef stops the same way, and '
                                'waits on only with a larger coderabbitWaitHours, which the user grants by asking to keep waiting; '
                                "shipping the head unreviewed is the user's decision",
     'unactionable': 'the launch found nothing to act on: relaunch only on a named change (a push, a review, a CI result)',
@@ -208,8 +208,8 @@ def relaunch_ask(ask):
     if ask.get('relaunchAsks') == 'tick':
         return 'it skipped the head for a manual review and this run never ticked its box on it: a relaunch with coderabbitTrigger ticks it once'
     if ask.get('relaunchAsks') == 'request' and ask.get('pastWait') is True:
-        return (f"it is rate-limited and its next turn to ask, {ask.get('nextAt')}, is past the run's coderabbitWaitHours: a relaunch "
-                "stops coderabbit-rate-limited unless it is given a larger one, the user's to grant")
+        return (f"it is rate-limited and the run's coderabbitWaitHours ran out before it could ask again (its turn: {ask.get('nextAt')}): "
+                "a relaunch stops coderabbit-rate-limited unless it is given a larger one, the user's to grant")
     if ask.get('relaunchAsks') == 'request' and 'nextAt' in ask:
         asked = sum(a.get('requests') or 0 for a in ask.get('asked') or [] if a.get('ask') == 'request')
         when = f"next after {ask['nextAt']}" if ask['nextAt'] else 'next once a launch dates the limit'
