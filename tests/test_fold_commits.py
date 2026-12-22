@@ -363,17 +363,17 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(self.git('for-each-ref', '--format=%(refname)', 'refs/fold').split(),
                          ['refs/fold/task/earlier'])
 
-    def tracked_hooks(self, folder='.hooks', log=None):
-        """A tracked hooks folder whose pre-commit sources a helper beside it, pushed with base: it is in every tree.
-        With log, the helper records where each commit ran; without, the hook rejects every commit. core.hooksPath is
+    def tracked_hooks(self, folder='.hooks', log=None, event='pre-commit'):
+        """A tracked hooks folder whose event hook sources a helper beside it, pushed with base: it is in every tree.
+        With log, the helper records where each hook ran; without, the hook rejects every commit. core.hooksPath is
         left unset for the commits a test makes next."""
         body = f'echo "$PWD" >> "{log}"' if log else 'echo "the hook ran" >&2; exit 1'
-        files = {f'{folder}__pre-commit': '#!/bin/sh\n. "$(dirname "$0")/lib.sh"\n', f'{folder}__lib.sh': f'{body}\n'}
+        files = {f'{folder}__{event}': '#!/bin/sh\n. "$(dirname "$0")/lib.sh"\n', f'{folder}__lib.sh': f'{body}\n'}
         for name, text in files.items():
             path = self.repo / name.replace('__', '/')
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding='utf-8')
-        hook = f"{folder.replace('__', '/')}/pre-commit"
+        hook = f"{folder.replace('__', '/')}/{event}"
         (self.repo / hook).chmod(0o755)
         self.git('add', '-A')
         # the index, not the file: core.fileMode=false (Windows) sees no executable bit on disk
@@ -392,14 +392,24 @@ class FoldTest(unittest.TestCase):
     def test_an_unset_or_absolute_hooks_path_runs_the_checkouts_hooks(self):
         commits = self.series()
         old = self.head()
+        log = tmpdir(self) / 'ran.log'
+        list_index = f'echo $(git ls-files) >> "{log}"'
+        # what only the new worktree's index, then only the first pick's, holds
+        before_the_commit = {'a', 'a msc'}
         self.hook('echo "the hook ran" >&2; exit 1')
+        self.hook(list_index, 'post-index-change')
         self.refused(self.apply(commits), 'group 1 was not committed', 'the hook ran')
+        self.assertLessEqual(before_the_commit, set(log.read_text().splitlines()))
+        log.unlink()
         elsewhere = tmpdir(self) / 'hooks'
         elsewhere.mkdir()
-        (elsewhere / 'pre-commit').write_text('#!/bin/sh\necho "the absolute hook ran" >&2; exit 1\n')
-        (elsewhere / 'pre-commit').chmod(0o755)
+        for name, body in (('pre-commit', 'echo "the absolute hook ran" >&2; exit 1'),
+                           ('post-index-change', list_index)):
+            (elsewhere / name).write_text(f'#!/bin/sh\n{body}\n')
+            (elsewhere / name).chmod(0o755)
         self.git('config', 'core.hooksPath', str(elsewhere))
         self.refused(self.apply(commits), 'group 1 was not committed', 'the absolute hook ran')
+        self.assertLessEqual(before_the_commit, set(log.read_text().splitlines()))
         self.assertEqual(self.head(), old)
 
     def test_a_linked_checkout_runs_the_shared_hooks(self):
@@ -426,6 +436,16 @@ class FoldTest(unittest.TestCase):
         ran = log.read_text().splitlines()
         self.assertEqual(len(ran), 2, 'each group ran the hook and its helper')
         self.assertNotIn(str(self.repo), ran, "in the rebuilt tree, not the checkout's")
+
+    def test_a_tracked_hook_runs_only_once_compared(self):
+        log = tmpdir(self) / 'ran.log'
+        self.tracked_hooks(log=log, event='reference-transaction')   # the starting commit's copy logs its folder
+        commits = [self.commit(f'log {copy}', **{'.hooks__lib.sh': f'echo {copy} >> "{log}"\n'})
+                   for copy in ('picked', 'compared')]
+        self.git('config', 'core.hooksPath', '.hooks')
+        code, out = self.apply(commits)
+        self.assertEqual((code, out['outcome']), (0, 'folded'), out)
+        self.assertEqual(set(log.read_text().splitlines()), {'compared'})
 
     def test_a_hooks_change_folds_only_inside_one_group(self):
         log = tmpdir(self) / 'ran.log'
