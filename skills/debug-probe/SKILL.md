@@ -36,12 +36,14 @@ $S config --chip CH582 --set CFG_RESET_EN=1 --wait 60
 - **Firmware images are pinned.** A newer image goes into `tools.toml` with its
   source and revision before any probe gets it. There is no "latest": a probe
   on a version no listed image provides stays there until its image is found.
-- **Farm probes** (ci.lan) are touched only under the `hil` skill's board lock
-  (an unrostered board by an agreed name). `hil-farm-setup` pins the stock
-  tools, so the patched builds run from a copy staged in a temporary directory
-  there, this skill and `hil/scripts/usb_observe.py` beside them, never
-  installed over the pinned ones. Bench probes on this PC are temporary; there
-  is no lock.
+- **Farm probes** (ci.lan) are touched only under the board lock of the shared
+  `hil` page, read by path (`../hil/SKILL.md` from this skill's directory, its
+  symlink resolved first), an unrostered board by an agreed name.
+  `hil-farm-setup` pins the stock tools, so the patched builds run from a copy
+  staged in a temporary directory there, this skill and
+  `hil/scripts/usb_observe.py` beside them, never installed over the pinned
+  ones. Bench probes on this PC are temporary; there is no lock. A probe on a
+  rig another account owns (that page's Rig owners) is not touched.
 - **Config writes**: read, change only the named fields `probe.py` allows for
   that chip, never clear boot-enable, never set read protection, read back,
   then power-cycle out of the bootloader and check the feature itself (press

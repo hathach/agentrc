@@ -99,7 +99,9 @@ GREPTILE_RETRY = ('Greptile has not reviewed the head: its request failed on a r
 ENDED = {'pr-merged': 'the PR is merged; nothing to continue', 'pr-closed': 'the PR is closed; nothing to continue'}
 # Stops another launch on the same state repeats: what must change first (chief's rule against relaunching on an unchanged blocker).
 STALLED = {
-    'ci-red-rig-side': 'CI is red only from rig-side failures: relaunch once they are repaired and re-run, or the user accepts them',
+    'ci-red-rig-side': 'CI is red only from rig-side failures: relaunch once they are repaired and re-run, or the user accepts them; '
+                       'on a rig another account owns they are skipped for its owner, never repaired or asked about, and stay red '
+                       'unless the user accepts them unasked (hil skill, Rig owners)',
     'ci-red-sonar-gate': "the SonarCloud gate fails: relaunch only when markSonar has an answered issue to mark or the gate changed; "
                          "otherwise it is the user's to resolve or accept",
     'ci-red-greptile-gate': "Greptile's confidence check fails: a score below the repository's threshold needs a new Greptile review "
@@ -111,7 +113,9 @@ STALLED = {
                            "shipping the head unreviewed is the user's decision",
     'coderabbit-unreviewed': CR_UNREVIEWED + '; this output does not record its asks, and a failed tick leaves nothing on the PR, '
                              'so a relaunch may not ask again: ' + USER_ASKS,
-    'ci-red-unclassified': 'a CI failure is unplaced: investigate it and pass the evidence as ciNotes before relaunching',
+    'ci-red-unclassified': 'a CI failure is unplaced: investigate it and pass the evidence as ciNotes before relaunching; one '
+                           'already skipped on a rig another account owns takes no new investigation, the earlier ciNotes '
+                           "passed again (chief's unclassified-failure rule)",
     'ci-stuck': 'the same checks stayed pending through two whole CI waits on this head (`unmet` names the required checks not yet '
                 'passed: one never registered may be a renamed job or an app that no longer runs), or a re-run named in '
                 '`unregistered` never registered within ciWait: observe them once (a hung job, a missing runner) before relaunching; '
