@@ -126,6 +126,11 @@ STALLED = {
                              "requirement; GitHub refuses the merge until it passes, and that decision is the user's",
     'github-rate-limited': 'GitHub refused a call for a rate limit (`rateLimit`): relaunch from the stateRef after its resetAt, '
                            'or after a few minutes for a secondary limit',
+    'coderabbit-rate-limited': 'CodeRabbit stayed rate-limited on the head, and its next turn to ask (`nextAt`) among this '
+                               "host's launches falls later than `waitHours` hours after the limit was first seen "
+                               '(`limitedSince`), so nothing more was asked: a relaunch from the stateRef stops the same way, and '
+                               'waits on only with a larger coderabbitWaitHours, which the user grants by asking to keep waiting; '
+                               "shipping the head unreviewed is the user's decision",
     'unactionable': 'the launch found nothing to act on: relaunch only on a named change (a push, a review, a CI result)',
     'fixes-withheld': 'the fixes named in `withheld` needed a path the launch may not change (a protected one) or had no file '
                       'scope it could determine, so no writer got them; the verified fixes beside them, if any, were pushed '
@@ -494,7 +499,7 @@ def summarize(output, output_path, state_ref=None, tree=None, keys=False):
                 blockers.append(GREPTILE_RETRY)
             elif result.get('reason') in STALLED:
                 blockers.append(STALLED[result['reason']])
-            if ask:
+            if ask and result.get('reason') != 'coderabbit-rate-limited':
                 notes.append(f'CodeRabbit has not reviewed the head; {relaunch_ask(ask)}')
         if result.get('reason') == 'ci-stuck' and isinstance(result.get('ciRecovery'), dict):
             blockers.append(ci_recovery(result['ciRecovery']))

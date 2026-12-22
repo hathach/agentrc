@@ -722,6 +722,14 @@ async function run(opts = {}) {
         : { outcome: 'none', detail: 'no queued run on the head', runs: [] }
       return answer === null ? null : conforms(options.schema, { at: answer.error ? '' : observed, runs: [], ...structuredClone(answer) }, label)
     }
+    if (label.startsWith('crqueue#')) {
+      // coderabbit_trigger.py --request's line ahead of the deadline: the wait registered and the turn its --not-before, unless
+      // opts.crQueue(label) answers otherwise.
+      const again = prompt.match(/ --not-before '([^']+)'/)[1]
+      const answer = typeof opts.crQueue === 'function' ? opts.crQueue(label, observed) : 'crQueue' in opts ? opts.crQueue
+        : { outcome: 'notDue', detail: 'Review rate limited', retryAt: null, again }
+      return answer === null ? null : conforms(options.schema, { at: answer.error ? '' : observed, ...structuredClone(answer) }, label)
+    }
     if (label.startsWith('crrequest#')) {
       // coderabbit_trigger.py --request's line: requested unless opts.crRequest(label) answers otherwise.
       const answer = typeof opts.crRequest === 'function' ? opts.crRequest(label, observed) : 'crRequest' in opts ? opts.crRequest
@@ -933,6 +941,9 @@ test('a malformed or unknown argument throws before any agent runs', async () =>
     [{ pr: -3 }, /positive integer/],
     [{ pr: 'abc' }, /positive integer/],
     [{ maxCycles: 0 }, /maxCycles must be/],
+    [{ coderabbitWaitHours: 0 }, /coderabbitWaitHours must be an integer >= 1/],
+    [{ coderabbitWaitHours: 1.5 }, /coderabbitWaitHours must be an integer >= 1/],
+    [{ coderabbitWaitHours: '6' }, /coderabbitWaitHours must be an integer >= 1/],
     [{ ciWait: 0 }, /ciWait must be a positive integer/],
     [{ ciWait: 1.5 }, /ciWait must be a positive integer/],
     [{ lane: 'review' }, /lane must be 'both' or 'reviews'/],
@@ -9026,6 +9037,138 @@ test('two lost hourly races on an unchanged limit are followed by another reques
   assert.deepEqual(result.rollup.cycles, [1, 2, 3, 4, 5, 6, 7])
 })
 
+// #664: coderabbit_trigger.py orders the host's launches; `again` is the time it gives this head.
+const queues = (labels) => labels.filter(l => l.startsWith('crqueue#'))
+const turn = (outcome, again, more = {}) => ({ outcome, detail: 'stub turn', retryAt: at(20), again: atSeconds(again), ...more })
+
+test('a limited head registers its wait once, ahead of its reset, and asks nothing by it', async () => {
+  let n = 0
+  const { result, labels, calls } = await run({
+    args: { coderabbitTrigger: true, maxCycles: 1 }, napClock: true,
+    reviewsPerCycle: () => quiet([++n < 3 ? limitedCr(at(20)) : bot('coderabbit')]),
+  })
+  assert.equal(result.pass, true, result.reason)
+  assert.deepEqual([queues(labels), requests(labels)], [['crqueue#1'], ['crrequest#2']])
+  assert.ok(calls.find(c => c.label === 'crqueue#1').prompt.includes(`--request --not-before '${atSeconds(21)}'`))
+  assert.ok(labels.includes('prstate#1-crqueue'), 'the PR state is read before it, as before a request')
+  assert.equal(result.state.reviewClock.requests, 1)
+  assert.equal(result.state.coderabbitWaitHours, 6)
+})
+
+test('a head behind another naps to the turn the script gives it, and to the next when the one ahead asked', async () => {
+  let n = 0
+  const answers = [turn('notDue', 87), turn('requested', 148, { commentId: 99 })]
+  const { result, labels, calls, napMs } = await run({
+    args: { coderabbitTrigger: true, maxCycles: 1 }, napClock: true,
+    crQueue: () => turn('notDue', 26), crRequest: () => answers.shift(),
+    reviewsPerCycle: () => quiet([++n < 5 ? limitedCr(at(20)) : bot('coderabbit')]),
+  })
+  assert.equal(result.pass, true, result.reason)
+  assert.deepEqual([queues(labels), requests(labels)], [['crqueue#1'], ['crrequest#2', 'crrequest#4']])
+  assert.deepEqual(napMs, [26, 60, 1, 10].map(m => m * 60000), 'a nap is an hour at most')
+  for (const [label, due] of [['crrequest#2', 26], ['crrequest#4', 87]]) {
+    assert.ok(calls.find(c => c.label === label).prompt.includes(`--not-before '${atSeconds(due)}'`), label)
+  }
+  assert.deepEqual(result.state.reviewClock, { sha: HEAD, eventAt: null, since: at(0), limitSeen: at(0), turnAt: atSeconds(148), requests: 1,
+    request: { at: at(87), retryAt: at(20), tried: at(87) } }, 'a turn still ahead is no attempt')
+  assert.equal(result.state.cyclesUsed, 1)
+})
+
+test('a turn carried in the state is waited for by a relaunch, which registers nothing again', async () => {
+  const args = { coderabbitTrigger: true, maxCycles: 1, yieldAfterCycle: true }
+  const a = await run({ args, crQueue: () => turn('notDue', 26), reviews: quiet([limitedCr(at(20))]) })
+  assert.equal(a.result.reason, 'yielded')
+  assert.equal(a.result.state.reviewClock.turnAt, atSeconds(26))
+  assert.deepEqual(a.result.coderabbitAsk, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(26) })
+  const b = await run({ args: { ...args, state: a.result.state }, clockOffset: 25, reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual([queues(b.labels), requests(b.labels)], [[], []])
+  const c = await run({ args: { ...args, state: b.result.state }, clockOffset: 26, reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual([queues(c.labels), requests(c.labels)], [[], ['crrequest#3']])
+})
+
+test('a wait the script could not register is waited out by the head\'s own clock', async () => {
+  let n = 0
+  const { result, labels, napMs } = await run({
+    args: { coderabbitTrigger: true, maxCycles: 1 }, napClock: true,
+    crQueue: { outcome: 'failed', detail: 'the turn record does not read', phase: 'read' },
+    reviewsPerCycle: () => quiet([++n < 3 ? limitedCr(at(20)) : bot('coderabbit')]),
+  })
+  assert.equal(result.pass, true, result.reason)
+  assert.deepEqual([queues(labels), requests(labels)], [['crqueue#1'], ['crrequest#2']])
+  assert.deepEqual(napMs, [21, 10].map(m => m * 60000))
+  assert.equal(result.state.reviewClock.requestUnposted, undefined, 'the one retry of a request is not spent on it')
+})
+
+test('a head never given its turn stops coderabbit-rate-limited once the next one is past coderabbitWaitHours', async () => {
+  for (const [args, stopsAt, turns] of [[{}, 326, 6], [{ coderabbitWaitHours: 2 }, 82, 2]]) {
+    const { result, labels, napMs, logs } = await run({
+      args: { coderabbitTrigger: true, maxCycles: 1, ...args }, napClock: true,
+      crRequest: (label, time) => turn('notDue', (Date.parse(time) - T0) / 60000 + 61),
+      reviews: quiet([limitedCr(at(20))]),
+    })
+    const hours = args.coderabbitWaitHours ?? 6
+    assert.deepEqual([result.reason, result.pass, result.status], ['coderabbit-rate-limited', false, 'blocked'])
+    assert.deepEqual([result.waitHours, result.limitedSince, result.nextAt], [hours, at(0), atSeconds(stopsAt + 61)])
+    assert.deepEqual(result.bots.map(b => [b.bot, b.kind, b.retryAt]), [['coderabbit', 'limited', at(20)]])
+    assert.equal(requests(labels).length, turns)
+    assert.deepEqual(napMs, [21, ...Array(turns - 1).fill([60, 1]).flat()].map(m => m * 60000), 'no nap is begun for a turn past the wait')
+    assert.deepEqual(result.coderabbitAsk, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(stopsAt + 61) })
+    assert.deepEqual([result.state.cyclesUsed, result.state.reviewClock.requests], [0, undefined], 'nothing asked, no cycle charged')
+    assert.ok(logs.some(l => l.includes(`is past the ${hours}h wait — stopping`)), logs.join('\n'))
+  }
+})
+
+test('a refused head stops once its next request would be past the wait, after the review its last one may have started', async () => {
+  const { result, labels, napMs } = await run({
+    args: { coderabbitTrigger: true, maxCycles: 1, coderabbitWaitHours: 2 }, napClock: true, reviews: quiet([limitedCr(at(20))]),
+  })
+  assert.equal(result.reason, 'coderabbit-rate-limited')
+  assert.deepEqual(requests(labels), ['crrequest#2', 'crrequest#4'])
+  assert.deepEqual(napMs, [21, 10, 51, 10].map(m => m * 60000))
+  assert.deepEqual([result.limitedSince, result.nextAt, result.state.reviewClock.requests], [at(0), atSeconds(143), 2])
+  assert.equal(result.state.cyclesUsed, 0)
+})
+
+test('a relaunch stops again without asking until the caller raises coderabbitWaitHours, which its state then keeps', async () => {
+  const args = { coderabbitTrigger: true, maxCycles: 1 }
+  const lost = (label, time) => turn('notDue', (Date.parse(time) - T0) / 60000 + 61)
+  const a = await run({ args: { ...args, coderabbitWaitHours: 1 }, napClock: true, crRequest: lost, reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual([a.result.reason, a.result.nextAt], ['coderabbit-rate-limited', atSeconds(82)])
+  const b = await run({ args: { ...args, state: a.result.state }, clockOffset: 30, napClock: true, reviews: quiet([limitedCr(at(20))]) })
+  assert.equal(b.result.reason, 'coderabbit-rate-limited')
+  assert.deepEqual([queues(b.labels), requests(b.labels), b.napMs], [[], [], []])
+  assert.equal(b.result.state.coderabbitWaitHours, 1)
+  let n = 0
+  const c = await run({
+    args: { ...args, state: b.result.state, coderabbitWaitHours: 3 }, clockOffset: 30, napClock: true,
+    crRequest: () => turn('requested', 143, { commentId: 99 }),
+    reviewsPerCycle: () => quiet([++n < 3 ? limitedCr(at(20)) : bot('coderabbit')]),
+  })
+  assert.equal(c.result.pass, true, c.result.reason)
+  assert.deepEqual([requests(c.labels).length, c.napMs], [1, [52, 10].map(m => m * 60000)])
+  assert.equal(c.result.state.coderabbitWaitHours, 3)
+  const d = await run({ args: { ...args, yieldAfterCycle: true, state: c.result.state }, reviews: quiet([bot('coderabbit')]) })
+  assert.equal(d.result.state.coderabbitWaitHours, 3, 'a launch that names none keeps the state\'s')
+})
+
+test('the reviews lane stops coderabbit-rate-limited too, and another reviewer still waited on is waited for first', async () => {
+  const lost = (label, time) => turn('notDue', (Date.parse(time) - T0) / 60000 + 61)
+  // Three launches ahead: the turn its registration is given is already past the wait.
+  const lane = await run({
+    args: { coderabbitTrigger: true, coderabbitWaitHours: 1, lane: 'reviews', yieldAfterCycle: true }, napClock: true,
+    crQueue: () => turn('notDue', 82), reviews: quiet([limitedCr(at(20))]),
+  })
+  assert.deepEqual([lane.result.reason, lane.result.nextAt, lane.napMs], ['coderabbit-rate-limited', atSeconds(82), []])
+  let n = 0
+  const both = await run({
+    args: { coderabbitTrigger: true, coderabbitWaitHours: 1, maxCycles: 5, reviewers: ['coderabbit', 'greptile'], autoRun: ['coderabbit', 'greptile'] }, napClock: true,
+    crRequest: lost, reviewsPerCycle: () => quiet([limitedCr(at(20)), ++n < 4 ? bot('greptile', { state: 'working', reason: 'reviewing' }) : bot('greptile')]),
+  })
+  assert.equal(both.result.reason, 'coderabbit-rate-limited')
+  assert.equal(both.result.cycles, 4, 'not while Greptile is still reviewing')
+  assert.deepEqual(both.result.bots.map(b => b.bot), ['coderabbit'])
+})
+
 test('a limit without the switch is settled; a missing reset waits an hour plus a minute from its first sighting', async () => {
   const noSwitch = await run({ reviews: quiet([limitedCr(at(20))]) })
   assert.equal(noSwitch.result.pass, true)
@@ -9263,7 +9406,10 @@ test('requests and cycle ids carry across a resume; old clocks load and malforme
   for (const request of [{ at: 'never', retryAt: at(20) }, { at: null }, { at: null, retryAt: 'soon' }, { at: null, retryAt: null, tried: 'never' }, null]) {
     await assert.rejects(run({ args: { ...args, state: seal({ ...a.result.state, reviewClock: { ...a.result.state.reviewClock, request } }) } }), /not a pr-babysit state/)
   }
-  for (const over of [{ limitSeen: 'never' }, { requests: -1 }, { requests: 1.5 }]) {
+  for (const coderabbitWaitHours of [0, 1.5, '6']) {
+    await assert.rejects(run({ args: { ...args, state: seal({ ...a.result.state, coderabbitWaitHours }) } }), /not a pr-babysit state/)
+  }
+  for (const over of [{ limitSeen: 'never' }, { turnAt: 'soon' }, { requests: -1 }, { requests: 1.5 }]) {
     await assert.rejects(run({ args: { ...args, state: seal({ ...a.result.state, reviewClock: { ...a.result.state.reviewClock, ...over } }) } }), /not a pr-babysit state/)
   }
   for (const lastCycle of [-1, 0.5, '1']) {

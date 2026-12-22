@@ -512,6 +512,12 @@ class LaunchResultTest(unittest.TestCase):
                     s = self.run_it(data)[1]
                     self.assertEqual(s['notes'], [says])
                     self.assertFalse([b for b in s['blockers'] if 'CodeRabbit' in b], s['blockers'])
+        # #664: a wait that ran out is no ask to relaunch for, and says nothing of waiting it out.
+        data = stopped({'relaunchAsks': 'request', 'asked': [], 'nextAt': '2026-10-23T08:08:00Z'})
+        data['result'].update(reason='coderabbit-rate-limited', waitHours=6, limitedSince='2026-10-23T01:00:00Z', nextAt='2026-10-23T08:08:00Z')
+        s = self.run_it(data)[1]
+        self.assertEqual((s['blockers'], s['notes']), ([launch_result.STALLED['coderabbit-rate-limited']], []))
+        self.assertIn('waits on only with a larger coderabbitWaitHours, which the user grants', s['blockers'][0])
         # An output without the record: a failed tick leaves nothing on the PR, so its ask cannot be read there.
         blockers = self.run_it(stopped(None))[1]['blockers']
         self.assertEqual(len(blockers), 1, blockers)

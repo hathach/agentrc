@@ -9,7 +9,8 @@ export const meta = {
 if (typeof args === 'string') {
   try { args = JSON.parse(args) } catch (e) { throw new Error(`args is not valid JSON (${e.message}); pass an object, and a state by stateRef`) }
 }
-const ARG_NAMES = ['pr', 'repo', 'python', 'shell', 'reviewers', 'autoRun', 'maxCycles', 'autoPush', 'markSonar', 'coderabbitTrigger', 'greptileTrigger', 'checkoutDir',
+const ARG_NAMES = ['pr', 'repo', 'python', 'shell', 'reviewers', 'autoRun', 'maxCycles', 'autoPush', 'markSonar', 'coderabbitTrigger', 'coderabbitWaitHours',
+  'greptileTrigger', 'checkoutDir',
   'protected', 'generated', 'ciWait', 'ciNotes', 'acceptedFailures', 'deferrals', 'replySettlements', 'build', 'yieldAfterCycle', 'yieldOnChange',
   'lane', 'state', 'stateRef', 'adoptHead', 'adoptProtected', 'adoptReviewedProtected', 'rebasedHead', 'rejudge', 'reserved']
 if (!args || !args.pr) {
@@ -65,6 +66,9 @@ const inCheckout = (dir) => dir === '.' ? 'The working tree IS the PR checkout. 
 let IN_CHECKOUT = inCheckout(checkoutDir)
 if (args.maxCycles != null && (!Number.isInteger(args.maxCycles) || args.maxCycles < 1)) {
   throw new Error('maxCycles must be an integer >= 1')
+}
+if (args.coderabbitWaitHours != null && (!Number.isInteger(args.coderabbitWaitHours) || args.coderabbitWaitHours < 1)) {
+  throw new Error('coderabbitWaitHours must be an integer >= 1')
 }
 // harvest.py knows only these bots: an unknown name would review nothing.
 const KNOWN_REVIEWERS = ['copilot', 'coderabbit', 'greptile', 'code-scanning']
@@ -508,6 +512,7 @@ if (args.state !== undefined && args.state !== null) {
   const st = args.state
   const shaped = st && st.version === STATE_VERSION && (st.pin === null || (st.pin && typeof st.pin === 'object')) &&
     Number.isInteger(st.maxCycles) && st.maxCycles >= 1 &&
+    (st.coderabbitWaitHours === undefined || (Number.isInteger(st.coderabbitWaitHours) && st.coderabbitWaitHours >= 1)) &&
     st.config && typeof st.config === 'object' && Number.isInteger(st.cyclesUsed) && st.cyclesUsed >= 0 &&
     (st.lastCycle === undefined || (Number.isInteger(st.lastCycle) && st.lastCycle >= st.cyclesUsed)) &&
     typeof st.expectedHead === 'string' && Array.isArray(st.answeredWith) && Array.isArray(st.debt) &&
@@ -528,6 +533,7 @@ if (args.state !== undefined && args.state !== null) {
       (st.reviewClock.greptileRetried === undefined || st.reviewClock.greptileRetried === true) &&
       (st.reviewClock.greptileRetries === undefined || (Number.isInteger(st.reviewClock.greptileRetries) && st.reviewClock.greptileRetries >= 0)) &&
       (st.reviewClock.limitSeen === undefined || Number.isFinite(Date.parse(st.reviewClock.limitSeen))) &&
+      (st.reviewClock.turnAt === undefined || Number.isFinite(Date.parse(st.reviewClock.turnAt))) &&
       (st.reviewClock.requests === undefined || (Number.isInteger(st.reviewClock.requests) && st.reviewClock.requests >= 0)) &&
       (st.reviewClock.request === undefined || (st.reviewClock.request &&
         (st.reviewClock.request.retryAt === null || Number.isFinite(Date.parse(st.reviewClock.request.retryAt))) &&
@@ -575,6 +581,8 @@ if (args.repo != null && stateRepo && args.repo.toLowerCase() !== stateRepo.toLo
 // Every gh call names the PR's repository (#311): the caller's, the state's, else the one preflight finds the checkout naming alone.
 let repo = args.repo ?? stateRepo
 const maxCycles = args.maxCycles ?? (restored ? restored.maxCycles : 32)
+// Hours a head may wait out CodeRabbit's rate limit (#664), carried like maxCycles: the caller's latest word, else the state's.
+const coderabbitWaitHours = args.coderabbitWaitHours ?? (restored && restored.coderabbitWaitHours) ?? 6
 // The caller's latest word: a launch that names none keeps the state's.
 const reserved = args.reserved ?? (restored && restored.reserved) ?? []
 // findingId -> reason: a finding held for these reserved areas, whatever later holds or verdicts it meets; only the caller
@@ -911,7 +919,7 @@ const TRIGGER = withSeal({
   properties: {
     error: { type: 'string' }, outcome: { type: 'string' }, detail: { type: 'string' }, at: { type: 'string' },
     retryAt: { type: ['string', 'null'] }, commentId: { type: ['integer', 'null'] }, phase: { type: ['string', 'null'] },
-    full: { type: 'boolean' },
+    full: { type: 'boolean' }, again: { type: ['string', 'null'] },
   },
 })
 // ci_recover.py's line: what it did with each queued or recorded run on the head (#536).
@@ -1311,6 +1319,7 @@ const stateOut = () => {
   const crRead = coderabbitRead()
   const st = {
     version: STATE_VERSION, pin, expectedHead, reviewClock, pending: pendingOf(), config, build: buildCmd, cyclesUsed, lastCycle, maxCycles,
+    coderabbitWaitHours,
     ...(greptileRequired ? { greptileRequired } : {}),
     ...(coderabbitRequired ? { coderabbitRequired } : {}),
     ...(crRead ? { coderabbitRead: crRead } : {}),
@@ -1632,6 +1641,7 @@ const botCell = (b, headWaitedMin) => {
     return b.done ? `settled (${b.kind}: ${b.reason}; no review ${waitedMin}m after its trigger)`
       : `review triggered (${b.reason}, ${Math.max(0, REVIEW_CAP_MIN - waitedMin)}m to cap)`
   }
+  if (b.waitSpent) return `settled (${b.kind}: ${b.reason}; its next turn, ${b.waitSpent}, is past the ${coderabbitWaitHours}h wait)`
   if (b.retryWaitMs !== undefined) return `settled (${b.kind}: ${b.reason}; asking again ${b.retryAt ? `after ${b.retryAt}` : 'next cycle'})`
   if (b.state === 'settled') return `settled (${b.kind}: ${b.reason})`
   if (b.state === 'queued' || b.state === 'absent') {
@@ -1640,7 +1650,7 @@ const botCell = (b, headWaitedMin) => {
   }
   return `${b.state} (${b.reason})`
 }
-const botOut = ({ done, triggeredMin, retryWaitMs, unknownMin, ...b }) => b
+const botOut = ({ done, triggeredMin, retryWaitMs, unknownMin, waitSpent, ...b }) => b
 const botsLine = (rs) => rs.bots.length === 0 ? 'no bot gates done'
   : rs.bots.map(b => `${b.bot} ${botCell(b, rs.waitedMin)}`).join(' · ')
 
@@ -2498,11 +2508,12 @@ const requestCount = (clock) => clock.requests ?? (clock.request ? 1 : 0)
 const HOUR_MS = 60 * 60000
 const RESET_MARGIN_MS = 60000
 // A margin past the later of the reset (an hour after the limit was first seen when none reads) and an hour after the last
-// attempt: an edited countdown never shortens the window.
+// attempt: an edited countdown never shortens the window. Nor earlier than turnAt, the time coderabbit_trigger.py last gave
+// this head among the host's launches (#664): last-known, the script decides again under its lock.
 const requestDeadline = (cr, clock) => {
   const own = cr.retryAt ? Date.parse(cr.retryAt) : Date.parse(clock.limitSeen ?? clock.since) + HOUR_MS
   const last = clock.request ? Date.parse(requestTried(clock)) + HOUR_MS : -Infinity
-  return Math.max(own, last) + RESET_MARGIN_MS
+  return Math.max(Math.max(own, last) + RESET_MARGIN_MS, clock.turnAt ? Date.parse(clock.turnAt) : -Infinity)
 }
 // Whole seconds, as coderabbit_trigger.py reads them.
 const isoSeconds = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
@@ -2532,7 +2543,7 @@ const relayTrigger = async (cycle, kind, script, task, flag, outcomes) => {
   const label = `${kind}#${cycle}`
   // No fresh attempt for a CodeRabbit request: it reads before it comments with no lock, so a first attempt still
   // running could comment twice; Greptile's trigger claims its head under a lock first.
-  const t = await (kind === 'crrequest' ? relayRun : relayOnce)(
+  const t = await (kind === 'crrequest' || kind === 'crqueue' ? relayRun : relayOnce)(
     `${IN_CHECKOUT}${task}: ${runExactly(`${script} --pr ${args.pr} --repo ${shq(repo)} --head ${expectedHead}${flag}`, ' Change nothing on GitHub yourself.')}`,
     { label, phase: 'Push', model: 'haiku', effort: 'low', schema: TRIGGER })
   const known = !!t && !t.error && outcomes.includes(t.outcome)
@@ -2548,7 +2559,7 @@ const relayTrigger = async (cycle, kind, script, task, flag, outcomes) => {
   return { t: known ? t : null, outcome }
 }
 // A trigger script's comment, a receipt in its cycle's botAsks (#272); `already` found one standing, maybe a lost line's.
-const ASK_OF = { crtrigger: ['coderabbit', 'tick'], crrequest: ['coderabbit', 'request'], greptile: ['greptile', 'request'] }
+const ASK_OF = { crtrigger: ['coderabbit', 'tick'], crrequest: ['coderabbit', 'request'], crqueue: ['coderabbit', 'request'], greptile: ['greptile', 'request'] }
 // The last reading of a required CodeRabbit on the head: this launch's, else the one carried from an earlier launch, so a
 // launch that stops before its own harvest still names the ask.
 const coderabbitRead = () => {
@@ -2583,6 +2594,14 @@ const retryLater = (cr, ms) => {
   // Never under a minute: a reset just behind the clock would otherwise run the next cycle at once.
   cr.retryWaitMs = Math.min(Math.max(60000, ms), HOUR_MS)
 }
+// The end of this head's rate-limit wait (#664): nothing is asked and no nap begun for a turn later than it.
+const waitEnds = () => Date.parse(reviewClock.limitSeen ?? reviewClock.since) + coderabbitWaitHours * HOUR_MS
+const spent = (cr, turn) => {
+  if (turn <= waitEnds()) return false
+  cr.done = false
+  cr.waitSpent = isoSeconds(turn)
+  return true
+}
 const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   const asked = reviewClock.request
   const quota = limited(cr) && coderabbitTrigger
@@ -2593,16 +2612,32 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   if (!coderabbitTrigger || coderabbitAskable(cr, reviewClock) !== 'request') return
   const deadline = quota ? requestDeadline(cr, reviewClock) : null
   const observed = Date.parse(r.observedAt)
-  if (quota && deadline > observed) {
+  // A limited head with no turn yet calls ahead of its deadline, once: the script registers its wait in the host's turn
+  // record, so the order is by who began waiting first, and answers notDue with the time to ask.
+  const joining = quota && deadline > observed && !asked && reviewClock.turnAt === undefined
+  if (quota && deadline > observed && !joining) {
     const cap = asked ? Date.parse(requestTried(reviewClock)) + REVIEW_CAP_MIN * 60000 : 0
-    if (cap > observed && asked.at !== null) waitAfter(cr, asked.at, r.observedAt)
-    return retryLater(cr, Math.min(deadline, cap > observed ? cap : Infinity) - observed)
+    // The review a request may have started is waited for whatever the budget.
+    if (cap > observed) {
+      if (asked.at !== null) waitAfter(cr, asked.at, r.observedAt)
+      return retryLater(cr, Math.min(deadline, cap) - observed)
+    }
+    if (!spent(cr, deadline)) retryLater(cr, deadline - observed)
+    return
   }
-  if (await ended('crrequest') || held()) return
+  if (quota && spent(cr, Math.max(deadline, observed))) return
+  const kind = joining ? 'crqueue' : 'crrequest'
+  if (await ended(kind) || held()) return
   const why = limited(cr) ? 'after its rate limit' : reviewFailed(cr) ? 'again, its review of the head failed'
     : nothingToReview(cr) ? 'in full, as it skipped the head with no files to review' : 'that it skipped for a manual review'
-  const { t, outcome } = await relayTrigger(cycle, 'crrequest', CRTRIGGER_SCRIPT, `Ask CodeRabbit to review PR #${args.pr} ${why}`,
+  const { t, outcome } = await relayTrigger(cycle, kind, CRTRIGGER_SCRIPT, `Ask CodeRabbit to review PR #${args.pr} ${why}`,
     ` --request${quota ? ` --not-before ${shq(isoSeconds(deadline))}` : ''}`, ['requested', 'already', 'notDue', 'notLimited', 'failed'])
+  // A wait that could not be registered is waited out by this head's own clock, its place in the order lost.
+  if (joining && outcome === 'failed' && t && t.phase === 'read') {
+    reviewClock.turnAt = isoSeconds(deadline)
+    if (!spent(cr, deadline)) retryLater(cr, deadline - observed)
+    return
+  }
   // A failure before the POST gets one retry (#276); a possibly posted attempt waits for the next window.
   if (outcome === 'failed' && t && t.phase === 'read' && !reviewClock.requestUnposted) {
     reviewClock.requestUnposted = true
@@ -2611,9 +2646,15 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   }
   const atOk = !!t && Number.isFinite(Date.parse(t.at))
   const reset = t && Number.isFinite(Date.parse(t.retryAt)) ? t.retryAt : null
-  if (outcome === 'notDue' && reset && atOk) {
-    if (!(Date.parse(cr.retryAt) >= Date.parse(reset))) cr.retryAt = reset // reported and saved; an earlier one never shortens
-    return retryLater(cr, Math.max(Date.parse(reset) + RESET_MARGIN_MS, quota ? deadline : 0) - Date.parse(t.at))
+  // The script's turn for this head: kept apart from CodeRabbit's reset, and no attempt when it is still ahead.
+  const again = t && Number.isFinite(Date.parse(t.again)) ? t.again : null
+  if (again) reviewClock.turnAt = again
+  else if (t) delete reviewClock.turnAt
+  if (outcome === 'notDue' && (reset || again) && atOk) {
+    if (reset && !(Date.parse(cr.retryAt) >= Date.parse(reset))) cr.retryAt = reset // reported and saved; an earlier one never shortens
+    const turn = Math.max(reset ? Date.parse(reset) + RESET_MARGIN_MS : 0, quota ? deadline : 0, again ? Date.parse(again) : 0)
+    if (!(quota && spent(cr, turn))) retryLater(cr, turn - Date.parse(t.at))
+    return
   }
   // notLimited waits too: what changed since the harvest is for the next harvest to read.
   if (quota && outcome === 'notLimited') { cr.done = false; return }
@@ -2624,7 +2665,18 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
     ...(asking && t.full === true ? { full: true } : {}) }
   delete reviewClock.requestUnposted
   if (asking) waitAfter(cr, t.at, r.observedAt)
-  if (quota) retryLater(cr, asking ? REVIEW_CAP_MIN * 60000 : requestDeadline(cr, reviewClock) - Date.parse(reviewClock.request.tried))
+  if (!quota) return
+  if (asking) return retryLater(cr, REVIEW_CAP_MIN * 60000)
+  const next = requestDeadline(cr, reviewClock)
+  if (!spent(cr, next)) retryLater(cr, next - Date.parse(reviewClock.request.tried))
+}
+// The stop of a launch left waiting only on a CodeRabbit whose next turn is past its wait (#664): reported, never passed.
+const waitSpentStop = (cycle, pending) => {
+  if (!pending.length || !pending.every(b => b.waitSpent)) return null
+  const cr = pending[0]
+  log(`cycle ${cycle}: CodeRabbit rate-limited since ${reviewClock.limitSeen} and its next turn, ${cr.waitSpent}, is past the ${coderabbitWaitHours}h wait — stopping`)
+  return stop(cycle, 'coderabbit-rate-limited', { head: expectedHead, waitHours: coderabbitWaitHours, limitedSince: reviewClock.limitSeen,
+    nextAt: cr.waitSpent, bots: pending.map(botOut) })
 }
 
 // A Greptile that reviews only on PR open never sees a pushed head unasked: under greptileTrigger, one `@greptileai` per
@@ -3756,6 +3808,8 @@ const runLanes = async (cycle, entry, lanes) => {
     if (!ciLane) {
       log(`cycle ${cycle}: reviews lane only — CI not observed, no verdict this launch`)
       const waiting = entry.bots ? entry.bots.bots.filter(b => !b.done) : []
+      const over = waitSpentStop(cycle, waiting)
+      if (over) return over
       if (!quotaPending(waiting)) return null
       napMs = waiting[0].retryWaitMs
       return rearm()
@@ -3945,6 +3999,8 @@ const runLanes = async (cycle, entry, lanes) => {
         log(`cycle ${cycle}: auto-review unreadable, unchanged for ${REVIEW_CAP_MIN}m or more (${who}) — stopping`)
         return stop(cycle, 'reviews-stuck', { head: expectedHead, bots: pendingBots.map(botOut) })
       }
+      const over = waitSpentStop(cycle, pendingBots)
+      if (over) return over
       if (budgetLeft() || quotaPending(pendingBots)) {
         log(`cycle ${cycle}: auto-review still pending (${who}) — re-arming after a wait`)
         napMs = quotaPending(pendingBots) ? pendingBots[0].retryWaitMs
@@ -4270,8 +4326,8 @@ for (let cycle = firstCycle; cyclesUsed < maxCycles; cycle++) {
     log(entry.summary)
     lastCycle = cycle
   }
-  // Quota-only waits and a GitHub refusal before any work consume an id, but no repair budget.
-  const uncharged = verdict ? verdict.reason === 'github-rate-limited' && !worked(entry) : quotaWait(entry, before)
+  // Quota-only waits, and a GitHub refusal or the end of CodeRabbit's wait before any work, consume an id, but no repair budget.
+  const uncharged = verdict ? ['github-rate-limited', 'coderabbit-rate-limited'].includes(verdict.reason) && !worked(entry) : quotaWait(entry, before)
   quotaRead = !verdict && uncharged && lastRead && lastRead.head === expectedHead ? lastRead : null
   if (!uncharged) cyclesUsed++
   if (verdict) return finish(verdict)
