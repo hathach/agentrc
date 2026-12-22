@@ -509,6 +509,29 @@ class FoldTest(unittest.TestCase):
                 self.git('config', 'core.hooksPath', path)
                 self.refused(self.apply({'commits': commits, 'message': 'one, reworded'}), said)
 
+    @unittest.skipIf(os.name == 'nt', 'a Windows path is text, never undecodable bytes')
+    def test_a_hooks_path_that_is_not_utf8_refuses(self):
+        self.tracked_hooks()
+        commits = self.series()
+        self.hook('echo "the hook ran" >&2; exit 1')
+        old, groups = self.head(), self.groups_file(commits)
+        odd = self.repo.with_name(os.fsdecode(b'caf\xe9'))
+        for case, path in (('unset', None), ('absolute', str(odd / '.git' / 'hooks')), ('relative', '.hooks')):
+            with self.subTest(case):
+                self.git('reset', '-q', '--hard', old)
+                if path:
+                    self.git('config', 'core.hooksPath', path)
+                try:
+                    self.repo.rename(odd)
+                except OSError:
+                    self.skipTest('this filesystem refuses a non-UTF-8 name')
+                try:
+                    result = self.run_script('apply', '--groups', groups, cwd=odd)
+                finally:
+                    odd.rename(self.repo)
+                self.refused(result, 'not UTF-8')
+                self.assertEqual(self.head(), old)
+
     def raw_commit(self, rev):
         return subprocess.run(['git', 'cat-file', 'commit', rev], cwd=self.repo, env=ENV, check=True,
                               capture_output=True).stdout

@@ -34,8 +34,8 @@ session (lib/attribution.py's attribution_in, the check pr-babysit's commits.py 
 beside this skill), a core.hooksPath that is empty, holds `..`, or is relative and not a folder HEAD tracks with nothing
 untracked or ignored under it, with no link or special file on its way or under it, and the same names, bytes and
 executability in every group's rebuilt tree as in the checkout (a layout the script cannot prove is left to the user;
-what a hook reads outside that folder is not compared), a commit's author or message that is not UTF-8 once git
-re-encodes it, and git's location variables set (GIT_DIR, GIT_INDEX_FILE, ...: a hook's environment).
+what a hook reads outside that folder is not compared), a hooks path, or a commit's author or message once git
+re-encodes it, that is not UTF-8, and git's location variables set (GIT_DIR, GIT_INDEX_FILE, ...: a hook's environment).
 
 stdout ends with one JSON line. plan: {"outcome": "planned" | "nothing", "branch", "base", "head", "onto", "commits":
 [{"sha", "subject", "author", "date", "paths"}], "remotes", "alsoOn"}, onto the parent the range would be rebuilt on,
@@ -72,21 +72,21 @@ class Refused(Exception):
 
 
 def tried(*argv, cwd=None, input=None, strict=False):
-    """git argv; with strict, a successful stdout that is not UTF-8 raises UnicodeDecodeError."""
+    """git argv; with strict, a successful stdout that is not UTF-8 refuses."""
     # Bytes in: a text-mode stdin writes each \n as \r\n on Windows, which git's --stdin protocols refuse.
     done = subprocess.run(['git', *argv], cwd=cwd, input=None if input is None else input.encode('utf-8'),
                           capture_output=True, env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
     # replace: a stray byte in a hook's output must reach the refusal, not raise past it
     done.stderr = done.stderr.decode('utf-8', 'replace')
-    done.stdout = done.stdout.decode('utf-8', 'strict' if strict and not done.returncode else 'replace')
+    try:
+        done.stdout = done.stdout.decode('utf-8', 'strict' if strict and not done.returncode else 'replace')
+    except UnicodeDecodeError as e:
+        raise Refused(f"git {' '.join(argv)}: not UTF-8, so it cannot be used as it is: {e}") from None
     return done
 
 
 def git(*argv, cwd=None, input=None, strict=False):
-    try:
-        done = tried(*argv, cwd=cwd, input=input, strict=strict)
-    except UnicodeDecodeError as e:
-        raise Refused(f"git {' '.join(argv)}: not UTF-8, so it cannot be rebuilt as it is: {e}") from None
+    done = tried(*argv, cwd=cwd, input=input, strict=strict)
     if done.returncode:
         raise Refused(f"git {' '.join(argv)}: {said(done)}")
     return done.stdout
@@ -273,10 +273,11 @@ def hooks_rule():
     """The core.hooksPath every rebuilt commit runs, the relative folder each group's tree must hold as the
     checkout does and what the checkout holds there, else None for both: git's own folder when unset, an absolute
     path as it is."""
-    found = tried('config', '--null', '--path', '--get', 'core.hooksPath')
+    # strict, here and below: with a byte replaced the path names nothing, and git then runs no hook without a word
+    found = tried('config', '--null', '--path', '--get', 'core.hooksPath', strict=True)
     if found.returncode == 1:
         # Absolute: .git/hooks names nothing in a worktree, whose .git is a file, nor a per-worktree config's choice.
-        return git('rev-parse', '--path-format=absolute', '--git-path', 'hooks').strip(), None, None
+        return git('rev-parse', '--path-format=absolute', '--git-path', 'hooks', strict=True).strip(), None, None
     if found.returncode:
         raise Refused(f'cannot read core.hooksPath: {said(found)}')
     path = found.stdout.split('\0', 1)[0]
@@ -290,7 +291,7 @@ def hooks_rule():
     if os.path.splitdrive(path)[0] or path[:1] in ('/', '\\') or '..' in parts or not parts:
         raise Refused(f'core.hooksPath {path} is neither absolute nor a plain folder under the top level')
     rel = '/'.join(parts)
-    top = git('rev-parse', '--show-toplevel').strip()
+    top = git('rev-parse', '--show-toplevel', strict=True).strip()
     # Exact case: git applies core.ignoreCase to no pathspec, and a case alias is no folder the tree tracks.
     entry = git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', 'HEAD', '--', rel).rstrip('\0')
     if not entry.startswith('040000 tree ') or entry.split('\t', 1)[1] != rel:
