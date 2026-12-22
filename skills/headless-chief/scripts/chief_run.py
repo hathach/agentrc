@@ -334,6 +334,7 @@ class Denials:
     `reject` in the next user event's `tool_result_meta`, after a `permission_denied` event naming its reason for all
     but a Read deny rule's and a hook's. Counts every one; logs the first LINES and keeps the first KEPT."""
     BY = {'subcommandResults': 'rule', 'asyncAgent': 'prompt'}   # classifier, rule and hook pass through
+    REISSUE = 'auto_mode_reissue_asked'   # a hook changed the input after auto mode's review: no classifier verdict
     LINES, KEPT = 10, 50
 
     def __init__(self, progress):
@@ -368,8 +369,10 @@ class Denials:
         if kind == 'assistant' and e.get('type') == 'tool_use':
             self.calls[e['id']] = (e.get('name'), self.said(e.get('input')))
         elif kind == 'system':
-            self.add(e.get('tool_use_id'), e.get('tool_name'), e.get('decision_reason_type'),
-                     e.get('decision_reason') or e.get('message'))
+            reissue = e.get('decision_reason_code') == self.REISSUE   # its decision_reason: 'Classifier unavailable'
+            first, then = ('message', 'decision_reason') if reissue else ('decision_reason', 'message')
+            self.add(e.get('tool_use_id'), e.get('tool_name'), 'reissue' if reissue else e.get('decision_reason_type'),
+                     e.get(first) or e.get(then))
         elif e.get('type') == 'tool_result':
             if not results:
                 self.results += 1

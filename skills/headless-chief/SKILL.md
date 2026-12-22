@@ -39,7 +39,9 @@ only a denial of an action the task was entitled to is, and its fix goes into th
 `permission_decision` in a user event's `tool_result_meta`; a run whose rest is not judged is not clean. A listed
 entry whose `input` or `reason` ends in `…`, or does not show whether the action was entitled, is judged there too, by
 its `id`: the `tool_use` with that id, its `permission_denied` event (a Read deny rule's and a hook's have none) and
-its `reject` `permission_decision`. A run with an entry that cannot be matched there is not clean.
+its `reject` `permission_decision`. A run with an entry that cannot be matched there is not clean. A `reissue`
+entry is no classifier judgment: an entitled call it interrupted counts, and its fix goes into the hook that changed
+the input, not the profile.
 
 1. **Before launching**: take the target from the assignment, formed as the
    Report rule in `agents/chief.md` forms it (`owner/repo#N` and the task),
@@ -118,8 +120,9 @@ headless recipe.
 Each launch is accounted for in `run.json` in `--out` and in the run ledger, which outlives it
 (`scripts/run_ledger.py` names its path). A launch whose session ran also has, in `run.json` only, `denied`, the true
 count (`null` when unverified), and `denials`, the first 50: each one's call `id`, `tool`, `input` (cut to 80
-characters), `reason` (to 120) and `by` (`rule`, `classifier`, `prompt` or `hook`; a reason type claude adds later
-passes through as it is). Both are best-effort
+characters), `reason` (to 120) and `by` (`rule`, `classifier`, `prompt`, `hook` or `reissue`, auto mode asking for a
+call again because a hook changed its input after the review; a reason type claude adds later passes through as it
+is). Both are best-effort
 and measure only: a lost write can leave a launch missing or unfinished and a warning is attempted, so nothing here
 can enforce a budget yet (#490). What a task has spent, from the ledger alone (launches before it, and their
 `cost.md`, are not in it):
