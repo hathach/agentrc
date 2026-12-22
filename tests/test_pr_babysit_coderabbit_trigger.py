@@ -703,6 +703,20 @@ class Turns(unittest.TestCase):
         self.assertEqual((out['outcome'], out['again']), ('notDue', '2026-10-13T11:01:00Z'))
         self.assertEqual({k: v for k, v in self.entry(7).items() if k in ('joined', 'limited')}, {'joined': '2026-10-13T10:00:00Z'})
 
+    def test_a_tick_found_standing_by_its_fallback_request_keeps_the_place_it_ticked_from(self):
+        skip = dict(LIMITED, kind='skipped', reason=SKIP['description'], retryAt=None)
+        ticked_box = {'id': 5, 'user': {'login': BOT}, 'body': BOX.replace('[ ]', '[x]', 1), 'updated_at': '2026-10-13T10:00:02Z'}
+        self.assertEqual(self.tick('10:00:00', patched=(124, '', ''))[0]['outcome'], 'failed', 'timed out: it may have landed')
+        out, rig = self.at('10:01:00', cr=skip, comments=[ticked_box])
+        self.assertEqual((out['outcome'], out['commentId'], rig.posts), ('already', 5, []))
+        self.assertEqual(self.asked(), {'at': '2026-10-13T10:00:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': None}, 'not redated')
+        self.assertEqual(self.entry()['again'], '2026-10-13T11:06:00Z')
+        self.at('10:10:00', pr=8)
+        # Past the review cap PR 7 reads limited: still ahead of PR 8, which joined after its tick.
+        self.assertEqual(self.at('10:40:00', pr=7)[0]['again'], '2026-10-13T11:06:00Z')
+        self.assertEqual(self.entry()['joined'], '2026-10-13T10:00:00Z')
+        self.assertEqual(self.at('10:41:00', pr=8)[0]['again'], '2026-10-13T11:11:00Z')
+
     def test_a_standing_ask_of_a_head_that_is_not_limited_spends_the_window_too(self):
         skip = dict(LIMITED, kind='skipped', reason=SKIP['description'], retryAt=None)
         typed = {'id': 50, 'body': trigger.REQUEST, 'created_at': '2026-10-13T10:57:00Z'}

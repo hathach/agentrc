@@ -218,6 +218,8 @@ class Take(unittest.TestCase):
         turn.claim(record, A, HEAD, at(0), 5)
         # coderabbit_trigger.turned(): the asker's entry advanced to its next turn, still not limited.
         self.assertEqual(turn.take(record, A, HEAD, turn.spent_until(record['asked']), at(0), limited=False), at(61))
+        self.assertEqual(turn.take(record, A, HEAD, at(2), at(2), limited=False), at(2), 'free to ask again, as after a failed review')
+        self.assertEqual(record['entries'][A]['again'], turn.iso(at(61)), 'and its entry still stands at its next turn')
         self.assertEqual(turn.take(record, B, HEAD, at(20), at(20), limited=False), at(20), 'another free ask is not held')
         turn.claim(record, B, HEAD, at(20), 6)
         turn.take(record, B, HEAD, turn.spent_until(record['asked']), at(20), limited=False)

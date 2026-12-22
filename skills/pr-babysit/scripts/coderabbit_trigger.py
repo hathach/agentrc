@@ -176,7 +176,7 @@ def trigger(repo, pr, head):
         return on_comment('already', holders[0])
     path = f'repos/{{owner}}/{{repo}}/issues/comments/{holders[0]["id"]}'
 
-    def fresh(mine):
+    def fresh():
         # Read again under the lock: a body from before its wait would write over what CodeRabbit edited since.
         c = gh_json('api', path)
         if not by_coderabbit(c) or len(BOX.findall(c.get('body') or '')) != 1:
@@ -261,7 +261,7 @@ def limited(repo, pr, head, seen, not_before):
     window = max(t for t in (reset_at, caller) if t)
     due = max(t for t in (reset_at and reset_at + turn.MARGIN, caller) if t)
 
-    def fresh(mine):
+    def fresh():
         comments = pages(f'repos/{{owner}}/{{repo}}/issues/{pr}/comments')
         ask = limited_ask(comments, seen['headEventAt'])
         return standing([c for c in comments if (c.get('body') or '').strip() == ask and stamp(c['created_at']) >= window], pr, ask)
@@ -286,12 +286,11 @@ def posted(pr, ask):
 
 def in_turn(repo, pr, head, fresh, due=None, now=None, reason=None, members=None, gone='notLimited'):
     """An ask's outcome by the owner's turn record, its lock held from that read to the write's receipt: notDue with
-    `again` while the turn is another head's; else FRESH(mine) reads the PR again, MINE when the record's claim is this
-    head's own, so maybe a write whose line was lost, and answers (an outcome, the (time, comment id) of the ask it found
-    standing or None) or (None, the write to make), which answers (its outcome, the comment's time or None for the time
-    it was sent, the comment id). DUE at NOW is a limited head's, with REASON and its MEMBERS; without them the head is
-    not limited and waits only behind one that is (coderabbit_turn.take). GONE is the outcome of a PR no longer open at
-    HEAD."""
+    `again` while the turn is another head's; else FRESH() reads the PR again and answers (an outcome, the (time,
+    comment id) of the ask it found standing or None) or (None, the write to make), which answers (its outcome, the
+    comment's time or None for the time it was sent, the comment id). DUE at NOW is a limited head's, with REASON and
+    its MEMBERS; without them the head is not limited and waits only behind one that is (coderabbit_turn.take). GONE is
+    the outcome of a PR no longer open at HEAD."""
     limited, members = due is not None, members or {}
     key, path = f'{repo}#{pr}', turn.record_path(repo)
     with locked(path, timeout=LOCK_WAIT), budget(BUDGET):
@@ -304,10 +303,10 @@ def in_turn(repo, pr, head, fresh, due=None, now=None, reason=None, members=None
             return wait
         wait['detail'] = '; '.join(filter(None, (reason, f"this host's launches ask in turn, this one after {turn.iso(again)}")))
         mine = bool(record['asked']) and (record['asked']['key'], record['asked']['head']) == (key, head)
-        # Another head's window: nothing of this PR's to read.
+        # Another head's window: nothing of this PR's to read. Its own claim may be a write whose line was lost.
         if again > now and not mine:
             return wait
-        out, then = fresh(mine)
+        out, then = fresh()
         if out:
             if not then:
                 return out
@@ -365,7 +364,7 @@ def unasked_skip(repo, pr, head, event_at, box=True, ask=REQUEST):
     """request()'s outcome on a manual-review skip: an ask stands when the box is ticked or an ASK comment follows the
     head event; on a failed review or a no-files skip (box False) only the comment counts, as a ticked box may be what
     started the review that failed, and none asks for a no-files skip again."""
-    def fresh(mine):
+    def fresh():
         comments = pages(f'repos/{{owner}}/{{repo}}/issues/{pr}/comments')
         ticked = [c for c in comments if box and by_coderabbit(c) and any(m['mark'] != ' ' for m in BOX.finditer(c.get('body') or ''))]
         if ticked:

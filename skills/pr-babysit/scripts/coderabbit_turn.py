@@ -28,7 +28,8 @@ GRACE longer, for a POST that lands after its script died.
 `limited` false marks the entry of a head CodeRabbit has not limited: its Trigger-review tick, or the one request of a
 skipped head or a failed review. The order binds such an ask only while another entry waits out a limit; with none, it
 asks when due, as an account that is not limited reviews several PRs an hour. Its ask is `asked` all the same, and its
-entry then stands at the time it would ask again, so it keeps its place if CodeRabbit answers with a limit.
+entry then stands at the end of that window whatever it is told to do next, so it keeps its place if CodeRabbit answers
+with a limit.
 
 Times are UTC as GitHub writes them. A record that does not read in this shape is Unusable: it is never replaced by an
 empty one, which would let every launch ask at once.
@@ -139,7 +140,8 @@ def take(record, key, head, due, now, limited=True):
         at = own if at is None else max(own, at + GRACE)
         if k == key:
             break
-    mine['again'] = iso(at)
+    # The asker's entry stands at its next turn whatever it is told now, so a head free to ask again keeps its place.
+    mine['again'] = iso(max(at, floor) if asker == (key, head) else at)
     return at
 
 
