@@ -40,8 +40,9 @@ only a denial of an action the task was entitled to is, and its fix goes into th
 entry whose `input` or `reason` ends in `…`, or does not show whether the action was entitled, is judged there too, by
 its `id`: the `tool_use` with that id, its `permission_denied` event (a Read deny rule's and a hook's have none) and
 its `reject` `permission_decision`. A run with an entry that cannot be matched there is not clean. A `reissue`
-entry is no classifier judgment: an entitled call it interrupted counts, and its fix follows the cause its `reason`
-names (for a changed input, the hook that changed it), not the profile.
+entry (in the stream, `decision_reason_code` `auto_mode_reissue_asked`, its `reason` in `message`) is no classifier
+judgment: an entitled call it interrupted counts, and its fix follows the cause its `reason` names (for a changed
+input, the hook that changed it), not the profile.
 
 1. **Before launching**: take the target from the assignment, formed as the
    Report rule in `agents/chief.md` forms it (`owner/repo#N` and the task),
