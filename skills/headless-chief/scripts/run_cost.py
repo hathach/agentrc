@@ -55,9 +55,11 @@ from shadows import user_scope  # noqa: E402
 from packing import unpacked  # noqa: E402  lib/, which shadows puts on the path
 
 PARTS = ('in', 'out', 'read', 'w5m', 'w1h')
-# $ per million tokens for PARTS, by model id prefix; each fits claude's cost-state
-# records exactly (2026-10). GENERIC is only a weighting, for a model not listed.
-RATES = {'claude-opus-5-5': (4, 20, 0.2, 5, 8), 'claude-sonnet-5-5': (2, 10, 0.2, 2.5, 4),
+# $ per million tokens for PARTS, by model id, from platform.claude.com/docs/en/about-claude/pricing
+# (2026-12). GENERIC is only a weighting, for a model not listed.
+RATES = {'claude-fable-5-2': (8, 40, 0.2, 10, 16),
+         'claude-opus-5-6': (4, 20, 0.2, 5, 8), 'claude-opus-5-5': (4, 20, 0.2, 5, 8),
+         'claude-sonnet-5-6': (2, 10, 0.1, 2.5, 4), 'claude-sonnet-5-5': (2, 10, 0.1, 2.5, 4),
          'claude-sonnet-5': (2, 10, 0.2, 2.5, 4), 'claude-haiku-5-5': (0.1, 0.5, 0.01, 0.125, 0.2),
          'claude-haiku-4-5': (1, 5, 0.1, 1.25, 2)}
 # a request whose prompt (cached tokens included) exceeds the tokens is billed at the second card
@@ -66,10 +68,10 @@ GENERIC = (1, 5, 0.1, 1.25, 2)
 
 
 def rate_of(model, prompt=0):
-    """The rate of a listed model id, bare or with a suffix: `-<date>` or `[1m]`, for a request of prompt tokens;
-    the longest id wins, so claude-sonnet-5-5 is not claude-sonnet-5 with a suffix."""
-    key = next((k for k in sorted(RATES, key=len, reverse=True) if model == k or model.startswith((k + '-', k + '['))), None)
-    if key is None:
+    """The rate of a listed model id, bare or with a suffix: `-<date>`, `[1m]` or both, for a request of prompt tokens;
+    a version not listed has none, never its family's."""
+    key = re.sub(r'(-\d{8})?(\[1m\])?$', '', model)
+    if key not in RATES:
         return None
     return LONG[key][1] if key in LONG and prompt > LONG[key][0] else RATES[key]
 
