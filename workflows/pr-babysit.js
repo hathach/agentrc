@@ -2557,8 +2557,8 @@ const triggerCodeRabbit = async (cycle, r, bots, ended, held) => {
 // One trigger script's run through a relay: its line, and the outcome, `failed` for a line it cannot read.
 const relayTrigger = async (cycle, kind, script, task, flag, outcomes) => {
   const label = `${kind}#${cycle}`
-  // No fresh attempt for a CodeRabbit request: it reads before it comments with no lock, so a first attempt still
-  // running could comment twice; Greptile's trigger claims its head under a lock first.
+  // No fresh attempt for a CodeRabbit request: one cut off mid-POST drops the record's lock while its comment may still
+  // land, unseen by the next one's re-read. A box ticked twice is one tick; Greptile's trigger claims its head first.
   const t = await (kind === 'crrequest' || kind === 'crqueue' ? relayRun : relayOnce)(
     `${IN_CHECKOUT}${task}: ${runExactly(`${script} --pr ${args.pr} --repo ${shq(repo)} --head ${expectedHead}${flag}`, ' Change nothing on GitHub yourself.')}`,
     { label, phase: 'Push', model: 'haiku', effort: 'low', schema: TRIGGER })
@@ -2643,7 +2643,7 @@ const askAhead = (cr, r) => {
 const deferred = (cr, t, outcome) => {
   const again = outcome === 'notDue' && t && Number.isFinite(Date.parse(t.again)) && Number.isFinite(Date.parse(t.at)) ? t.again : null
   if (!again) {
-    if (t) delete reviewClock.askAt
+    if (t && t.phase !== 'read') delete reviewClock.askAt // a request that failed before its POST asked nothing
     return false
   }
   reviewClock.askAt = again
@@ -2672,7 +2672,7 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   }
   // A limited head with no turn yet calls ahead of its deadline, once: the script registers its wait in the host's turn
   // record, so the order is by who began waiting first, and answers notDue with the time to ask. A request made while the
-  // head was not limited took no turn there, even after an earlier limit.
+  // head was not limited registered it as such, even after an earlier limit: this call registers it as limited.
   const joining = quota && turn > observed && turn <= waitEnds(reviewClock) && reviewClock.turnAt === undefined &&
     (!asked || !reviewClock.registered)
   if (quota && turn > observed && !joining) return waitTurn(turn, observed)
@@ -2725,6 +2725,8 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   reviewClock.request = !asking && cap > observed ? { ...asked, tried }
     : { at: asking ? t.at : null, retryAt: reset ?? cr.retryAt, tried, ...(asking && t.full === true ? { full: true } : {}) }
   delete reviewClock.requestUnposted
+  // An ask that stands, or may have been posted, supersedes an earlier deferral; one never posted, or lost, does not.
+  if (t && t.phase !== 'read') delete reviewClock.askAt
   if (asking) waitAfter(cr, t.at, r.observedAt)
   if (!quota) return
   if (asking) return retryLater(cr, REVIEW_CAP_MIN * 60000)

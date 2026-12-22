@@ -9405,6 +9405,34 @@ test('a deferred ask stops coderabbit-rate-limited once its turn is past coderab
   await assert.rejects(run({ args: { maxCycles: 1, state: seal({ ...a.result.state, reviewClock: { ...a.result.state.reviewClock, askAt: 'soon' } }) } }), /not a pr-babysit state/)
 })
 
+test('a request that got to its POST ends an earlier deferral: a later manual skip is ticked, not stopped for that turn', async () => {
+  const args = { coderabbitTrigger: true, maxCycles: 9, coderabbitWaitHours: 1, yieldAfterCycle: true }
+  const failure = (phase) => ({ outcome: 'failed', detail: `${phase} failed`, phase })
+  const reset = { outcome: 'requested', detail: 'comment 99', commentId: 99, retryAt: at(20) }
+  for (const [name, first, second, crRequest, ended] of [
+    ['asked after a limit', skippedCr(), limitedCr(at(20)), undefined, true],
+    ['may have been posted after a limit', skippedCr(), limitedCr(at(20)), failure('post'), true],
+    ['asked with a reset only the script read', failedCr(), failedCr(), reset, true],
+    ['never posted', skippedCr(), limitedCr(at(20)), failure('read'), false],
+    ['never posted on a failed review', failedCr(), failedCr(), failure('read'), false],
+    ['lost', skippedCr(), limitedCr(at(20)), null, false],
+  ]) {
+    const a = await run({ args, crTrigger: () => waits(30), crRequest: () => waits(30), reviews: quiet([first]) })
+    assert.equal(a.result.state.reviewClock.askAt, atSeconds(30), name)
+    let { state } = a.result
+    // A failure before the POST has one retry: the second is the attempt on record.
+    for (const offset of name.startsWith('never posted') ? [31, 32] : [31]) {
+      const b = await run({ args: { ...args, state }, clockOffset: offset, ...(crRequest === undefined ? {} : { crRequest }), reviews: quiet([second]) })
+      assert.equal(requests(b.labels).length, 1, name)
+      state = b.result.state
+    }
+    assert.deepEqual([state.reviewClock.requests, state.reviewClock.askAt], [1, ended ? undefined : atSeconds(30)], name)
+    const c = await run({ args: { ...args, state }, clockOffset: 90, reviews: quiet([skippedCr()]) })
+    assert.deepEqual([c.result.reason, triggers(c.labels).length, c.result.coderabbitAsk.deferred],
+      ended ? ['yielded', 1, undefined] : ['coderabbit-rate-limited', 0, true], name)
+  }
+})
+
 test('a head reviewed while its deferred tick waits is passed without another ask', async () => {
   let n = 0
   const { result, labels } = await run({
