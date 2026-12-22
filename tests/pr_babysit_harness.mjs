@@ -8577,7 +8577,7 @@ test('a rate-limited CodeRabbit waits past maxCycles for its reset and then its 
   assert.ok(calls.find(c => c.label === 'crrequest#2').prompt.includes(`--request --not-before '${atSeconds(21)}'`))
   assert.deepEqual(napMs, [21, 10].map(m => m * 60000))
   assert.equal(headLine(logs)[1], 'cycle 2 summary — CI green, reviews: coderabbit review triggered (Review rate limited, 10m to cap)')
-  assert.deepEqual(result.state.reviewClock, { sha: HEAD, eventAt: null, since: at(0), limitSeen: at(0), requests: 1,
+  assert.deepEqual(result.state.reviewClock, { sha: HEAD, eventAt: null, since: at(0), limitSeen: at(0), registered: true, requests: 1,
     request: { at: at(21), retryAt: at(20), tried: at(21) } })
   assert.deepEqual(result.observation.launchActions[1].botAsks, [{ bot: 'coderabbit', kind: 'request', outcome: 'requested', commentId: 99, at: at(21), sha: HEAD }])
 })
@@ -9071,7 +9071,7 @@ test('a head behind another naps to the turn the script gives it, and to the nex
   for (const label of ['crqueue#1', 'crrequest#2', 'crrequest#4']) {
     assert.ok(calls.find(c => c.label === label).prompt.includes(`--not-before '${atSeconds(21)}'`), `${label}: the head's own clock, never its turn`)
   }
-  assert.deepEqual(result.state.reviewClock, { sha: HEAD, eventAt: null, since: at(0), limitSeen: at(0), turnAt: atSeconds(148), requests: 1,
+  assert.deepEqual(result.state.reviewClock, { sha: HEAD, eventAt: null, since: at(0), limitSeen: at(0), registered: true, turnAt: atSeconds(148), requests: 1,
     request: { at: at(87), retryAt: at(20), tried: at(87) } }, 'a turn still ahead is no attempt')
   assert.equal(result.state.cyclesUsed, 1)
 })
@@ -9140,6 +9140,43 @@ test('a head asked before its limit was first seen registers its wait then, and 
   })
   assert.equal(past.result.reason, 'coderabbit-rate-limited')
   assert.deepEqual([queues(past.labels), past.napMs], [[], [1, 9].map(m => m * 60000)])
+})
+
+test('a head whose first limit registered nothing registers when limited again after its request', async () => {
+  const args = { coderabbitTrigger: true, maxCycles: 8, yieldAfterCycle: true }
+  const failed = bot('coderabbit', { state: 'settled', kind: 'failed', evidence: ['check run completed/neutral'], reason: 'check run: Review failed' })
+  const crQueue = () => turn('notDue', 67)
+  for (const [name, first] of [
+    ['notLimited', { outcome: 'notLimited', detail: 'CodeRabbit is working', retryAt: null }],
+    ['the record did not read', { outcome: 'failed', detail: 'the turn record does not read', phase: 'read' }],
+  ]) {
+    const a = await run({ args, crQueue: first, reviews: quiet([limitedCr(at(20))]) })
+    const b = await run({ args: { ...args, state: a.result.state }, clockOffset: 1, reviews: quiet([failed]) })
+    assert.deepEqual([queues(a.labels), requests(b.labels)], [['crqueue#1'], ['crrequest#2']], name)
+    const c = await run({ args: { ...args, state: b.result.state }, clockOffset: 2, crQueue, reviews: quiet([limitedCr(at(20))]) })
+    assert.deepEqual([queues(c.labels), requests(c.labels)], [['crqueue#3'], []], name)
+    assert.equal(c.result.history.at(-1).bots.bots[0].retryWaitMs, 9 * 60000, `${name}: the review its request may have started is still waited for`)
+    assert.deepEqual([c.result.state.reviewClock.limitSeen, c.result.state.reviewClock.turnAt], [at(0), atSeconds(67)], name)
+    const d = await run({ args: { ...args, state: c.result.state }, clockOffset: 11, reviews: quiet([limitedCr(at(20))]) })
+    assert.deepEqual([queues(d.labels), requests(d.labels)], [[], []], `${name}: once`)
+  }
+  // Registered by the first limit: its request takes the turn's time away, not its place in the order.
+  const a = await run({ args, reviews: quiet([limitedCr(at(20))]) })
+  const b = await run({ args: { ...args, state: a.result.state }, clockOffset: 1, reviews: quiet([failed]) })
+  assert.equal(b.result.state.reviewClock.turnAt, undefined)
+  const c = await run({ args: { ...args, state: b.result.state }, clockOffset: 2, reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual([queues(c.labels), requests(c.labels)], [[], []])
+})
+
+test('a state from before registrations were recorded resumes, its head registering once', async () => {
+  const args = { coderabbitTrigger: true, maxCycles: 8, yieldAfterCycle: true }
+  const a = await run({ args, clockOffset: 21, reviews: quiet([limitedCr(at(20))]) })
+  const { registered, ...reviewClock } = a.result.state.reviewClock
+  assert.equal(registered, true)
+  const b = await run({ args: { ...args, state: seal({ ...a.result.state, reviewClock }) }, clockOffset: 32, reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual([queues(b.labels), requests(b.labels)], [['crqueue#2'], []])
+  const c = await run({ args: { ...args, state: b.result.state }, clockOffset: 33, reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual([queues(c.labels), requests(c.labels)], [[], []])
 })
 
 test('a refused rate-limit request registers nothing again, its post failed or not', async () => {
@@ -9482,7 +9519,7 @@ test('requests and cycle ids carry across a resume; old clocks load and malforme
   for (const coderabbitWaitHours of [0, 1.5, '6']) {
     await assert.rejects(run({ args: { ...args, state: seal({ ...a.result.state, coderabbitWaitHours }) } }), /not a pr-babysit state/)
   }
-  for (const over of [{ limitSeen: 'never' }, { turnAt: 'soon' }, { requests: -1 }, { requests: 1.5 }]) {
+  for (const over of [{ limitSeen: 'never' }, { turnAt: 'soon' }, { registered: false }, { requests: -1 }, { requests: 1.5 }]) {
     await assert.rejects(run({ args: { ...args, state: seal({ ...a.result.state, reviewClock: { ...a.result.state.reviewClock, ...over } }) } }), /not a pr-babysit state/)
   }
   for (const lastCycle of [-1, 0.5, '1']) {

@@ -534,6 +534,7 @@ if (args.state !== undefined && args.state !== null) {
       (st.reviewClock.greptileRetries === undefined || (Number.isInteger(st.reviewClock.greptileRetries) && st.reviewClock.greptileRetries >= 0)) &&
       (st.reviewClock.limitSeen === undefined || Number.isFinite(Date.parse(st.reviewClock.limitSeen))) &&
       (st.reviewClock.turnAt === undefined || Number.isFinite(Date.parse(st.reviewClock.turnAt))) &&
+      (st.reviewClock.registered === undefined || st.reviewClock.registered === true) &&
       (st.reviewClock.requests === undefined || (Number.isInteger(st.reviewClock.requests) && st.reviewClock.requests >= 0)) &&
       (st.reviewClock.request === undefined || (st.reviewClock.request &&
         (st.reviewClock.request.retryAt === null || Number.isFinite(Date.parse(st.reviewClock.request.retryAt))) &&
@@ -1278,7 +1279,8 @@ let pin = restored ? restored.pin : null
 // triggeredAt: absent until this head's one CodeRabbit trigger, then when the script finished, or null when it failed.
 // greptileAt the same for its one `@greptileai` request. limitSeen dates the first limit, request the last attempt, requests
 // counts attempts on this head. requestUnposted holds the one pre-POST retry allowance until that attempt is recorded;
-// greptileRetried marks this head's one Greptile request retried after a read failed before its claim.
+// greptileRetried marks this head's one Greptile request retried after a read failed before its claim; registered marks
+// a head whose rate-limit call may have put its wait in the host's turn record.
 let reviewClock = restored ? restored.reviewClock : null
 // An earlier shape counted that retry (greptileRetries).
 if (reviewClock && reviewClock.greptileRetries !== undefined) {
@@ -2629,10 +2631,10 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
     retryLater(cr, Math.min(next, cap) - from)
   }
   // A limited head with no turn yet calls ahead of its deadline, once: the script registers its wait in the host's turn
-  // record, so the order is by who began waiting first, and answers notDue with the time to ask. A request made before the
-  // limit was seen took no turn there; one made after it did.
+  // record, so the order is by who began waiting first, and answers notDue with the time to ask. A request made while the
+  // head was not limited took no turn there, even after an earlier limit.
   const joining = quota && turn > observed && turn <= waitEnds(reviewClock) && reviewClock.turnAt === undefined &&
-    (!asked || Date.parse(requestTried(reviewClock)) < Date.parse(reviewClock.limitSeen))
+    (!asked || !reviewClock.registered)
   if (quota && turn > observed && !joining) return waitTurn(turn, observed)
   if (quota && spent(cr, Math.max(turn, observed))) return
   const kind = joining ? 'crqueue' : 'crrequest'
@@ -2658,6 +2660,8 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   const again = t && Number.isFinite(Date.parse(t.again)) ? t.again : null
   if (again) reviewClock.turnAt = again
   else if (t) delete reviewClock.turnAt
+  // A failed or lost answer may have registered it too.
+  if (again || (quota && outcome !== 'notLimited')) reviewClock.registered = true
   if (outcome === 'notDue' && (reset || again) && atOk) {
     if (reset && !(Date.parse(cr.retryAt) >= Date.parse(reset))) cr.retryAt = reset // reported and saved; an earlier one never shortens
     const next = Math.max(reset ? Date.parse(reset) + RESET_MARGIN_MS : 0, quota ? deadline : 0, again ? Date.parse(again) : 0)
