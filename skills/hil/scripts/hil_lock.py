@@ -2591,6 +2591,24 @@ def cmd_resolve(board, failure_id, reason):
     return 0
 
 
+def cmd_log_failure(board, detail):
+    """Log that the task under this CLI's own hold could not restore `board`, the hold's record as the task: the
+    harnesses and board_task log their own failures."""
+    info = read_record(board) or {}
+    try:
+        if (info.get('holder') != HOLD_KIND or info.get('start') is None
+                or not _keeps_flock(info.get('pid'), info['start'], board)):
+            raise LogRefused('no live `hil_lock.py hold` holds it')
+        if not detail.strip():
+            raise LogRefused('say what the board was left with')
+        failure = log_cleanup_failure(board, info.get('reason'), detail=detail.strip(), task=info)
+    except (LogRefused, OSError) as e:
+        print(f'ERROR: {board}: {e}', file=sys.stderr)
+        return 1
+    print(f'{board}: failure {failure["id"]} logged; now release the hold')
+    return 0
+
+
 def cmd_compact(boards):
     rc = 0
     for b in dict.fromkeys(boards):
@@ -2618,6 +2636,7 @@ Usage:
   hil_lock.py hold BOARD [BOARD...] --reason TEXT
   hil_lock.py release BOARD [BOARD...] | release --all | release --token TOKEN
   hil_lock.py status
+  hil_lock.py log-failure BOARD --detail TEXT
   hil_lock.py resolve BOARD FAILURE_ID --reason TEXT
   hil_lock.py compact BOARD [BOARD...]
 
@@ -2629,6 +2648,9 @@ sessions in its `retained`) holds: until then it refuses, naming what is
 still open. A hil_reserve keeper whose command left descendants holds every
 lock, lock admission and a host fence (.fence.json, which refuses every take
 even after its keeper is gone) until `release --token` finds them ended.
+
+`log-failure` records, under a live `hold`, that its task could not restore
+the board and what it left there.
 
 A logged failure stays open until a task that restored the board proves its
 evidence ended. `resolve` closes one by an operator's acknowledgement with
@@ -2656,6 +2678,9 @@ def main():
     p_rel.add_argument('--all', action='store_true')
     p_rel.add_argument('--token')
     sub.add_parser('status')
+    p_log = sub.add_parser('log-failure')
+    p_log.add_argument('board')
+    p_log.add_argument('--detail', required=True)
     p_res = sub.add_parser('resolve')
     p_res.add_argument('board')
     p_res.add_argument('failure')
@@ -2678,6 +2703,8 @@ def main():
         if not boards:
             ap.error('no boards given (name boards or use --all)')
         sys.exit(cmd_release(boards))
+    if a.cmd == 'log-failure':
+        sys.exit(cmd_log_failure(a.board, a.detail))
     if a.cmd == 'resolve':
         sys.exit(cmd_resolve(a.board, a.failure, a.reason))
     if a.cmd == 'compact':

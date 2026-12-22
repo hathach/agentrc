@@ -219,8 +219,9 @@ DWC2** — measured 2026-08-16 on stm32f407disco: `r; g` gave
 
 **Park-flash** is the fallback where the reset cannot reach the peripheral; the
 project's harness automates it (the contract's Recovery names the flags). Delivery
-must be convoy-safe: **openocd pinned with `vid_pid`** or over `interface/jlink.cfg`,
-`STM32_Programmer_CLI`, or esptool (`-p <ttyACM>`). JLinkExe needs the shield (section 2).
+must be convoy-safe: **openocd pinned with `vid_pid`** or over `interface/jlink.cfg` or
+`interface/stlink.cfg` (as in Reset above), or esptool (`-p <ttyACM>`), never `STM32_Programmer_CLI`.
+JLinkExe needs the shield (section 2).
 A harness may also send Reset_TT to a full- or low-speed device's hub before a flash;
 that is the harness's own pre-flash lever, not a rung here.
 

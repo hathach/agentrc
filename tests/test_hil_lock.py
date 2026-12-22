@@ -2640,12 +2640,43 @@ class OperatorResolution(LockDir):
     def test_the_cli_takes_resolve_and_compact(self):
         fid = self.failure()
         for argv, rc in ((['resolve', BOARD, fid, '--reason', 'checked'], 0), (['compact', BOARD], 0),
+                         (['log-failure', BOARD, '--detail', 'x'], 1), (['log-failure', BOARD], 2),
                          (['resolve', BOARD, fid], 2), (['compact'], 2)):
             with self.subTest(argv=argv), mock.patch.object(sys, 'argv', ['hil_lock.py', *argv]), quiet(), \
                     self.assertRaises(SystemExit) as done:
                 hil_lock.main()
             self.assertEqual(done.exception.code, rc)
         self.assertEqual(self.log.read_bytes(), b'')
+
+    def log_failure(self, detail='debug build left on the board'):
+        with quiet() as (out, err):
+            rc = hil_lock.cmd_log_failure(BOARD, detail)
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_a_manual_holds_failed_restoration_is_logged_and_the_next_restore_closes_it(self):
+        with quiet():
+            self.assertEqual(hil_lock.cmd_hold([BOARD], 'gdb session'), 0)
+            self.addCleanup(hil_lock.cmd_release, [BOARD])
+        self.assertEqual(self.log_failure(' '), (1, f'ERROR: {BOARD}: say what the board was left with\n'))
+        rc, said = self.log_failure()
+        failure, = hil_lock.open_cleanup_failures(BOARD)
+        self.assertEqual((rc, said), (0, f'{BOARD}: failure {failure["id"]} logged; now release the hold\n'))
+        self.assertEqual((failure['how'], failure['reason'], failure['detail'], failure['task']['reason']),
+                         ('ended-failed', 'gdb session', 'debug build left on the board', 'gdb session'))
+        self.assertTrue(hil_lock.is_locked(BOARD))
+        self.assertEqual(hil_lock.resolve_restored(BOARD, [failure]), [])
+        self.assertEqual(self.open_ids(), [])
+
+    def test_a_failure_is_logged_only_under_a_live_manual_hold(self):
+        self.assertEqual(self.log_failure(), (1, f'ERROR: {BOARD}: no live `hil_lock.py hold` holds it\n'))
+        with hil_lock.board_task(BOARD, 'selftest run', busy=lambda: []) as task:
+            self.assertEqual(self.log_failure()[0], 1)
+            task.clean()
+        stale = {'pid': os.getpid(), 'reason': 'gdb session', 'holder': hil_lock.HOLD_KIND}
+        for start in ('1', hil_lock.proc_start(os.getpid())):     # a recycled pid, then one without the flock
+            Path(self.dir, BOARD + '.lock').write_text(json.dumps({**stale, 'start': start}))
+            self.assertEqual(self.log_failure()[0], 1)
+        self.assertEqual(self.open_ids(), [])
 
 
 class BoardTasks(LockDir):
