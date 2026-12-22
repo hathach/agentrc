@@ -1,0 +1,206 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / 'skills/pr-babysit/scripts'
+sys.path.insert(0, str(SCRIPTS))
+import coderabbit_turn as turn  # noqa: E402
+import facts  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from helpers import guard_survivors  # noqa: E402
+
+A, B, C, D = 'o/r#1', 'o/r#2', 'o/tinyusb#3', 'o/r#4'
+HEAD, NEXT = 'a' * 40, 'b' * 40
+
+
+def setUpModule():
+    guard_survivors(__name__)
+
+
+def at(minutes):
+    return turn.parsed('2026-12-21T10:00:00Z') + timedelta(minutes=minutes)
+
+
+def empty():
+    return {'version': turn.VERSION, 'asked': None, 'entries': {}}
+
+
+class Path_(unittest.TestCase):
+    def test_one_record_per_owner_under_the_state_home(self):
+        with mock.patch.dict(os.environ, {'XDG_STATE_HOME': '/state'}):
+            self.assertEqual(turn.record_path('Hathach/agentrc'), Path('/state/agentrc/pr-babysit/coderabbit/hathach.json'))
+            self.assertEqual(turn.record_path('hathach/tinyusb'), turn.record_path('hathach/agentrc'))
+            self.assertNotEqual(turn.record_path('adafruit/tinyusb'), turn.record_path('hathach/tinyusb'))
+        with mock.patch.dict(os.environ, {'HOME': '/home/u'}):
+            os.environ.pop('XDG_STATE_HOME', None)
+            self.assertEqual(turn.record_path('o/r'), Path('/home/u/.local/state/agentrc/pr-babysit/coderabbit/o.json'))
+
+    def test_an_owner_that_is_no_file_name_is_refused(self):
+        for repo in ('', '/r', '../r', 'a b/r'):
+            with self.assertRaises(facts.Unusable, msg=repo):
+                turn.record_path(repo)
+
+
+class Load(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / 'o.json'
+
+    def test_no_record_yet_is_an_empty_one_and_a_written_one_reads_back(self):
+        record = turn.load(self.path)
+        self.assertEqual(record, empty())
+        turn.take(record, A, HEAD, at(1), at(0))
+        turn.claim(record, A, at(1))
+        facts.write_record(self.path, record)
+        self.assertEqual(turn.load(self.path), record)
+
+    def test_a_record_of_another_shape_is_refused_never_emptied(self):
+        entry = {'head': HEAD, 'joined': turn.iso(at(0)), 'seen': turn.iso(at(0)), 'due': turn.iso(at(1)), 'again': turn.iso(at(1))}
+        good = {'version': 1, 'asked': {'at': turn.iso(at(0)), 'key': A, 'commentId': None}, 'entries': {A: entry}}
+        self.path.write_text(json.dumps(good))
+        self.assertEqual(turn.load(self.path), good)
+        for bad in ([], {}, {**good, 'version': 2}, {**good, 'entries': []}, {**good, 'asked': {'at': 'soon', 'key': A, 'commentId': None}},
+                    {**good, 'asked': {'at': turn.iso(at(0)), 'key': A}}, {**good, 'asked': {'at': turn.iso(at(0)), 'key': A, 'commentId': '9'}},
+                    {**good, 'entries': {A: {**entry, 'again': '2026-13-01T00:00:00Z'}}}, {**good, 'entries': {A: {**entry, 'head': None}}},
+                    {**good, 'entries': {A: {k: v for k, v in entry.items() if k != 'due'}}}, {**good, 'entries': {A: None}}):
+            self.path.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(facts.Unusable, 'does not read as a CodeRabbit turn record', msg=bad):
+                turn.load(self.path)
+            self.assertEqual(json.loads(self.path.read_text()), bad)
+        self.path.write_text('{')
+        with self.assertRaises(facts.Unusable):
+            turn.load(self.path)
+
+
+class Take(unittest.TestCase):
+    def test_the_front_asks_when_due_and_each_later_entry_a_grace_after_the_one_ahead(self):
+        record = empty()
+        self.assertEqual(turn.take(record, A, HEAD, at(61), at(0)), at(61))
+        self.assertEqual(turn.take(record, B, HEAD, at(30), at(5)), at(66), 'due earlier than the front, but behind it')
+        self.assertEqual(turn.take(record, C, HEAD, at(90), at(6)), at(90), 'its own clock is later than its place')
+        self.assertEqual(turn.take(record, D, HEAD, at(30), at(7)), at(95))
+        self.assertEqual(record['entries'][B], {'head': HEAD, 'joined': turn.iso(at(5)), 'seen': turn.iso(at(5)),
+                                               'due': turn.iso(at(30)), 'again': turn.iso(at(66))})
+        # A front whose own reset is later holds the chain behind it.
+        self.assertEqual(turn.take(record, A, HEAD, at(120), at(8)), at(120))
+        self.assertEqual(turn.take(record, B, HEAD, at(30), at(9)), at(125))
+
+    def test_entries_joined_in_one_second_are_ordered_by_key(self):
+        record = empty()
+        turn.take(record, B, HEAD, at(10), at(0))
+        self.assertEqual(turn.take(record, A, HEAD, at(10), at(0)), at(10))
+        self.assertEqual(turn.take(record, B, HEAD, at(10), at(0)), at(15))
+
+    def test_no_entry_asks_within_an_hour_and_the_margin_of_the_last_ask(self):
+        record = empty()
+        turn.take(record, A, HEAD, at(0), at(0))
+        turn.take(record, B, HEAD, at(0), at(0))
+        turn.claim(record, A, at(1), 99)
+        self.assertEqual(turn.take(record, B, HEAD, at(0), at(2)), at(67), 'behind A, which may ask again at 62')
+        self.assertEqual(turn.take(record, A, HEAD, at(62), at(11)), at(62), 'refused, it keeps the front')
+        # A claim whose comment never read back blocks a grace longer.
+        turn.claim(record, A, at(1))
+        self.assertEqual(turn.take(record, A, HEAD, at(0), at(12)), at(67))
+
+    def test_a_front_that_does_not_ask_costs_a_grace_and_keeps_its_place(self):
+        record = empty()
+        turn.take(record, A, HEAD, at(10), at(0))
+        turn.take(record, B, HEAD, at(10), at(1))
+        # B arrives at its slot with A silent: it may ask, and A may still claim a window nobody took.
+        self.assertEqual(turn.take(record, B, HEAD, at(10), at(15)), at(15))
+        self.assertEqual(turn.take(record, A, HEAD, at(10), at(16)), at(10))
+        self.assertEqual(sorted(record['entries']), [A, B])
+
+    def test_an_entry_is_dropped_ninety_minutes_after_its_last_call_or_the_time_it_was_given(self):
+        record = empty()
+        turn.take(record, A, HEAD, at(10), at(0))
+        turn.take(record, B, HEAD, at(240), at(1))
+        self.assertEqual(turn.take(record, C, HEAD, at(10), at(99)), at(245), 'A, last told 10, is still held at 99')
+        self.assertEqual(sorted(record['entries']), [A, B, C])
+        self.assertEqual(turn.take(record, C, HEAD, at(10), at(100)), at(245), 'A is dropped; B, told 240, is not')
+        self.assertEqual(sorted(record['entries']), [B, C])
+        # The caller's own entry is never dropped, however late it returns.
+        self.assertEqual(turn.take(record, B, HEAD, at(240), at(400)), at(240))
+        self.assertEqual(sorted(record['entries']), [B])
+
+    def test_the_entry_that_asked_last_is_dropped_a_grace_after_the_time_it_would_ask_again(self):
+        record = empty()
+        turn.take(record, A, HEAD, at(0), at(0))
+        turn.take(record, B, HEAD, at(0), at(1))
+        turn.claim(record, A, at(1), 99)
+        self.assertEqual(turn.take(record, A, HEAD, turn.spent_until(record['asked']), at(1)), at(62))
+        self.assertEqual(turn.take(record, B, HEAD, at(0), at(66)), at(67), 'A may yet call: refused, it asks first')
+        self.assertEqual(turn.take(record, B, HEAD, at(0), at(67)), at(62), 'silent a grace past 62, A was reviewed')
+        self.assertEqual(sorted(record['entries']), [B])
+
+    def test_a_new_head_joins_at_the_back(self):
+        record = empty()
+        turn.take(record, A, HEAD, at(10), at(0))
+        turn.take(record, B, HEAD, at(10), at(1))
+        self.assertEqual(turn.take(record, A, NEXT, at(10), at(2)), at(15))
+        self.assertEqual(record['entries'][A]['joined'], turn.iso(at(2)))
+        self.assertEqual(turn.take(record, B, HEAD, at(10), at(3)), at(10))
+
+    def test_four_waiters_are_served_one_a_window_in_the_order_they_joined(self):
+        record, now, served = empty(), at(0), []
+        for i, key in enumerate((A, B, C, D)):
+            turn.take(record, key, HEAD, at(10), at(i))
+        waiting = {A: at(10), B: at(10), C: at(10), D: at(10)}
+        for _ in range(4):
+            # Each launch calls when it was told to; the first whose time has come asks and is reviewed.
+            calls = sorted((turn.parsed(record['entries'][k]['again']), k) for k in waiting)
+            for now, key in calls:
+                if turn.take(record, key, HEAD, waiting[key], now) <= now:
+                    turn.claim(record, key, now, 99)
+                    turn.take(record, key, HEAD, turn.spent_until(record['asked']), now)
+                    served.append((key, now))
+                    del waiting[key]
+                    break
+            for key in waiting:
+                turn.take(record, key, HEAD, waiting[key], now)
+        self.assertEqual([k for k, _ in served], [A, B, C, D])
+        # The reviewed front is dropped a grace after the time it would ask again, so each next ask comes a grace late.
+        self.assertEqual([t for _, t in served], [at(10), at(76), at(142), at(208)])
+
+
+DRIVER = '''
+import sys
+sys.path.insert(0, sys.argv[1])
+import coderabbit_turn as turn
+from facts import locked, write_record
+key, now = sys.argv[2], turn.parsed('2026-12-21T10:00:00Z')
+path = turn.record_path('o/r')
+with locked(path, timeout=60):
+    record = turn.load(path)
+    asks = turn.take(record, key, 'a' * 40, now, now) <= now
+    if asks:
+        turn.claim(record, key, now, 1)
+    write_record(path, record)
+print('asked' if asks else 'waits')
+'''
+
+
+class Concurrent(unittest.TestCase):
+    def test_launches_deciding_at_once_make_one_ask(self):
+        with tempfile.TemporaryDirectory() as state:
+            env = {**os.environ, 'XDG_STATE_HOME': state}
+            procs = [subprocess.Popen([sys.executable, '-c', DRIVER, str(SCRIPTS), f'o/r#{n}'], env=env, stdout=subprocess.PIPE, text=True)
+                     for n in range(8)]
+            said = [p.communicate(timeout=120)[0].strip() for p in procs]
+            self.assertEqual([p.returncode for p in procs], [0] * 8)
+            self.assertEqual(sorted(said), ['asked'] + ['waits'] * 7)
+            record = turn.load(Path(state) / 'agentrc/pr-babysit/coderabbit/o.json')
+            self.assertEqual(len(record['entries']), 8)
+            self.assertEqual(record['asked']['commentId'], 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
