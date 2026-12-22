@@ -54,9 +54,10 @@ the OpenOCD route they live inside `--cfg` and the two flags are refused. `pc_sa
 (`jlink` entries only) merge a `jlink` entry the same way; `autopsy.py`, `probe_state.py` and `sysview_dump.py` take
 `jlink` and `openocd` entries from the entry alone, as `pc_sample.py` takes an `openocd` one. `etm_capture.py` does not
 read it — a J-Trace is one probe moved between boards, named with `--probe`. A registered board's `debug.openocd` is
-its GDB route, the registry's, which `hil_boards.py` holds to the flasher's probe: every script above that reads an
-`openocd` entry starts openocd with it in place of `flasher.args`, and a hand-run GDB session takes it from
-`hil_boards.py roster FILE` (`hil` skill).
+its GDB route, the registry's, which `hil_boards.py` holds to the flasher's probe. For an `openocd` entry,
+`probe_state.py`, `autopsy.py`, `sysview_dump.py` and `pc_sample.py` start openocd with it in place of `flasher.args`,
+while `rtt.py` and `swo_capture.py` keep `flasher.args` as their `--cfg`; a `jlink` entry stays on J-Link even when the
+registry gives it a `debug.openocd`. A hand-run GDB session takes it from `hil_boards.py roster FILE` (`hil` skill).
 
 ## Delegated sessions
 
