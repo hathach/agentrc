@@ -49,8 +49,8 @@ users: its docstring is the contract.
 # Judgment
 
 - **Classify first.** Read the log; re-run only a failure that is the
-  infrastructure's, not the code's. A re-run that fails the same way is a real
-  failure.
+  infrastructure's, not the code's. One that repeats on the re-run is
+  `rig-side`: report it.
 - **Once.** One re-run per workflow or version per failure; a second attempt is a
   human's call.
 - **Re-running is not publishing.** It changes nothing on the branch or the

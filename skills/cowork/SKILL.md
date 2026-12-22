@@ -39,8 +39,8 @@ Re-arm it, from the same checkout, when it expires or its reader dies, and
 report what it returns; an exit 3 "no request" means the request is absent
 here, so look in the file and earlier Monitor events, else report its
 delivery as unknown. Fan out with one send and one Monitor per lane. In
-Codex, run `send` in the foreground. Sessions without Bash, such as
-`chief`, go through the `coworker` agent, on read-only lanes only.
+Codex, run `send` in the foreground. `chief`, saved workflows and any
+session without Bash go through the `coworker` agent, on read-only lanes only.
 
 One request per lane is in flight: `send` to a busy lane exits 3. There is
 no timeout; `kill` a turn you no longer want. Before finishing, run `status`
