@@ -93,6 +93,12 @@ def git(*argv, cwd=None, input=None, strict=False):
     return done.stdout
 
 
+def lines_of(out):
+    """The lines of git's output, split at a newline alone: a name in one may hold U+0085, U+00A0 or U+2028, where
+    splitlines() or split() would cut it."""
+    return out.removesuffix('\n').split('\n') if out else []
+
+
 def metadata(fmt, sha, cwd=None):
     """A commit's author or message as UTF-8, whatever i18n.logOutputEncoding asks git to re-encode it to, without the
     signature check log.showSignature prints before it."""
@@ -108,11 +114,12 @@ def survey(base, details=True):
     """What plan prints, read from the checkout and its remotes as they are now; without details, the commits'
     SHAs alone, which fix the rest."""
     # In full: --short says heads/<name> when a tag shares the branch's name.
-    # strict, as every read of a ref, remote or refspec name: with a byte replaced it names another ref, or none
+    # strict, as every read of a ref, remote or refspec name: with a byte replaced it names another ref, or none; and
+    # only the newline off: strip() would take a U+00A0 the name ends in
     found = tried('symbolic-ref', '--quiet', 'HEAD', strict=True)
     if found.returncode or not found.stdout.startswith('refs/heads/'):
         raise Refused('HEAD is detached: a fold moves a branch')
-    ref = found.stdout.strip()
+    ref = found.stdout.removesuffix('\n')
     branch = ref.removeprefix('refs/heads/')
     head = git('rev-parse', 'HEAD').strip()
     found = tried('rev-parse', '--verify', '--quiet', f'{base}^{{commit}}')
@@ -128,18 +135,18 @@ def survey(base, details=True):
     dirty = sorted({p for p in changed.split('\0') if p and not IDE_DRIFT.match(p)})
     if dirty:
         raise Refused(f"uncommitted changes, so HEAD is not what was reviewed: {', '.join(dirty)}")
-    remotes = git('remote', strict=True).split()
+    remotes = lines_of(git('remote', strict=True))
     tips = set()
     # One at a time, each one's tips read before the next fetch: a later fetch, or a later ref of the same one, can
     # overwrite, through a shared destination or a symbolic ref, or prune, as pruneTags does any tag, what an earlier
     # one wrote; so what each ref fetched is kept as the fetch reports it (--porcelain, git 2.41). By name: --all would
     # leave out a remote whose skipFetchAll is set.
     for remote in remotes:
-        fetched = tried('fetch', '--porcelain', '--verbose', remote)
+        fetched = tried('fetch', '--porcelain', '--verbose', '--', remote)
         if fetched.returncode:
             raise Refused(f'cannot fetch {remote}, so what it holds is unknown: {said(fetched)}')
         # <flag> <old> <new> <ref>; a pruned ref's new is all zeros
-        tips |= {sha for line in fetched.stdout.splitlines() if len(fields := line[2:].split(' ')) == 3
+        tips |= {sha for line in lines_of(fetched.stdout) if len(fields := line[2:].split(' ')) == 3
                  and SHA.fullmatch(sha := fields[1]) and sha.strip('0')}
         tips |= held_by(remote)
     parents = {}
@@ -169,18 +176,18 @@ def survey(base, details=True):
     if commits and details:
         held = git('for-each-ref', '--format=%(refname)', '--contains', commits[0]['sha'], 'refs/heads',
                    strict=True)
-        also = [b.removeprefix('refs/heads/') for b in held.splitlines() if b != ref]
+        also = [b.removeprefix('refs/heads/') for b in lines_of(held) if b != ref]
     return {'outcome': 'planned' if commits else 'nothing', 'branch': branch, 'base': base, 'head': head,
             'onto': onto, 'commits': commits, 'remotes': remotes, 'alsoOn': also}
 
 
 def held_by(remote):
     """The objects that the refs remote's fetch wrote, every remote-tracking ref and every tag point at now."""
-    names = fetched_into(remote) + git('for-each-ref', '--format=%(refname)', 'refs/remotes', 'refs/tags',
-                                       strict=True).split()
+    names = fetched_into(remote) + lines_of(git('for-each-ref', '--format=%(refname)', 'refs/remotes', 'refs/tags',
+                                                strict=True))
     # cat-file resolves a symbolic ref, and its batch takes more names than a command line holds
     found = git('cat-file', '--batch-check=%(objectname)', input=''.join(f'{name}\n' for name in names))
-    return {sha for sha in found.split() if SHA.fullmatch(sha)}
+    return {sha for sha in lines_of(found) if SHA.fullmatch(sha)}
 
 
 def fetched_into(remote):
@@ -188,7 +195,7 @@ def fetched_into(remote):
     source no negative refspec excludes, and a name as git's get_local_ref spells it out, when it
     exists and no negative excludes the remote ref its source resolves to."""
     held = []
-    specs = tried('config', '--get-all', f'remote.{remote}.fetch', strict=True).stdout.splitlines()
+    specs = lines_of(tried('config', '--get-all', f'remote.{remote}.fetch', strict=True).stdout)
     negatives = [spec[1:] for spec in specs if spec.startswith('^')]
     positives = [spec for spec in specs if not spec.startswith('^')]
     if not positives:
@@ -203,19 +210,19 @@ def fetched_into(remote):
                           'what it fetched')
         if '*' in dst:
             # the glob's own folder: a name that is not UTF-8 elsewhere is no reason to refuse
-            refs = git('for-each-ref', '--format=%(refname)', dst.partition('*')[0].rpartition('/')[0],
-                       strict=True).splitlines()
+            refs = lines_of(git('for-each-ref', '--format=%(refname)', dst.partition('*')[0].rpartition('/')[0],
+                                strict=True))
             held += [ref for ref in refs if (part := starred(dst, ref)) is not None
                      and not excluded(src.replace('*', part, 1), negatives)]
             continue
         # git matches a negative against the remote ref a named source resolves to; an object name matches none
         if negatives and not SHA.fullmatch(src.lower()):
             if names is None:
-                found = tried('ls-remote', remote, strict=True)
+                found = tried('ls-remote', '--', remote, strict=True)
                 if found.returncode:
                     raise Refused(f'cannot list {remote}, so what its refspec {spec} fetched is unknown: '
                                   f'{said(found)}')
-                names = {line.partition('\t')[2] for line in found.stdout.splitlines()}
+                names = {line.partition('\t')[2] for line in lines_of(found.stdout)}
             if excluded(remote_ref(remote, spec, 'HEAD' if src in ('', '@') else src, names), negatives):
                 continue
         if not dst.startswith('refs/'):
@@ -283,7 +290,8 @@ def hooks_rule():
     found = tried('config', '--null', '--path', '--get', 'core.hooksPath', strict=True)
     if found.returncode == 1:
         # Absolute: .git/hooks names nothing in a worktree, whose .git is a file, nor a per-worktree config's choice.
-        return git('rev-parse', '--path-format=absolute', '--git-path', 'hooks', strict=True).strip(), None, None
+        own = git('rev-parse', '--path-format=absolute', '--git-path', 'hooks', strict=True)
+        return own.removesuffix('\n'), None, None
     if found.returncode:
         raise Refused(f'cannot read core.hooksPath: {said(found)}')
     path = found.stdout.split('\0', 1)[0]
@@ -297,7 +305,7 @@ def hooks_rule():
     if os.path.splitdrive(path)[0] or path[:1] in ('/', '\\') or '..' in parts or not parts:
         raise Refused(f'core.hooksPath {path} is neither absolute nor a plain folder under the top level')
     rel = '/'.join(parts)
-    top = git('rev-parse', '--show-toplevel', strict=True).strip()
+    top = git('rev-parse', '--show-toplevel', strict=True).removesuffix('\n')
     # Exact case: git applies core.ignoreCase to no pathspec, and a case alias is no folder the tree tracks.
     entry = git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', 'HEAD', '--', rel).rstrip('\0')
     if not entry.startswith('040000 tree ') or entry.split('\t', 1)[1] != rel:

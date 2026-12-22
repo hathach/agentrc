@@ -76,10 +76,10 @@ class FoldTest(unittest.TestCase):
     def apply(self, *groups, **pins):
         return self.run_script('apply', '--groups', self.groups_file(*groups, **pins))
 
-    def fetches(self, *refspecs):
-        self.git('config', '--unset-all', 'remote.origin.fetch')
+    def fetches(self, *refspecs, remote='origin'):
+        self.git('config', '--unset-all', f'remote.{remote}.fetch')
         for refspec in refspecs:
-            self.git('config', '--add', 'remote.origin.fetch', refspec)
+            self.git('config', '--add', f'remote.{remote}.fetch', refspec)
 
     def series(self):
         """Two units, each with a later repair: the series a fold exists for."""
@@ -130,6 +130,53 @@ class FoldTest(unittest.TestCase):
             self.git('remote', 'remove', remote)
         code, out = self.plan()
         self.assertEqual((code, out['remotes'], [c['sha'] for c in out['commits']]), (0, [], [pushed, later]))
+
+    def test_a_remote_is_read_by_its_exact_name(self):
+        fork = tmpdir(self) / 'fork.git'
+        subprocess.run(['git', 'init', '-q', '--bare', str(fork)], check=True, env=ENV)
+        pushed = self.commit('on the fork', b='b\n')
+        self.git('push', '-q', str(fork), 'task:review')
+        later = self.commit('later', c='c\n')
+        # -n is an option of fetch, -q one of ls-remote too, which only a named source beside a negative refspec runs
+        for name, refspecs in (('-n', ()), ('-q', ('review:upstream', '^refs/heads/main')), ('fork\u00a0', ()),
+                               ('fo\u2028rk', ())):
+            with self.subTest(name):
+                self.git('remote', 'add', '--', name, str(fork))
+                if refspecs:
+                    self.fetches(*refspecs, remote=name)
+                code, out = self.plan()
+                self.git('remote', 'remove', '--', name)
+                self.git('update-ref', '-d', 'refs/heads/upstream')
+                self.assertEqual(code, 0, out)
+                self.assertEqual((sorted(out['remotes']), out['onto'], [c['sha'] for c in out['commits']]),
+                                 (sorted((name, 'origin')), pushed, [later]))
+
+    def test_a_ref_name_holding_a_unicode_line_separator_protects_what_it_holds(self):
+        pushed = self.commit('pushed', b='b\n')
+        later = self.commit('later', c='c\n')
+        for separator in ('\u2028', '\x85'):
+            name = f'x{separator}y'
+            # the first and the last on no remote, so that no fetch reports them
+            cases = {'a glob destination': ([['update-ref', f'refs/upstream/{name}', pushed]],
+                                            ['+refs/heads/*:refs/upstream/*']),
+                     'a named source and destination': (
+                         [['push', '-q', 'origin', f'{pushed}:refs/heads/{name}']],
+                         [f'{name}:refs/upstream/{name}', '^refs/heads/main']),
+                     'a tag the next remote prunes': (
+                         [['tag', name, pushed], ['remote', 'add', 'pruner', str(self.remote)],
+                          ['config', 'remote.pruner.prune', 'true'], ['config', 'remote.pruner.pruneTags', 'true'],
+                          ['push', '-q', 'origin', f':refs/heads/{name}']],
+                         ['+refs/heads/*:refs/remotes/origin/*'])}
+            for case, (setup, refspecs) in cases.items():
+                with self.subTest(case, separator=separator):
+                    for argv in setup:
+                        self.git(*argv)
+                    self.fetches(*refspecs)
+                    code, out = self.plan()
+                    self.git('update-ref', '-d', f'refs/upstream/{name}')
+                    self.assertEqual((code, out.get('onto'), [c['sha'] for c in out.get('commits', ())]),
+                                     (0, pushed, [later]), out)
+            self.git('remote', 'remove', 'pruner')
 
     def test_a_refspec_writing_outside_refs_remotes_protects_what_it_fetches(self):
         pushed = self.commit('pushed', b='b\n')
@@ -354,6 +401,18 @@ class FoldTest(unittest.TestCase):
                          (0, 'folded', 'task', 'refs/fold/task'), out)
         self.assertEqual(self.git('rev-parse', 'refs/heads/task', 'refs/fold/task').split(), [out['new'], old])
 
+    def test_a_branch_ending_in_unicode_whitespace_is_not_its_stripped_twin(self):
+        reader, parser, fix_reader, fix_parser = self.series()
+        old = self.head()
+        self.git('branch', 'lane\u2028two', reader)
+        self.git('checkout', '-q', '-b', 'task\u00a0')
+        code, out = self.plan()
+        self.assertEqual((out['branch'], out['alsoOn']), ('task\u00a0', ['lane\u2028two', 'task']))
+        code, out = self.apply([reader, fix_reader], [parser, fix_parser])
+        self.assertEqual((code, out['outcome'], out['branch'], out['backup']),
+                         (0, 'folded', 'task\u00a0', 'refs/fold/task\u00a0'), out)
+        self.assertEqual(self.git('rev-parse', 'refs/heads/task\u00a0', 'refs/heads/task').split(), [out['new'], old])
+
     def test_a_backup_that_cannot_be_written_leaves_the_branch(self):
         commits = self.series()
         old = self.head()
@@ -436,6 +495,24 @@ class FoldTest(unittest.TestCase):
         ran = log.read_text().splitlines()
         self.assertEqual(len(ran), 2, 'each group ran the hook and its helper')
         self.assertNotIn(str(self.repo), ran, "in the rebuilt tree, not the checkout's")
+
+    def test_a_checkout_folder_ending_in_unicode_whitespace_runs_its_hooks(self):
+        log = tmpdir(self) / 'ran.log'
+        self.tracked_hooks(log=log)
+        reader, parser, fix_reader, fix_parser = self.series()
+        old = self.head()
+        self.hook(f'echo own >> "{log}"')
+        self.repo = self.repo.rename(self.repo.with_name('repo\u00a0'))
+        for path in (None, '.hooks'):
+            with self.subTest(path):
+                self.git('reset', '-q', '--hard', old)
+                if path:
+                    self.git('config', 'core.hooksPath', path)
+                log.unlink(missing_ok=True)
+                code, out = self.apply([reader, fix_reader], [parser, fix_parser])
+                self.assertEqual((code, out['outcome']), (0, 'folded'), out)
+                ran = log.read_text().splitlines()
+                self.assertEqual((len(ran), 'own' in ran), (2, path is None), ran)
 
     def test_a_tracked_hook_runs_only_once_compared(self):
         log = tmpdir(self) / 'ran.log'
