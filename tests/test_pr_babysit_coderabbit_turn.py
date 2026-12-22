@@ -58,17 +58,19 @@ class Load(unittest.TestCase):
         record = turn.load(self.path)
         self.assertEqual(record, empty())
         turn.take(record, A, HEAD, at(1), at(0))
-        turn.claim(record, A, at(1))
+        turn.claim(record, A, HEAD, at(1))
         facts.write_record(self.path, record)
         self.assertEqual(turn.load(self.path), record)
 
     def test_a_record_of_another_shape_is_refused_never_emptied(self):
         entry = {'head': HEAD, 'joined': turn.iso(at(0)), 'seen': turn.iso(at(0)), 'due': turn.iso(at(1)), 'again': turn.iso(at(1))}
-        good = {'version': 1, 'asked': {'at': turn.iso(at(0)), 'key': A, 'commentId': None}, 'entries': {A: entry}}
+        good = {'version': 1, 'asked': {'at': turn.iso(at(0)), 'key': A, 'head': HEAD, 'commentId': None}, 'entries': {A: entry}}
         self.path.write_text(json.dumps(good))
         self.assertEqual(turn.load(self.path), good)
-        for bad in ([], {}, {**good, 'version': 2}, {**good, 'entries': []}, {**good, 'asked': {'at': 'soon', 'key': A, 'commentId': None}},
-                    {**good, 'asked': {'at': turn.iso(at(0)), 'key': A}}, {**good, 'asked': {'at': turn.iso(at(0)), 'key': A, 'commentId': '9'}},
+        asked = good['asked']
+        for bad in (None, [], {}, {**good, 'version': 2}, {**good, 'entries': []}, {**good, 'asked': {**asked, 'at': 'soon'}},
+                    {**good, 'asked': {k: v for k, v in asked.items() if k != 'commentId'}}, {**good, 'asked': {**asked, 'commentId': '9'}},
+                    {**good, 'asked': {**asked, 'head': None}},
                     {**good, 'entries': {A: {**entry, 'again': '2026-13-01T00:00:00Z'}}}, {**good, 'entries': {A: {**entry, 'head': None}}},
                     {**good, 'entries': {A: {k: v for k, v in entry.items() if k != 'due'}}}, {**good, 'entries': {A: None}}):
             self.path.write_text(json.dumps(bad))
@@ -103,12 +105,12 @@ class Take(unittest.TestCase):
         record = empty()
         turn.take(record, A, HEAD, at(0), at(0))
         turn.take(record, B, HEAD, at(0), at(0))
-        turn.claim(record, A, at(1), 99)
+        turn.claim(record, A, HEAD, at(1), 99)
         self.assertEqual(turn.take(record, B, HEAD, at(0), at(2)), at(67), 'behind A, which may ask again at 62')
-        self.assertEqual(turn.take(record, A, HEAD, at(62), at(11)), at(62), 'refused, it keeps the front')
+        self.assertEqual(turn.take(record, A, HEAD, at(62), at(4)), at(62), 'refused, it keeps the front')
         # A claim whose comment never read back blocks a grace longer.
-        turn.claim(record, A, at(1))
-        self.assertEqual(turn.take(record, A, HEAD, at(0), at(12)), at(67))
+        turn.claim(record, A, HEAD, at(1))
+        self.assertEqual(turn.take(record, A, HEAD, at(0), at(5)), at(67))
 
     def test_a_front_that_does_not_ask_costs_a_grace_and_keeps_its_place(self):
         record = empty()
@@ -127,18 +129,33 @@ class Take(unittest.TestCase):
         self.assertEqual(sorted(record['entries']), [A, B, C])
         self.assertEqual(turn.take(record, C, HEAD, at(10), at(100)), at(245), 'A is dropped; B, told 240, is not')
         self.assertEqual(sorted(record['entries']), [B, C])
-        # The caller's own entry is never dropped, however late it returns.
-        self.assertEqual(turn.take(record, B, HEAD, at(240), at(400)), at(240))
-        self.assertEqual(sorted(record['entries']), [B])
+        # An entry that returns after it was due to be dropped joins again, at the back.
+        turn.take(record, D, HEAD, at(240), at(329))
+        self.assertEqual(turn.take(record, B, HEAD, at(240), at(330)), at(245), 'ninety minutes past 240: behind D now')
+        self.assertEqual(record['entries'][B]['joined'], turn.iso(at(330)))
 
     def test_the_entry_that_asked_last_is_dropped_a_grace_after_the_time_it_would_ask_again(self):
         record = empty()
         turn.take(record, A, HEAD, at(0), at(0))
         turn.take(record, B, HEAD, at(0), at(1))
-        turn.claim(record, A, at(1), 99)
+        turn.claim(record, A, HEAD, at(1), 99)
         self.assertEqual(turn.take(record, A, HEAD, turn.spent_until(record['asked']), at(1)), at(62))
         self.assertEqual(turn.take(record, B, HEAD, at(0), at(66)), at(67), 'A may yet call: refused, it asks first')
+        late = json.loads(json.dumps(record))
         self.assertEqual(turn.take(record, B, HEAD, at(0), at(67)), at(62), 'silent a grace past 62, A was reviewed')
+        self.assertEqual(sorted(record['entries']), [B])
+        # Refused but more than a grace late, A has lost its place.
+        self.assertEqual(turn.take(late, A, HEAD, at(62), at(67)), at(67))
+        self.assertEqual(late['entries'][A]['joined'], turn.iso(at(67)))
+
+    def test_a_new_head_of_the_pr_that_asked_last_is_held_like_any_other_entry(self):
+        record = empty()
+        turn.take(record, A, HEAD, at(0), at(0))
+        turn.claim(record, A, HEAD, at(0), 99)
+        turn.take(record, A, NEXT, at(61), at(1))
+        self.assertEqual(turn.take(record, B, HEAD, at(0), at(66)), at(66), 'behind the new head, joined at 1 and told 61')
+        self.assertEqual(sorted(record['entries']), [A, B])
+        self.assertEqual(turn.take(record, B, HEAD, at(0), at(151)), at(61), 'dropped ninety minutes after 61')
         self.assertEqual(sorted(record['entries']), [B])
 
     def test_a_new_head_joins_at_the_back(self):
@@ -159,7 +176,7 @@ class Take(unittest.TestCase):
             calls = sorted((turn.parsed(record['entries'][k]['again']), k) for k in waiting)
             for now, key in calls:
                 if turn.take(record, key, HEAD, waiting[key], now) <= now:
-                    turn.claim(record, key, now, 99)
+                    turn.claim(record, key, HEAD, now, 99)
                     turn.take(record, key, HEAD, turn.spent_until(record['asked']), now)
                     served.append((key, now))
                     del waiting[key]
@@ -182,7 +199,7 @@ with locked(path, timeout=60):
     record = turn.load(path)
     asks = turn.take(record, key, 'a' * 40, now, now) <= now
     if asks:
-        turn.claim(record, key, now, 1)
+        turn.claim(record, key, 'a' * 40, now, 1)
     write_record(path, record)
 print('asked' if asks else 'waits')
 '''

@@ -8,7 +8,7 @@ at the reset race for it. Launches on one host share a record per repository own
   ${XDG_STATE_HOME:-~/.local/state}/agentrc/pr-babysit/coderabbit/<owner>.json
 
   {"version": 1,
-   "asked": {"at", "key", "commentId"} | null,
+   "asked": {"at", "key", "head", "commentId"} | null,
    "entries": {"<owner>/<repo>#<pr>": {"head", "joined", "seen", "due", "again"}}}
 
 which the caller reads and writes under facts.locked, held from this read to its POST's receipt. The owner is the
@@ -20,9 +20,10 @@ entries (a call for another head joins again, at the back), `seen` its last call
 lets it ask, `again` the time it was last told to call. `asked` is the last ask a launch here made or found standing.
 The front may ask once it is due, each later entry GRACE after the one ahead, and none within an hour and MARGIN of
 `asked`. So a front that does not ask (a launch that ended, or is late) costs the rest GRACE: it keeps its place and is
-dropped STALE after the later of its last call and `again`, the entry that asked last GRACE after it, as a refused one
-calls again by then and a reviewed one never does. `asked` is written before the POST with no comment id, so a lost
-answer is not asked over; such a claim blocks GRACE longer, for a POST that lands after its script died.
+dropped STALE after the later of its last call and `again`, the entry `asked` names GRACE after it, as a refused one
+calls again by then and a reviewed one never does. An entry that returns after it was due to be dropped joins again, at
+the back. `asked` is written before the POST with no comment id, so a lost answer is not asked over; such a claim blocks
+GRACE longer, for a POST that lands after its script died.
 
 Times are UTC as GitHub writes them. A record that does not read in this shape is Unusable: it is never replaced by an
 empty one, which would let every launch ask at once.
@@ -75,7 +76,8 @@ def valid(record):
             return False
         if asked is not None:
             parsed(asked['at'])
-            if not isinstance(asked['key'], str) or not (asked['commentId'] is None or isinstance(asked['commentId'], int)):
+            if not isinstance(asked['key'], str) or not isinstance(asked['head'], str) or \
+                    not (asked['commentId'] is None or isinstance(asked['commentId'], int)):
                 return False
         for e in entries.values():
             if not isinstance(e['head'], str):
@@ -90,7 +92,8 @@ def valid(record):
 def load(path):
     """The record at PATH, an empty one when there is none yet."""
     record = read_record(path)
-    if record is None:
+    # A file holding JSON null reads as None too, and is no empty record.
+    if record is None and not path.exists():
         return {'version': VERSION, 'asked': None, 'entries': {}}
     if not valid(record):
         raise Unusable(f'{path} does not read as a CodeRabbit turn record: nothing is asked until it is repaired or moved aside')
@@ -106,9 +109,10 @@ def spent_until(asked):
 
 def take(record, key, head, due, now):
     """The time KEY may ask for HEAD, its entry refreshed in RECORD at NOW with DUE and the stale entries dropped."""
-    entries, asker = record['entries'], record['asked'] and record['asked']['key']
+    entries, asked = record['entries'], record['asked']
+    asker = asked and (asked['key'], asked['head'])
     for k in [k for k, e in entries.items()
-              if k != key and max(parsed(e['seen']), parsed(e['again'])) + (GRACE if k == asker else STALE) <= now]:
+              if max(parsed(e['seen']), parsed(e['again'])) + (GRACE if (k, e['head']) == asker else STALE) <= now]:
         del entries[k]
     mine = entries.get(key)
     if not mine or mine['head'] != head:
@@ -125,6 +129,6 @@ def take(record, key, head, due, now):
     return at
 
 
-def claim(record, key, at, comment_id=None):
-    """The window spent by KEY's ask at AT: before the POST with no comment id, then as the comment reads back."""
-    record['asked'] = {'at': iso(at), 'key': key, 'commentId': comment_id}
+def claim(record, key, head, at, comment_id=None):
+    """The window spent by KEY's ask for HEAD at AT: before the POST with no comment id, then as the comment reads back."""
+    record['asked'] = {'at': iso(at), 'key': key, 'head': head, 'commentId': comment_id}
