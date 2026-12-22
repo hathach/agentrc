@@ -83,6 +83,13 @@ tasks, use judgment.
 - Same rule for commit messages and PR titles: imperative subject. A commit
   body only when there is a *why* the diff cannot show (cause, trade-off,
   measurement, spec/issue reference). A one-line commit is a fine commit.
+- Commits offered for review are a review path: as few commits as leave each
+  one related unit a reviewer judges whole (one class, driver or independent
+  fix), with its tests, docs and every repair made to it. Apart, where each
+  still passes the hooks alone: a pure move or reformat, preparation that
+  changes no behaviour, bulky generated output, a dependency bump, an
+  unrelated fix. Never a commit per plan step, review round or fixup, and
+  never several areas in one.
 - PR descriptions: keep scope focused, link relevant issues, and state the
   test/build evidence there rather than in commit bodies. Give the cause a
   `## Problem` section and the fix a `## Solution` section, never one paragraph
@@ -173,6 +180,17 @@ tasks, use judgment.
   pass, validation, whole-task review) replaces the per-step review and this
   bullet, and chief's hardware guard stands in for this bullet's apply rule;
   every other instruction here still applies.
+- Fold for review: last in the completion review, before the report or the
+  push, fold the task's unpublished commits into Coding style's review path
+  with the `fold-commits` skill, unless they already are one. Never while
+  working, and never a commit a remote holds: on an open PR only the new,
+  unpushed commits fold, among themselves, and rewriting a published one needs
+  my word. The fold changes no content, so the reviews and checks of the old
+  tip stand for the new one: report both SHAs with the skill's receipt, and
+  run again only a check the build contract says reads git history. Each
+  rebuilt commit passes the commit hooks; only the tip owes the full build,
+  and the report says what ran on the commits between. In a `chief` session,
+  chief's own fold step replaces this bullet.
 - The agent leading my task owns the exchanges below; a coworker answering
   one returns its result rather than commissioning its own. When I say one
   of the words below, it holds for that task.
