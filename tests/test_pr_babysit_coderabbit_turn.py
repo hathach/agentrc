@@ -63,7 +63,7 @@ class Load(unittest.TestCase):
 
     @unittest.skipIf(os.name == 'nt', 'Windows has no directory fsync')
     def test_the_directories_made_for_a_first_record_reach_the_disk_before_it_is_written(self):
-        state, synced, real = tmpdir(self), [], os.fsync
+        state, synced, real = tmpdir(self) / 'home' / 'state', [], os.fsync  # neither the state home nor its parent is there
         with mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(state)}):
             path = turn.record_path('o/r')
 
@@ -73,8 +73,8 @@ class Load(unittest.TestCase):
                 turn.load(path)
             return list(synced)
         first = loads()
-        holders = [d.stat().st_ino for d in (state / 'agentrc/pr-babysit', state / 'agentrc', state)]
-        self.assertEqual(first, holders, 'each new directory in its parent')
+        holders = [d.stat().st_ino for d in (state / 'agentrc/pr-babysit', state / 'agentrc', state, *state.parents)]
+        self.assertEqual(first, holders, 'each new directory in its parent, whichever were new')
         self.assertEqual(loads(), holders, 'again while there is no record: an earlier call may have stopped before its sync')
         facts.write_record(path, empty())
         self.assertEqual(loads(), [])

@@ -45,7 +45,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
 import windows  # noqa: E402
-from facts import Parser, Unusable, git, report, unpacked  # noqa: E402
+from facts import Parser, Unusable, git, report, synced_dirs, unpacked  # noqa: E402
 from state_transfer import MAX  # noqa: E402
 
 CONDENSED = ('history', 'observation', 'state')
@@ -572,20 +572,6 @@ def summarize(output, output_path, state_ref=None, tree=None, keys=False):
         notes.append('this launch returned no new state: continue from the stateRef it was given')
         summary['pinned'] = pinned_by(state_ref, notes)
     return summary
-
-
-def synced_dirs(directory):
-    """fsync directory, where a file was renamed in, and each ancestor up to the root: a rename or mkdir is durable only
-    once its parent's entry is, and which of them this or an earlier attempt made is unknown. Skipped on Windows, where
-    os.open cannot open a directory."""
-    if os.name == 'nt':
-        return
-    for d in (directory, *directory.parents):
-        fd = os.open(d, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
 
 
 def kept(output_path, digest):
