@@ -3,7 +3,6 @@ import importlib.util
 import io
 import json
 import re
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,8 +18,6 @@ publish = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publish)
 
 REPO, ME = 'o/r', 'hathach'
-# A gh stand-in that echoes stdin and appends UTF-8 text: a real process, so the pipe decoding is the script's own.
-ECHO = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read() + ' ✓ 修复'.encode())"
 
 
 def setUpModule():
@@ -112,16 +109,9 @@ class FakeGitHub:
 
 
 class GhTest(unittest.TestCase):
-    def test_gh_output_is_read_as_utf8(self):
-        real = subprocess.run
-        with mock.patch.object(publish.subprocess, 'run', lambda argv, **kw: real([sys.executable, '-c', ECHO], **kw)):
-            self.assertEqual(publish.gh(['api'], '{"title": "é"}'), (0, '{"title": "é"} ✓ 修复', ''))
-
-    def test_a_byte_gh_prints_that_is_not_utf8_is_replaced_not_raised(self):
-        real = subprocess.run
-        stray = "import sys; sys.stdout.buffer.write(b'ok \\xff'); sys.stderr.buffer.write(b'err \\xfe'); sys.exit(1)"
-        with mock.patch.object(publish.subprocess, 'run', lambda argv, **kw: real([sys.executable, '-c', stray], **kw)):
-            self.assertEqual(publish.gh(['api']), (1, 'ok �', 'err �'))
+    def test_gh_is_lib_gh_cli(self):
+        # its UTF-8 reading is tests/test_gh_cli.py's
+        self.assertEqual(publish.gh.__module__, 'gh_cli')
 
 
 class PublishTest(unittest.TestCase):

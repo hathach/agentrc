@@ -33,13 +33,14 @@ receipt.
 
 import argparse
 import json
-import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'pr-babysit' / 'scripts'))
 from facts import attribution_in  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
+from gh_cli import gh  # noqa: E402
 
 
 class ApiError(Exception):
@@ -48,12 +49,6 @@ class ApiError(Exception):
 
 class Refused(Exception):
     pass
-
-
-def gh(args, stdin=None):
-    # replace: a stray byte must reach the error and read-back paths, not raise past them
-    r = subprocess.run(['gh', *args], input=stdin, capture_output=True, encoding='utf-8', errors='replace')
-    return r.returncode, r.stdout, r.stderr
 
 
 def usable(x, need):
