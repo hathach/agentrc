@@ -394,6 +394,20 @@ class ChiefRun(unittest.TestCase):
             'launcher: warning: a status line later in a message was not forwarded; see stream.jsonl',
             'chief: stage · ü → ✓'])
 
+    def test_a_status_line_in_backticks_is_forwarded_without_them(self):
+        self.stream(
+            init(),
+            text('m1', '`chief: stage · whole line`\nnarration'),
+            text('m2', '`chief: launch` · lane both · HEAD `06cb3f0d`'),
+            text('m3', 'prose first\n`chief: attention · too late`'),
+            text('m4', '`chief_run.py` is no status line'),
+            result())
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertEqual(self.texts()[2:-1], [
+            'chief: stage · whole line',
+            'chief: launch · lane both · HEAD `06cb3f0d`',
+            'launcher: warning: a status line later in a message was not forwarded; see stream.jsonl'])
+
     def test_a_progress_note_in_thinking_is_forwarded_as_a_note(self):
         self.stream(
             init(),
