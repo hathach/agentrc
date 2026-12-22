@@ -36,10 +36,12 @@ python3 "$F" apply --groups <file>   # {"base", "head", "groups": [{"commits": [
   cannot decide is reported, not guessed.
 - **The branch is yours alone while `apply` runs:** no push of it, no
   commit to it, from any session.
-- **A refusal changes nothing.** A conflict means that order does not
-  hold: keep dependent commits in order or in one group. A hook failing
-  on a rebuilt commit means that commit does not stand alone: regroup
-  until each passes, or leave the series and report it. A `core.hooksPath`
+- **A refusal changes nothing,** unless its error says the branch holds
+  something other than the old tip: then report that error verbatim and
+  move nothing. A conflict means that order does not hold: keep
+  dependent commits in order or in one group. A hook failing on a
+  rebuilt commit means that commit does not stand alone: regroup until
+  each passes, or leave the series and report it. A `core.hooksPath`
   refusal means the script cannot prove the rebuilt commits run the
   checkout's hooks: leave the series and report it. Never bypass a hook,
   and never finish a refused fold by hand.

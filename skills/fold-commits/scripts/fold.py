@@ -20,9 +20,11 @@ tree holds it, once that copy is shown to be the checkout's (with a relative one
 it run no hook). The branch moves only when the new tip's tree is the old tip's and a second plan still reads the same;
 the old tip is kept at refs/fold/<branch>, written in the branch's own ref transaction. The checkout's index and files
 are never written, so anything that goes wrong (a conflict, a failing hook, a hook that rewrites a commit, a group that
-changes nothing, a backup ref that cannot be written) leaves the branch as it was. Nothing else may push the branch
-while apply runs: a push landing after that second plan is not seen. A killed run leaves the branch at the old or the
-new tip, the same content either way, and may leave its locked temporary worktree, which `git worktree list` names.
+changes nothing, a backup ref that cannot be written) leaves the branch as it was, moved back if git had moved it before
+the backup failed. Only where that cannot be done (another process moved the branch, a hook blocks the move back) is it
+elsewhere, and the refusal then says where. Nothing else may push the branch while apply runs: a push landing after that
+second plan is not seen. A killed run leaves the branch at the old or the new tip, the same content either way, and may
+leave its locked temporary worktree, which `git worktree list` names.
 
 Refused, with nothing changed: a detached HEAD, staged or unstaged changes to tracked files outside .idea/, a remote
 that cannot be fetched, or listed where a negative refspec is matched against the ref a named source resolves to, or
@@ -43,8 +45,8 @@ stdout ends with one JSON line. plan: {"outcome": "planned" | "nothing", "branch
 remotes the ones fetched, alsoOn the other local branches that hold a listed commit and would keep the old one. apply:
 {"outcome": "folded" | "nothing", "branch", "onto", "old", "new", "backup", "groups": [{"sha", "subject", "from"}],
 "left"}, left the temporary paths, and the temporary worktree's registration, that could not be removed; "nothing" when
-every group is one commit kept in place with its message. A refusal is {"outcome": "refused", "error"}. Exit 0, or 2 on
-a refusal; a usage error exits 2 with argparse's message and no JSON line.
+every group is one commit kept in place with its message. A refusal is {"outcome": "refused", "error", "left"}. Exit 0,
+or 2 on a refusal; a usage error exits 2 with argparse's message and no JSON line.
 """
 
 import argparse
@@ -69,7 +71,7 @@ KEPT = 20   # lines of a failed command's output a refusal quotes
 
 
 class Refused(Exception):
-    pass
+    left = ()   # what fold's cleanup could not remove
 
 
 def tried(*argv, cwd=None, input=None, strict=False):
@@ -383,6 +385,10 @@ def forget(tmp, tree):
     return [str(p) for p in (tmp, admin) if p and os.path.lexists(p)]
 
 
+def holds(ref):
+    return tried('rev-parse', '--verify', '--quiet', ref).stdout.strip() or 'nothing'
+
+
 def fold(path):
     base, head, groups = read_groups(path)
     found = survey(base)
@@ -401,7 +407,7 @@ def fold(path):
         authors = sorted({by[sha]['author'] for sha in g['commits']})
         if len(authors) > 1:
             raise Refused(f"group {n} mixes authors: {', '.join(authors)}")
-        # format: puts no newline after the message, which commit.cleanup=verbatim would keep
+        # format: puts no newline after the message, which --cleanup=verbatim would keep
         messages.append(checked(g['message'] if 'message' in g else metadata('format:%B', g['commits'][0]), n))
     if named == list(by) and all(len(g['commits']) == 1 and 'message' not in g for g in groups):
         return {'outcome': 'nothing', 'branch': found['branch'], 'onto': found['onto'], 'old': head, 'new': head}
@@ -432,9 +438,11 @@ def fold(path):
             except OSError as e:
                 raise Refused(f'group {n}: cannot write its message: {e}') from None
             first = by[g['commits'][0]]
+            # verbatim: a commit.cleanup of strip would drop a kept message's # lines
+            cleanup = () if 'message' in g else ('--cleanup=verbatim',)
             # commitEncoding: the message file and the author are UTF-8, whatever the config would label them
             committed = tried('-c', f'core.hooksPath={hooks}', '-c', 'i18n.commitEncoding=UTF-8', 'commit', '--quiet',
-                              '-F', os.path.join(tmp, 'message'), f"--author={first['author']}",
+                              *cleanup, '-F', os.path.join(tmp, 'message'), f"--author={first['author']}",
                               f"--date={first['date']}", cwd=tree)
             if committed.returncode:
                 raise Refused(f'group {n} was not committed (a hook failed, or its commits change nothing '
@@ -460,17 +468,27 @@ def fold(path):
                 or [c['sha'] for c in again['commits']] != list(by)):
             raise Refused('the branch, or what its remotes hold, changed while folding')
         # Compare-and-swap on the ref alone, nothing between it and that second plan: identical trees leave the index
-        # and the files as they are. One transaction with the backup: the branch never moves without it.
+        # and the files as they are. One transaction with the backup: most of what stops it stops both.
         swapped = tried('update-ref', '-m', f'fold-commits: {len(named)} commits into {len(groups)}', '--stdin',
                         input=f'update {ref} {new} {head}\nupdate {backup} {head}\n')
-        # Read back: a hook of the ref transaction can fail the command after the ref moved.
-        now = git('rev-parse', ref).strip()
-        if now != new:
-            raise Refused(f'{ref} is at {now} and was not moved to {new}: {said(swapped)}')
+        # Read both back: a hook of the ref transaction can fail the command after the refs moved or drop the backup,
+        # and git can move the branch and then fail to write the backup.
+        now, kept = holds(ref), holds(backup)
+        if (now, kept) != (new, head):
+            why = said(swapped)
+            if now == new != head:
+                undone = tried('update-ref', '-m', 'fold-commits: undone, no backup', ref, head, new)
+                now = holds(ref)
+                if now != head:
+                    why += f'\nnot moved back: {said(undone)}'
+            which = 'the old tip' if now == head else f'not the old tip {head}'
+            raise Refused(f'not folded into {new}: {ref} holds {now}, {which}, and {backup} holds {kept}: {why}')
     finally:
         left = forget(tmp, tree)
         if left:
             print(f"fold.py: could not remove {', '.join(left)}", file=sys.stderr)
+            if isinstance(refusal := sys.exc_info()[1], Refused):
+                refusal.left = left
     return {'outcome': 'folded', 'branch': found['branch'], 'onto': found['onto'], 'old': head, 'new': new,
             'backup': backup, 'groups': made, 'left': left}
 
@@ -488,7 +506,7 @@ def main(argv=None):
             raise Refused(f"{', '.join(held)} set: run it outside a git hook")
         out = survey(args.base) if args.command == 'plan' else fold(args.groups)
     except Refused as e:
-        print(json.dumps({'outcome': 'refused', 'error': str(e)}))
+        print(json.dumps({'outcome': 'refused', 'error': str(e), 'left': list(e.left)}))
         return 2
     print(json.dumps(out))
     return 0

@@ -434,10 +434,41 @@ class FoldTest(unittest.TestCase):
         commits = self.series()
         old = self.head()
         self.git('update-ref', 'refs/fold/task/earlier', self.base)   # refs/fold/task cannot be made beside it
-        self.refused(self.apply(commits), 'refs/heads/task is at', 'refs/fold/task')
+        self.refused(self.apply(commits), f'refs/heads/task holds {old}, the old tip, and refs/fold/task holds nothing')
         self.assertEqual(self.head(), old)
         self.assertEqual(self.git('for-each-ref', '--format=%(refname)', 'refs/fold').split(),
                          ['refs/fold/task/earlier'])
+
+    def test_a_missing_backup_refuses_though_the_rebuilt_tip_is_the_old_one(self):
+        env = {**ENV, 'GIT_COMMITTER_DATE': '2001-01-01T00:00:00+00:00'}
+        old = self.commit('one', env=env, b='b\n')
+        groups = self.groups_file({'commits': [old], 'message': 'one\n'})
+        code, out = self.run_script('apply', '--groups', groups, env=env)
+        self.assertEqual((code, out.get('new')), (0, old), 'rebuilt as the same commit')
+        self.git('update-ref', '-d', 'refs/fold/task')
+        self.git('update-ref', 'refs/fold/task/earlier', self.base)   # refs/fold/task cannot be made beside it
+        self.refused(self.run_script('apply', '--groups', groups, env=env), 'refs/fold/task holds nothing')
+
+    def test_a_branch_moved_without_its_backup_is_moved_back(self):
+        commits = self.series()
+        old = self.head()
+        # git moves the branch, then cannot open the backup's log: a folder is in its place
+        self.git('config', 'core.logAllRefUpdates', 'always')
+        stale = self.repo / '.git' / 'logs' / 'refs' / 'fold' / 'task' / 'stale'
+        stale.parent.mkdir(parents=True)
+        stale.touch()
+        with self.subTest('moved back'):
+            self.refused(self.apply(commits),
+                         f'refs/heads/task holds {old}, the old tip, and refs/fold/task holds nothing')
+        with self.subTest('a hook blocks the move back'):
+            self.hook(f'[ "$1" != prepared ] || ! grep -q " {old} refs/heads/task$"', name='reference-transaction')
+            before = self.state()
+            result = self.run_script('apply', '--groups', self.groups_file(commits), hook_moves=True)
+            new = self.head()
+            self.assertNotEqual(new, old)
+            self.refused(result, f'refs/heads/task holds {new}, not the old tip {old}, and refs/fold/task',
+                         'not moved back: ')
+            self.assertEqual({**self.state(), 'head': before['head']}, before, 'only the branch moved')
 
     def tracked_hooks(self, folder='.hooks', log=None, event='pre-commit'):
         """A tracked hooks folder whose event hook sources a helper beside it, pushed with base: it is in every tree.
@@ -899,7 +930,7 @@ class FoldTest(unittest.TestCase):
         commits = self.series()
         old = self.head()
         with self.subTest('moved since the second plan'):
-            with self.assertRaisesRegex(fold.Refused, r'refs/heads/task is at \w+ and was not moved to'):
+            with self.assertRaisesRegex(fold.Refused, r'refs/heads/task holds \w+, not the old tip'):
                 self.run_fold(commits, before_swap=lambda: self.git('commit', '-q', '--allow-empty', '-m', 'late'))
             self.assertEqual(self.git('rev-parse', 'HEAD^').strip(), old, 'the late commit stands')
             self.git('reset', '-q', '--hard', old)
@@ -925,13 +956,19 @@ class FoldTest(unittest.TestCase):
         # bytes: a text-mode read would turn \r\n into \n
         return self.raw_commit(rev).split(b'\n\n', 1)[1]
 
-    def test_verbatim_cleanup_keeps_a_kept_message_as_it_was(self):
+    def test_a_kept_message_ignores_the_configured_cleanup_and_a_given_one_does_not(self):
         reader, parser, fix_reader, fix_parser = self.series()
-        self.git('config', 'commit.cleanup', 'verbatim')
-        code, out = self.apply([reader, fix_reader], [parser, fix_parser])
+        text = 'msc: add the reader\n\n# a heading\n\n\nWhy.  \n'
+        self.git('reset', '-q', '--hard', reader)
+        self.git('commit', '-q', '--amend', '--cleanup=verbatim', '-m', text)
+        kept = self.head()
+        self.git('cherry-pick', parser, fix_reader, fix_parser)
+        _, parser, fix_reader, fix_parser = self.git('rev-list', '--reverse', f'{self.base}..HEAD').split()
+        self.git('config', 'commit.cleanup', 'strip')
+        code, out = self.apply([kept, fix_reader], {'commits': [parser, fix_parser], 'message': 'hid: x\n\n# y\nz\n'})
         self.assertEqual((code, out['outcome']), (0, 'folded'), out)
-        self.assertEqual([self.message_bytes(rev) for rev in ('HEAD^', 'HEAD')],
-                         [self.message_bytes(reader), self.message_bytes(parser)])
+        self.assertEqual([self.message_bytes(rev) for rev in (kept, 'HEAD^', 'HEAD')],
+                         [text.encode(), text.encode(), b'hid: x\n\nz\n'])
 
     def test_the_message_file_is_not_newline_translated(self):
         # What Windows text mode does to a write_text given no newline=; verbatim cleanup would keep the \r.
@@ -951,18 +988,33 @@ class FoldTest(unittest.TestCase):
         self.assertEqual((out['outcome'], out['left']), ('folded', []), out)
         self.assertEqual(len(self.git('worktree', 'list').splitlines()), 1)
 
+    def run_main(self, *argv):
+        """fold.main's exit code and JSON line, run in this process for a test that patches it."""
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, ENV, clear=True), contextlib.chdir(self.repo), \
+                contextlib.redirect_stdout(stdout):
+            code = fold.main(argv)
+        return code, json.loads(stdout.getvalue().splitlines()[-1])
+
+    def test_a_refusal_names_what_its_cleanup_could_not_remove(self):
+        path = self.groups_file(self.series())
+        self.hook('exit 1')
+        tmp = tmpdir(self)
+        stderr = io.StringIO()
+        with mock.patch.object(fold.tempfile, 'mkdtemp', return_value=str(tmp)), \
+                mock.patch.object(fold.shutil, 'rmtree'), contextlib.redirect_stderr(stderr):
+            result = self.run_main('apply', '--groups', path)
+        self.refused(result, 'group 1 was not committed')
+        self.assertEqual(result[1].get('left'), [str(tmp)])
+        self.assertIn(f'could not remove {tmp}', stderr.getvalue())
+        self.assertEqual(self.run_main('apply', '--groups', path)[1].get('left'), [], 'nothing left')
+
     def test_a_temporary_directory_that_cannot_be_made_refuses(self):
         commits = self.series()
         old = self.head()
         path = self.groups_file(commits)
-        stdout = io.StringIO()
-        with mock.patch.dict(os.environ, ENV, clear=True), contextlib.chdir(self.repo), \
-                mock.patch.object(fold.tempfile, 'mkdtemp', side_effect=OSError(28, 'No space left on device')), \
-                contextlib.redirect_stdout(stdout):
-            code = fold.main(['apply', '--groups', path])
-        out = json.loads(stdout.getvalue().splitlines()[-1])
-        self.assertEqual((code, out['outcome']), (2, 'refused'), out)
-        self.assertIn('cannot make a temporary directory', out['error'])
+        with mock.patch.object(fold.tempfile, 'mkdtemp', side_effect=OSError(28, 'No space left on device')):
+            self.refused(self.run_main('apply', '--groups', path), 'cannot make a temporary directory')
         self.assertEqual(self.head(), old)
 
 
