@@ -85,6 +85,7 @@ GitHub's answer cannot be read (with --request, a read that fails before the POS
 after a lost line reports `already`.
 """
 
+import errno
 import json
 import sys
 import time
@@ -106,6 +107,9 @@ FULL_REQUEST = '@coderabbitai full review'
 # BUDGET is under coderabbit_turn.GRACE, which a claim whose POST was cut short blocks beyond its hour.
 LOCK_WAIT = 60
 BUDGET = 60
+# The errnos of an attempt() whose command never started: no pipe for it could be opened, or its fork or exec was
+# refused. Others may also come from one that did: ENOMEM from poll(), EACCES from a timeout's kill on Windows.
+UNSTARTED = (errno.EMFILE, errno.ENFILE, errno.EAGAIN, errno.ETXTBSY)
 
 
 class Failed(Exception):
@@ -196,13 +200,24 @@ def trigger(repo, pr, head):
         raise Failed(str(e))
 
 
+def gh_write(method, path, *args, input=None):
+    """GitHub's answer to METHOD on PATH; Failed otherwise, its phase `read` only when gh never started."""
+    try:
+        code, out, err = got = attempt('gh', 'api', '-X', method, path, *args, input=input)
+    except Unusable as e:  # gh is not installed
+        raise Failed(str(e), 'read')
+    except OSError as e:
+        raise Failed(f'gh api {path}: {e}', 'read' if e.errno in UNSTARTED else 'post')
+    if code:
+        raise Failed(f'gh api {path}: {err.strip() or f"exit {code}"}', 'read' if got == NOT_STARTED else 'post')
+    return out
+
+
 def tick(path, c):
     """Comment C's box ticked at PATH and read back: in_turn's write."""
     body = BOX.sub(lambda m: f"{m['pre']}x{m['post']}", c['body'])
     # On stdin: a long summary comment can pass the kernel's 128 KiB limit on one argument.
-    code, out, err = sent = attempt('gh', 'api', '-X', 'PATCH', path, '--input', '-', input=json.dumps({'body': body}))
-    if code:
-        raise Failed(f'gh api {path}: {err.strip() or f"exit {code}"}', 'read' if sent == NOT_STARTED else 'post')
+    out = gh_write('PATCH', path, '--input', '-', input=json.dumps({'body': body}))
     try:
         m = BOX.search(json.loads(out).get('body') or '')
     except (ValueError, AttributeError):
@@ -390,9 +405,7 @@ def unasked_skip(repo, pr, head, event_at, box=True, ask=REQUEST):
 def post(pr, body):
     """BODY posted as a comment on PR N: (GitHub's answer to the POST, the comment as it reads back)."""
     path = f'repos/{{owner}}/{{repo}}/issues/{pr}/comments'
-    code, out, err = sent = attempt('gh', 'api', '-X', 'POST', path, '-f', f'body={body}')
-    if code:
-        raise Failed(f'gh api {path}: {err.strip() or f"exit {code}"}', 'read' if sent == NOT_STARTED else 'post')
+    out = gh_write('POST', path, '-f', f'body={body}')
     try:
         posted = json.loads(out)
         back = gh_json('api', f"repos/{{owner}}/{{repo}}/issues/comments/{posted['id']}")

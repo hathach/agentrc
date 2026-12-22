@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import io
 import json
@@ -734,6 +735,36 @@ class Turns(unittest.TestCase):
                 self.assertEqual(self.tick('11:10:00', **rig)[0]['outcome'], 'failed')
                 self.assertEqual(self.asked(), {'at': '2026-10-13T11:10:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': None})
                 self.record.write_text(json.dumps({**json.loads(self.record.read_text()), 'asked': None}))
+
+    def test_a_write_whose_process_never_started_gives_its_claim_back_and_an_unclear_error_keeps_it(self):
+        def refused(e):
+            def attempt(*argv, input=None):
+                raise e
+            return attempt
+        never = {'EMFILE': OSError(errno.EMFILE, 'Too many open files'), 'ENFILE': OSError(errno.ENFILE, 'Too many open files in system'),
+                 'EAGAIN': OSError(errno.EAGAIN, 'Resource temporarily unavailable'), 'ETXTBSY': OSError(errno.ETXTBSY, 'Text file busy'),
+                 'no gh': trigger.Unusable('gh is not installed')}
+        unclear = {'ENOMEM': OSError(errno.ENOMEM, 'Cannot allocate memory'), 'EIO': OSError(errno.EIO, 'Input/output error'),
+                   'EACCES': OSError(errno.EACCES, 'Permission denied')}
+        for what, e in {**never, **unclear}.items():
+            for ask in ('tick', 'request'):
+                with self.subTest(what, ask=ask):
+                    self.record.unlink(missing_ok=True)
+                    self.at('10:56:30', pr=8)
+                    before = self.asked()
+                    if ask == 'tick':
+                        rig = Rig()
+                        rig.attempt = refused(e)
+                        code, out = ticked(rig, turns=self.turns, clock='2026-10-13T12:20:00Z')
+                    else:
+                        rig = RequestRig(observed='2026-10-13T12:20:00Z', turns=self.turns)
+                        rig.attempt = refused(e)
+                        code, out = requested(rig)
+                        self.assertEqual(out['phase'], 'read' if what in never else 'post')
+                    self.assertEqual((code, out['outcome']), (0, 'failed'))
+                    self.assertIn(str(e), out['detail'])
+                    claim = {'at': '2026-10-13T12:20:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': None}
+                    self.assertEqual(self.asked(), before if what in never else claim)
 
     def test_the_box_is_read_again_under_the_lock_and_nothing_is_claimed_unless_it_is_still_to_tick(self):
         box = {'id': 5, 'user': {'login': BOT}, 'body': f'summary\n{BOX}\nend'}
