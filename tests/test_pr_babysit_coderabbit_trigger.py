@@ -76,9 +76,9 @@ class Rig:
 
 
 def ticked(rig, argv=None, turns=None, clock=None):
-    """(exit status, the line) of a tick on RIG's PR: by the turn record under TURNS at CLOCK, when given."""
+    """(exit status, the line) of a tick on RIG's PR, by the turn record under TURNS, else a new empty one, at CLOCK when given."""
     out = io.StringIO()
-    with mock.patch.dict(os.environ, {'XDG_STATE_HOME': turns} if turns else {}), \
+    with tempfile.TemporaryDirectory() as fresh, mock.patch.dict(os.environ, {'XDG_STATE_HOME': turns or fresh}), \
             mock.patch.object(trigger, 'clock', (lambda: harvest.stamp(clock)) if clock else trigger.clock), \
             mock.patch.object(trigger, 'attempt', rig.attempt), mock.patch.object(harvest, 'run', rig.run), redirect_stdout(out):
         code = trigger.report(trigger.collect, list(argv or ('--pr', str(rig.pr), '--head', HEAD, '--repo', 'o/r')), seal=True)
