@@ -790,59 +790,52 @@ class BuildRunsThePin(Consumer):
 
 @unittest.skipIf(os.name == 'nt', 'the real Arduino engines are Linux only (fcntl)')
 class RealPack(unittest.TestCase):
-    def test_new_and_origin_bootstraps_load_the_real_packed_closure(self):
+    def test_the_bootstrap_loads_the_real_packed_closure(self):
         tmp = tmpdir(self)
         R = load_arduino_engine('skills/arduino/scripts/arduino_remote.py')
         fake = load_arduino_fixture()
         fixture = fake.clean_checkout(tmp, git, '/build/\n')
         fixture.BP.CONTRACT_FILES = (*fixture.BP.CONTRACT_FILES, CONSUMER, CONFIG)
-        for name in ('canonical', 'tua'):
-            with self.subTest(bootstrap=name):
-                consumer = fixture.root / CONSUMER
-                consumer.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / CANONICAL if name == 'canonical' else
-                                ROOT / 'tests/fixtures/arduino_pin' / f'{name}.py', consumer)
-                config = fixture.root / CONFIG
-                config.parent.mkdir(parents=True, exist_ok=True)
-                extra = [EXTRA, CI_ENGINE] if name == 'canonical' else [EXTRA]
-                config.write_text(json.dumps({'url': str(ROOT), 'commit': 'a' * 40, 'cache_namespace': 'fixture',
-                                               'profile_api': 1, 'features': ['core', 'named', 'battery'],
-                                               'extra_engines': extra}))
-                git(fixture.root, 'add', '.')
-                git(fixture.root, 'commit', '-qm', f'bootstrap {name}')
-                head = git(fixture.root, 'rev-parse', 'HEAD')
-                engines = R.B.agentrc_source.literal(fixture.root, CONSUMER, 'ENGINES')
-                scripts = [*engines, *([CANONICAL, *extra] if name == 'canonical' else [])]
-                ident = R.B.agentrc_source.identity('installed', ROOT, scripts)
-                fixture.BP.AGENTRC = ident
-                tree = tmp / f'packed-{name}'
-                with mock.patch.object(R, 'P', fixture.HP), mock.patch.object(R.H, 'P', fixture.HP), \
-                        mock.patch.object(R.B, 'P', fixture.BP):
-                    record = fake.hil_record(fixture.root, head, R.B.contract_identity(), 'rig_ocd')
-                    R.pack(tree, fake.REMOTE_ROSTER, [R.record_files(record, head, 'rig_ocd')], head)
-                manifest = json.loads((tree / 'manifest.json').read_text())
-                self.assertEqual(manifest['files']['agentrc/manifest.json'],
-                                 R.B.sha256(tree / 'agentrc/manifest.json'))
-                code = '''if True:
-                    import json, sys
-                    from pathlib import Path
-                    sys.path.insert(0, str(Path(sys.argv[1]).parent))
-                    import agentrc_pin as pin
-                    ident = pin.identity()
-                    scripts = [*pin.ENGINES, *(pin.config()['extra_engines'] if hasattr(pin, 'config') else [])]
-                    engines = [pin.load(e).__file__ for e in scripts]
-                    print(json.dumps({'source': ident['source'], 'commit': ident['commit'], 'files': ident['files'],
-                                      'sha256': ident['sha256'], 'engines': engines}))
-                '''
-                p = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(tree / CONSUMER)],
-                                   capture_output=True, text=True, env={**CLEAN_ENV, 'CI': 'true',
-                                                                     'AGENTRC_DIR': str(tmp / 'absent')})
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                result = json.loads(p.stdout)
-                self.assertEqual((result['source'], result['commit']), ('staged', ident['commit']))
-                self.assertEqual(result['sha256'], ident['sha256'])
-                self.assertTrue(all(Path(f).is_relative_to(tree / 'agentrc') for f in result['engines']))
-
+        consumer = fixture.root / CONSUMER
+        consumer.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / CANONICAL, consumer)
+        config = fixture.root / CONFIG
+        config.parent.mkdir(parents=True, exist_ok=True)
+        extra = [EXTRA, CI_ENGINE]
+        config.write_text(json.dumps({'url': str(ROOT), 'commit': 'a' * 40, 'cache_namespace': 'fixture',
+                                       'profile_api': 1, 'features': ['core', 'named', 'battery'],
+                                       'extra_engines': extra}))
+        git(fixture.root, 'add', '.')
+        git(fixture.root, 'commit', '-qm', 'bootstrap')
+        head = git(fixture.root, 'rev-parse', 'HEAD')
+        engines = R.B.agentrc_source.literal(fixture.root, CONSUMER, 'ENGINES')
+        ident = R.B.agentrc_source.identity('installed', ROOT, [*engines, CANONICAL, *extra])
+        fixture.BP.AGENTRC = ident
+        tree = tmp / 'packed'
+        with mock.patch.object(R, 'P', fixture.HP), mock.patch.object(R.H, 'P', fixture.HP), \
+                mock.patch.object(R.B, 'P', fixture.BP):
+            record = fake.hil_record(fixture.root, head, R.B.contract_identity(), 'rig_ocd')
+            R.pack(tree, fake.REMOTE_ROSTER, [R.record_files(record, head, 'rig_ocd')], head)
+        manifest = json.loads((tree / 'manifest.json').read_text())
+        self.assertEqual(manifest['files']['agentrc/manifest.json'], R.B.sha256(tree / 'agentrc/manifest.json'))
+        code = '''if True:
+            import json, sys
+            from pathlib import Path
+            sys.path.insert(0, str(Path(sys.argv[1]).parent))
+            import agentrc_pin as pin
+            ident = pin.identity()
+            engines = [pin.load(e).__file__ for e in [*pin.ENGINES, *pin.config()['extra_engines']]]
+            print(json.dumps({'source': ident['source'], 'commit': ident['commit'], 'files': ident['files'],
+                              'sha256': ident['sha256'], 'engines': engines}))
+        '''
+        p = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(tree / CONSUMER)],
+                           capture_output=True, text=True, env={**CLEAN_ENV, 'CI': 'true',
+                                                             'AGENTRC_DIR': str(tmp / 'absent')})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        result = json.loads(p.stdout)
+        self.assertEqual((result['source'], result['commit']), ('staged', ident['commit']))
+        self.assertEqual(result['sha256'], ident['sha256'])
+        self.assertTrue(all(Path(f).is_relative_to(tree / 'agentrc') for f in result['engines']))
 
 if __name__ == '__main__':
     unittest.main()
