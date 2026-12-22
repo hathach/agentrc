@@ -206,19 +206,18 @@ FULL_ASKS = dict(ASKS, request='an `@coderabbitai full review` comment')
 def relaunch_ask(ask):
     """Whether a relaunch asks CodeRabbit on the head, from the run's own record of its asks (#243: a relaunch for an ask
     already spent)."""
-    if ask.get('deferred') is True:
-        what = 'the tick of its Trigger review box' if ask.get('relaunchAsks') == 'tick' else 'the one request for its review'
-        if ask.get('pastWait') is True:
-            return (f"{what} waited for its turn among this host's launches, behind a PR waiting out CodeRabbit's rate limit, and the "
-                    f"run's coderabbitWaitHours ran out first (its turn: {ask.get('nextAt')}): a relaunch stops coderabbit-rate-limited "
-                    "unless it is given a larger one, the user's to grant")
-        return (f"{what} waits for its turn among this host's launches, behind a PR waiting out CodeRabbit's rate limit: a relaunch "
-                f"with coderabbitTrigger makes it once, after {ask.get('nextAt')}")
+    deferred = ask.get('deferred') is True
+    turn = (f"{'the tick of its Trigger review box' if ask.get('relaunchAsks') == 'tick' else 'the one request for its review'} "
+            "{} for its turn among this host's launches, behind a PR waiting out CodeRabbit's rate limit")
+    if ask.get('pastWait') is True and (deferred or ask.get('relaunchAsks') == 'request'):
+        why = f"{turn.format('waited')}, and the run's coderabbitWaitHours ran out first" if deferred \
+            else "it is rate-limited and the run's coderabbitWaitHours ran out before it could ask again"
+        return (f"{why} (its turn: {ask.get('nextAt')}): a relaunch stops coderabbit-rate-limited unless it is given a larger one, "
+                "the user's to grant")
+    if deferred:
+        return f"{turn.format('waits')}: a relaunch with coderabbitTrigger makes it once, after {ask.get('nextAt')}"
     if ask.get('relaunchAsks') == 'tick':
         return 'it skipped the head for a manual review and this run never ticked its box on it: a relaunch with coderabbitTrigger ticks it once'
-    if ask.get('relaunchAsks') == 'request' and ask.get('pastWait') is True:
-        return (f"it is rate-limited and the run's coderabbitWaitHours ran out before it could ask again (its turn: {ask.get('nextAt')}): "
-                "a relaunch stops coderabbit-rate-limited unless it is given a larger one, the user's to grant")
     if ask.get('relaunchAsks') == 'request' and 'nextAt' in ask:
         asked = sum(a.get('requests') or 0 for a in ask.get('asked') or [] if a.get('ask') == 'request')
         when = f"next after {ask['nextAt']}" if ask['nextAt'] else 'next once a launch dates the limit'

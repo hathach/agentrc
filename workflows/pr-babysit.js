@@ -2522,8 +2522,10 @@ const requestDeadline = (cr, clock) => {
 // When the head next asks: its deadline, or the later turn coderabbit_trigger.py last gave it among the host's launches
 // (#664). turnAt only times the call; the script, given the deadline alone, decides the order again under its lock.
 const requestTurn = (cr, clock) => Math.max(requestDeadline(cr, clock), clock.turnAt ? Date.parse(clock.turnAt) : -Infinity)
-// The end of a head's wait for CodeRabbit's allowance (#664): nothing is asked and no nap begun for a turn later than it.
-const waitEnds = (clock) => Date.parse(clock.waitSince ?? clock.limitSeen ?? clock.since) + coderabbitWaitHours * HOUR_MS
+// When a head's wait for CodeRabbit's allowance began, and its end (#664): nothing is asked and no nap begun for a turn
+// later than that.
+const waitStart = (clock) => clock.waitSince ?? clock.limitSeen
+const waitEnds = (clock) => Date.parse(waitStart(clock) ?? clock.since) + coderabbitWaitHours * HOUR_MS
 // Whole seconds, as coderabbit_trigger.py reads them.
 const isoSeconds = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
 // held(): the CI judge's hold of the people's comments, checked just before each ask (#591).
@@ -2543,8 +2545,9 @@ const triggerCodeRabbit = async (cycle, r, bots, ended, held) => {
   }
   if (limited(cr)) return requestCodeRabbit(cycle, r, cr, ended, held)
   if (manual || reviewFailed(cr) || nothingToReview(cr)) await requestCodeRabbit(cycle, r, cr, ended, held)
-  // A request waiting for its turn is still to make: an earlier tick's spent cap does not end the wait.
-  if (cr.turnWait) return
+  // A request still to make, waiting for its turn or its retry, or stopped past its wait: an earlier tick's spent cap
+  // does not end that.
+  if (cr.turnWait || cr.retryWaitMs !== undefined) return
   // Waits like a queued bot, its cap counted from the latest ask; working and reviewed go by settleBots alone. Any skip or
   // failed review after the ask is waited on too: the one asked about reads so until CodeRabbit starts again.
   const asks = [reviewClock.triggeredAt, reviewClock.request && reviewClock.request.at].filter(t => typeof t === 'string')
@@ -2632,9 +2635,9 @@ const turnNap = (cr, turn, from) => {
 const askAhead = (cr, r) => {
   if (reviewClock.askAt === undefined) return false
   const observed = Date.parse(r.observedAt)
-  const turn = Math.max(Date.parse(reviewClock.askAt), observed)
-  if (turn === observed && turn <= waitEnds(reviewClock)) return false
-  turnNap(cr, turn, observed)
+  const turn = Date.parse(reviewClock.askAt)
+  if (turn <= observed && observed <= waitEnds(reviewClock)) return false
+  turnNap(cr, Math.max(turn, observed), observed)
   return true
 }
 const deferred = (cr, t, outcome) => {
@@ -2644,7 +2647,7 @@ const deferred = (cr, t, outcome) => {
     return false
   }
   reviewClock.askAt = again
-  reviewClock.waitSince ??= reviewClock.limitSeen ?? t.at
+  if (reviewClock.limitSeen === undefined) reviewClock.waitSince ??= t.at
   turnNap(cr, Date.parse(again), Date.parse(t.at))
   return true
 }
@@ -2731,7 +2734,7 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
 const waitSpentStop = (cycle, pending) => {
   // A head pushed this cycle has no reading yet: the wait that ran out was the one before it.
   if (!pending.length || !pending.every(b => b.waitSpent) || reviewClock.sha !== expectedHead) return null
-  const waitingSince = reviewClock.waitSince ?? reviewClock.limitSeen
+  const waitingSince = waitStart(reviewClock)
   log(`cycle ${cycle}: waiting for CodeRabbit's allowance since ${waitingSince} and its next turn, ${pending[0].waitSpent}, is past the ${coderabbitWaitHours}h wait — stopping`)
   // finish() adds coderabbitAsk, whose nextAt is that turn. limitedSince is null on a head CodeRabbit never limited.
   return stop(cycle, 'coderabbit-rate-limited', { head: expectedHead, waitHours: coderabbitWaitHours, waitingSince,

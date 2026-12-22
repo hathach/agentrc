@@ -20,16 +20,15 @@ entries (a call for another head joins again, at the back), `seen` its last call
 lets it ask, `again` the time it was last told to call. `asked` is the last ask a launch here made or found standing.
 The front may ask once it is due, each later entry GRACE after the one ahead, and none within an hour and MARGIN of
 `asked`. So a front that does not ask (a launch that ended, or is late) costs the rest GRACE: it keeps its place and is
-dropped STALE after the later of its last call and `again`, the entry `asked` names GRACE after it, as a refused one
-calls again by then and a reviewed one never does. An entry that returns after it was due to be dropped joins again, at
+dropped STALE after the later of its last call and `again`, the entry `asked` names GRACE after the later of those and
+the end of the window it spent, as a refused one calls again by then and a reviewed one never does. An entry that returns after it was due to be dropped joins again, at
 the back. `asked` is written before the POST with no comment id, so a lost answer is not asked over; such a claim blocks
 GRACE longer, for a POST that lands after its script died.
 
 `limited` false marks the entry of a head CodeRabbit has not limited: its Trigger-review tick, or the one request of a
 skipped head or a failed review. The order binds such an ask only while another entry waits out a limit; with none, it
-asks when due, as an account that is not limited reviews several PRs an hour. Its ask is `asked` all the same, and its
-entry then stands at the end of that window whatever it is told to do next, so it keeps its place if CodeRabbit answers
-with a limit.
+asks when due, as an account that is not limited reviews several PRs an hour. Its ask is `asked` all the same, so its
+entry is kept to the end of that window and keeps its place if CodeRabbit answers with a limit.
 
 Times are UTC as GitHub writes them. A record that does not read in this shape is Unusable: it is never replaced by an
 empty one, which would let every launch ask at once.
@@ -120,8 +119,12 @@ def take(record, key, head, due, now, limited=True):
     CodeRabbit has not LIMITED asks at DUE unless another entry waits out a limit."""
     entries, asked = record['entries'], record['asked']
     asker = asked and (asked['key'], asked['head'])
-    for k in [k for k, e in entries.items()
-              if max(parsed(e['seen']), parsed(e['again'])) + (GRACE if (k, e['head']) == asker else STALE) <= now]:
+    floor = spent_until(asked)
+
+    def kept_until(k, e):
+        last = max(parsed(e['seen']), parsed(e['again']))
+        return max(last, floor) + GRACE if (k, e['head']) == asker else last + STALE
+    for k in [k for k, e in entries.items() if kept_until(k, e) <= now]:
         del entries[k]
     mine = entries.get(key)
     if not mine or mine['head'] != head:
@@ -133,15 +136,13 @@ def take(record, key, head, due, now, limited=True):
         mine['limited'] = False
     # The order binds only while a limit is in evidence: unlimited, the account reviews several PRs an hour.
     queue = sorted(entries.items(), key=lambda item: (item[1]['joined'], item[0])) if any(e.get('limited', True) for e in entries.values()) else ()
-    floor = spent_until(asked)
     at = None if queue else due
     for k, e in queue:
         own = max(t for t in (parsed(e['due']), floor) if t)
         at = own if at is None else max(own, at + GRACE)
         if k == key:
             break
-    # The asker's entry stands at its next turn whatever it is told now, so a head free to ask again keeps its place.
-    mine['again'] = iso(max(at, floor) if asker == (key, head) else at)
+    mine['again'] = iso(at)
     return at
 
 

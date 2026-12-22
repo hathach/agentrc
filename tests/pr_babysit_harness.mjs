@@ -9367,6 +9367,22 @@ test('a request deferred after the tick\'s review cap ran out is still waited fo
   assert.deepEqual([requests(due.labels).length, due.napMs[0], due.result.state.reviewClock.request.at], [1, 37 * 60000, at(87)])
 })
 
+test('a request still to make outlives the spent cap of the tick before it: its retry is made, and its exhausted wait stops as one', async () => {
+  const ticked = await run({ args: { coderabbitTrigger: true, maxCycles: 3, yieldAfterCycle: true }, reviews: quiet([skippedCr()]) })
+  const args = { coderabbitTrigger: true, maxCycles: 3, state: ticked.result.state }
+  // #276's one retry after a read that failed before the POST.
+  let n = 0
+  const answers = [{ outcome: 'failed', detail: 'gh api: timed out', phase: 'read' }, { outcome: 'requested', detail: 'comment 99', commentId: 99, retryAt: null }]
+  const retried = await run({ args: { ...args, maxCycles: 6 }, clockOffset: 20, napClock: true, crRequest: () => answers.shift(),
+    reviewsPerCycle: () => quiet([++n < 3 ? failedCr() : bot('coderabbit')]) })
+  assert.equal(retried.result.pass, true, retried.result.reason)
+  assert.equal(requests(retried.labels).length, 2)
+  // A turn past the wait is the rate limit's stop, uncharged, not an unreviewed head.
+  const over = await run({ args: { ...args, coderabbitWaitHours: 1 }, clockOffset: 20, napClock: true, crRequest: () => waits(87), reviews: quiet([failedCr()]) })
+  assert.deepEqual([over.result.reason, over.result.waitingSince, over.result.state.cyclesUsed], ['coderabbit-rate-limited', at(20), ticked.result.state.cyclesUsed])
+  assert.deepEqual(over.result.coderabbitAsk, { relaunchAsks: 'request', asked: [{ ask: 'tick', at: at(0) }], deferred: true, nextAt: atSeconds(87), pastWait: true })
+})
+
 test('a deferred ask stops coderabbit-rate-limited once its turn is past coderabbitWaitHours, and a relaunch asks nothing until given more', async () => {
   const args = { coderabbitTrigger: true, maxCycles: 1, coderabbitWaitHours: 2 }
   const later = (label, time) => waits((Date.parse(time) - T0) / 60000 + 61)

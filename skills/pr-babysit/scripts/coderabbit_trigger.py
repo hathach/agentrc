@@ -102,7 +102,7 @@ SKIP = 'review skipped: manual review required'
 NO_FILES = 'check run skipped: no files to review'
 REQUEST = '@coderabbitai review'
 FULL_REQUEST = '@coderabbitai full review'
-# Seconds a limited request waits for the owner's turn record, and its gh commands under that lock may take in all:
+# Seconds an ask waits for the owner's turn record, and its gh commands under that lock may take in all:
 # BUDGET is under coderabbit_turn.GRACE, which a claim whose POST was cut short blocks beyond its hour.
 LOCK_WAIT = 60
 BUDGET = 60
@@ -141,6 +141,11 @@ def by_coderabbit(c):
     return 'coderabbit' in ((c.get('user') or {}).get('login') or '').lower()
 
 
+def holds_box(c):
+    """Whether comment C is CodeRabbit's with exactly one Trigger review box."""
+    return by_coderabbit(c) and len(BOX.findall(c.get('body') or '')) == 1
+
+
 def state_of(cr):
     return f"CodeRabbit is {cr['state']}{'/' + cr['kind'] if cr['kind'] else ''}"
 
@@ -169,7 +174,7 @@ def trigger(repo, pr, head):
     why, comments = manual_skip(pr, head)
     if why:
         return {'outcome': 'notSkipped', 'detail': why}
-    holders = [c for c in comments if by_coderabbit(c) and len(BOX.findall(c.get('body') or '')) == 1]
+    holders = [c for c in comments if holds_box(c)]
     if len(holders) != 1:
         raise Failed(f'{len(holders)} CodeRabbit comments hold one Trigger review box, not 1')
     if BOX.search(holders[0]['body'])['mark'] != ' ':
@@ -179,11 +184,11 @@ def trigger(repo, pr, head):
     def fresh():
         # Read again under the lock: a body from before its wait would write over what CodeRabbit edited since.
         c = gh_json('api', path)
-        if not by_coderabbit(c) or len(BOX.findall(c.get('body') or '')) != 1:
+        if not holds_box(c):
             raise Failed(f"comment {c['id']} no longer holds one Trigger review box", 'read')
         if BOX.search(c['body'])['mark'] != ' ':
             return on_comment('already', c), None
-        return None, lambda: tick(path, c)
+        return lambda: tick(path, c)
 
     try:
         return in_turn(repo, pr, head, fresh, gone='notSkipped')
@@ -266,7 +271,7 @@ def limited(repo, pr, head, seen, not_before):
         ask = limited_ask(comments, seen['headEventAt'])
         return standing([c for c in comments if (c.get('body') or '').strip() == ask and stamp(c['created_at']) >= window], pr, ask)
 
-    return in_turn(repo, pr, head, fresh, due, stamp(seen['observedAt']), cr['reason'], reset)
+    return in_turn(repo, pr, head, fresh, (due, stamp(seen['observedAt']), cr['reason'], reset))
 
 
 def standing(asked, pr, ask):
@@ -275,7 +280,7 @@ def standing(asked, pr, ask):
         # One typed by hand, or a lost line's, spent the window too: the newest dates it.
         last = max(asked, key=lambda c: stamp(c['created_at']))
         return on_comment('already', asked[0], at=asked[0]['created_at'], **full(ask)), (stamp(last['created_at']), last['id'])
-    return None, lambda: posted(pr, ask)
+    return lambda: posted(pr, ask)
 
 
 def posted(pr, ask):
@@ -284,20 +289,22 @@ def posted(pr, ask):
     return on_comment('requested', comment, at=back['created_at'], **full(ask)), stamp(back['created_at']), comment['id']
 
 
-def in_turn(repo, pr, head, fresh, due=None, now=None, reason=None, members=None, gone='notLimited'):
+def in_turn(repo, pr, head, fresh, limit=None, gone='notLimited'):
     """An ask's outcome by the owner's turn record, its lock held from that read to the write's receipt: notDue with
-    `again` while the turn is another head's; else FRESH() reads the PR again and answers (an outcome, the (time,
-    comment id) of the ask it found standing or None) or (None, the write to make), which answers (its outcome, the
-    comment's time or None for the time it was sent, the comment id). DUE at NOW is a limited head's, with REASON and
-    its MEMBERS; without them the head is not limited and waits only behind one that is (coderabbit_turn.take). GONE is
-    the outcome of a PR no longer open at HEAD."""
-    limited, members = due is not None, members or {}
-    key, path = f'{repo}#{pr}', turn.record_path(repo)
+    `again` while the turn is another head's; else FRESH() reads the PR again and answers the write to make, or (an
+    outcome, the (time, comment id) of an ask it found standing or None). The write answers (its outcome, the comment's
+    time or None for the time it was sent, the comment id). LIMIT is a limited head's (time it is due, time it was
+    observed, reason, members of its line); without it the head waits only behind one that is limited
+    (coderabbit_turn.take). GONE is the outcome of a PR no longer open at HEAD."""
+    key, path, queued = f'{repo}#{pr}', turn.record_path(repo), limit is not None
     with locked(path, timeout=LOCK_WAIT), budget(BUDGET):
         record = turn.load(path)
-        if not limited:
+        if queued:
+            due, now, reason, members = limit
+        else:
             due = now = clock()
-        again = taken(path, record, key, head, due, now, limited)
+            reason, members = None, {}
+        again = taken(path, record, key, head, due, now, queued)
         wait = {'outcome': 'notDue', 'detail': reason, **members, 'again': turn.iso(again)}
         if due > now:
             return wait
@@ -306,13 +313,14 @@ def in_turn(repo, pr, head, fresh, due=None, now=None, reason=None, members=None
         # Another head's window: nothing of this PR's to read. Its own claim may be a write whose line was lost.
         if again > now and not mine:
             return wait
-        out, then = fresh()
-        if out:
-            if not then:
+        write = fresh()
+        if not callable(write):
+            out, stands = write
+            if not stands:
                 return out
-            if not record['asked'] or turn.parsed(record['asked']['at']) < then[0]:
-                turn.claim(record, key, head, *then)
-            return {**out, **members, **turned(path, record, key, head, now, limited)}
+            if not record['asked'] or turn.parsed(record['asked']['at']) < stands[0]:
+                turn.claim(record, key, head, *stands)
+            return {**out, **members, **turned(path, record, key, head, now, queued)}
         if again > now:
             return wait
         # The reads above take a while: a PR closed or pushed meanwhile is not asked about.
@@ -322,34 +330,34 @@ def in_turn(repo, pr, head, fresh, due=None, now=None, reason=None, members=None
         # Claimed before the write, at the time it is sent: one whose answer is lost is not asked over by the next PR in turn.
         before, sent = record['asked'], clock()
         turn.claim(record, key, head, sent)
-        turned(path, record, key, head, now, limited)
+        turned(path, record, key, head, now, queued)
         try:
-            out, at, comment = then()
+            out, at, comment = write()
         except Failed as e:
             if e.phase == 'read':
                 record['asked'] = before
-                taken(path, record, key, head, due, now, limited)
+                taken(path, record, key, head, due, now, queued)
             raise
         try:
             turn.claim(record, key, head, at or sent, comment)
-            again = turned(path, record, key, head, now, limited)
+            again = turned(path, record, key, head, now, queued)
         except (Unusable, OSError) as e:
             raise Failed(f"comment {comment} is {'ticked' if out['outcome'] == 'ticked' else 'posted'}, the turn record not written ({e})")
         return {**out, **members, **again}
 
 
-def taken(path, record, key, head, due, now, limited=True):
+def taken(path, record, key, head, due, now, queued):
     """KEY's turn by RECORD, its wait registered or refreshed as due at DUE and the record written."""
-    again = turn.take(record, key, head, due, now, limited)
+    again = turn.take(record, key, head, due, now, queued)
     write_record(path, record)
     return again
 
 
-def turned(path, record, key, head, now, limited):
+def turned(path, record, key, head, now, queued):
     """The again member once RECORD holds KEY's ask, the time it may ask next: a limited head's alone, as a head that
-    is not limited is free to ask again, but its entry is advanced as far, to keep its place should a limit follow."""
-    again = taken(path, record, key, head, turn.spent_until(record['asked']), now, limited)
-    return {'again': turn.iso(again)} if limited else {}
+    is not limited is free to ask again."""
+    again = taken(path, record, key, head, turn.spent_until(record['asked']), now, queued)
+    return {'again': turn.iso(again)} if queued else {}
 
 
 def limited_ask(comments, event_at):

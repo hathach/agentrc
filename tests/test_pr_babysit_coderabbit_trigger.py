@@ -75,19 +75,25 @@ class Rig:
         raise trigger.Unusable(f'unexpected {path}')
 
 
-def ticked(rig, argv=None, turns=None, clock=None):
-    """(exit status, the line) of a tick on RIG's PR, by the turn record under TURNS, else a new empty one, at CLOCK when given."""
+def ran(rig, argv, turns=None, clock=None):
+    """(exit status, the line) of the script with ARGV against RIG, by the turn record under TURNS, else a new empty one, at
+    CLOCK when given."""
     out = io.StringIO()
     with tempfile.TemporaryDirectory() as fresh, mock.patch.dict(os.environ, {'XDG_STATE_HOME': turns or fresh}), \
             mock.patch.object(trigger, 'clock', (lambda: harvest.stamp(clock)) if clock else trigger.clock), \
-            mock.patch.object(trigger, 'attempt', rig.attempt), mock.patch.object(harvest, 'run', rig.run), redirect_stdout(out):
-        code = trigger.report(trigger.collect, list(argv or ('--pr', str(rig.pr), '--head', HEAD, '--repo', 'o/r')), seal=True)
+            mock.patch.object(trigger, 'attempt', rig.attempt), mock.patch.object(harvest, 'run', rig.run), \
+            mock.patch.object(trigger, 'observe', getattr(rig, 'observe', trigger.observe)), redirect_stdout(out):
+        code = trigger.report(trigger.collect, list(argv), seal=True)
     return code, json.loads(out.getvalue())
 
 
+def ticked(rig, argv=None, turns=None, clock=None):
+    """(exit status, the line) of a tick on RIG's PR."""
+    return ran(rig, argv or ('--pr', str(rig.pr), '--head', HEAD, '--repo', 'o/r'), turns, clock)
+
+
 class Trigger(unittest.TestCase):
-    def run_with(self, rig, argv=None):
-        return ticked(rig, argv)
+    run_with = staticmethod(ticked)
 
     def test_an_unticked_box_on_a_skipped_head_is_ticked_and_read_back(self):
         rig = Rig()
@@ -171,6 +177,8 @@ class Trigger(unittest.TestCase):
 
 LIMITED = {'bot': 'coderabbit', 'state': 'settled', 'kind': 'limited', 'sha': HEAD, 'reason': 'Review rate limited',
            'evidence': ["status success 'Review rate limited' at 2026-10-13T10:04:18Z", 'comment 5'], 'retryAt': '2026-10-13T10:55:19Z'}
+SKIPPED = dict(LIMITED, kind='skipped', reason=SKIP['description'], retryAt=None)
+TICKED = BOX.replace('[ ]', '[x]', 1)
 NOW = '2026-10-13T11:00:00Z'
 
 
@@ -213,13 +221,7 @@ class RequestRig:
 
 def requested(rig, *extra):
     """(exit status, the line) of --request on RIG's PR."""
-    out = io.StringIO()
-    with tempfile.TemporaryDirectory() as fresh, mock.patch.dict(os.environ, {'XDG_STATE_HOME': rig.turns or fresh}), \
-            mock.patch.object(trigger, 'clock', lambda: harvest.stamp(rig.sent or rig.observed)), \
-            mock.patch.object(trigger, 'attempt', rig.attempt), mock.patch.object(harvest, 'run', rig.run), \
-            mock.patch.object(trigger, 'observe', rig.observe), redirect_stdout(out):
-        code = trigger.report(trigger.collect, ['--pr', str(rig.pr), '--head', HEAD, '--repo', 'o/r', '--request', *extra], seal=True)
-    return code, json.loads(out.getvalue())
+    return ran(rig, ['--pr', str(rig.pr), '--head', HEAD, '--repo', 'o/r', '--request', *extra], rig.turns, rig.sent or rig.observed)
 
 
 class Request(unittest.TestCase):
@@ -655,7 +657,6 @@ class Turns(unittest.TestCase):
         self.assertLess(trigger.LOCK_WAIT + trigger.BUDGET, trigger.turn.GRACE.total_seconds())
 
     def test_an_ask_of_a_head_that_is_not_limited_goes_at_once_and_spends_the_window(self):
-        skip = dict(LIMITED, kind='skipped', reason=SKIP['description'], retryAt=None)
         out, rig = self.tick('10:00:00')
         self.assertEqual((out['outcome'], out['commentId'], len(rig.patches), rig.gets), ('ticked', 5, 1, 1))
         self.assertNotIn('again', out, 'a head that is not limited is free to ask again')
@@ -664,7 +665,7 @@ class Turns(unittest.TestCase):
                                         'due': '2026-10-13T11:01:00Z', 'again': '2026-10-13T11:01:00Z'})
         # No limit is in evidence: the account reviews several PRs an hour, so neither ask waits for the other's window.
         self.assertEqual(self.tick('10:05:00', pr=8)[0]['outcome'], 'ticked')
-        out, rig = self.at('10:06:00', pr=9, cr=skip)
+        out, rig = self.at('10:06:00', pr=9, cr=SKIPPED)
         self.assertEqual((out['outcome'], out['commentId'], len(rig.posts)), ('requested', 99, 1))
         self.assertNotIn('again', out)
         self.assertEqual(self.asked(), {'at': '2026-10-13T10:06:00Z', 'key': 'o/r#9', 'head': HEAD, 'commentId': 99})
@@ -704,13 +705,11 @@ class Turns(unittest.TestCase):
         self.assertEqual({k: v for k, v in self.entry(7).items() if k in ('joined', 'limited')}, {'joined': '2026-10-13T10:00:00Z'})
 
     def test_a_tick_found_standing_by_its_fallback_request_keeps_the_place_it_ticked_from(self):
-        skip = dict(LIMITED, kind='skipped', reason=SKIP['description'], retryAt=None)
-        ticked_box = {'id': 5, 'user': {'login': BOT}, 'body': BOX.replace('[ ]', '[x]', 1), 'updated_at': '2026-10-13T10:00:02Z'}
+        ticked_box = {'id': 5, 'user': {'login': BOT}, 'body': TICKED, 'updated_at': '2026-10-13T10:00:02Z'}
         self.assertEqual(self.tick('10:00:00', patched=(124, '', ''))[0]['outcome'], 'failed', 'timed out: it may have landed')
-        out, rig = self.at('10:01:00', cr=skip, comments=[ticked_box])
+        out, rig = self.at('10:01:00', cr=SKIPPED, comments=[ticked_box])
         self.assertEqual((out['outcome'], out['commentId'], rig.posts), ('already', 5, []))
         self.assertEqual(self.asked(), {'at': '2026-10-13T10:00:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': None}, 'not redated')
-        self.assertEqual(self.entry()['again'], '2026-10-13T11:06:00Z')
         self.at('10:10:00', pr=8)
         # Past the review cap PR 7 reads limited: still ahead of PR 8, which joined after its tick.
         self.assertEqual(self.at('10:40:00', pr=7)[0]['again'], '2026-10-13T11:06:00Z')
@@ -718,9 +717,8 @@ class Turns(unittest.TestCase):
         self.assertEqual(self.at('10:41:00', pr=8)[0]['again'], '2026-10-13T11:11:00Z')
 
     def test_a_standing_ask_of_a_head_that_is_not_limited_spends_the_window_too(self):
-        skip = dict(LIMITED, kind='skipped', reason=SKIP['description'], retryAt=None)
         typed = {'id': 50, 'body': trigger.REQUEST, 'created_at': '2026-10-13T10:57:00Z'}
-        out, rig = self.at('10:58:00', cr=skip, comments=[typed])
+        out, rig = self.at('10:58:00', cr=SKIPPED, comments=[typed])
         self.assertEqual((out['outcome'], out['commentId'], rig.posts), ('already', 50, []))
         self.assertEqual(self.asked(), {'at': '2026-10-13T10:57:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': 50})
         self.assertEqual(self.at('10:59:00', pr=8)[0]['again'], '2026-10-13T12:03:00Z', 'an hour, the margin and a grace behind PR 7')
@@ -739,7 +737,7 @@ class Turns(unittest.TestCase):
 
     def test_the_box_is_read_again_under_the_lock_and_nothing_is_claimed_unless_it_is_still_to_tick(self):
         box = {'id': 5, 'user': {'login': BOT}, 'body': f'summary\n{BOX}\nend'}
-        cases = {'ticked meanwhile': (Rig(fresh=dict(box, body=BOX.replace('[ ]', '[x]', 1))), 'already'),
+        cases = {'ticked meanwhile': (Rig(fresh=dict(box, body=TICKED)), 'already'),
                  'no box left': (Rig(fresh=dict(box, body='Review in progress')), 'failed'),
                  'pushed meanwhile': (Rig(later=('open', 'b' * 40)), 'notSkipped'),
                  'closed meanwhile': (Rig(later=('closed', HEAD)), 'notSkipped')}
@@ -753,7 +751,7 @@ class Turns(unittest.TestCase):
         self.assertEqual(edited.patches, [f'edited since\n{BOX.replace("[ ]", "[x]", 1)}'], 'the body as it read under the lock')
 
     def test_a_head_with_nothing_to_tick_leaves_the_record_alone(self):
-        for what, rig in (('not skipped', Rig(head='b' * 40)), ('already ticked', Rig(comments=[{'id': 5, 'user': {'login': BOT}, 'body': BOX.replace('[ ]', '[x]', 1)}])),
+        for what, rig in (('not skipped', Rig(head='b' * 40)), ('already ticked', Rig(comments=[{'id': 5, 'user': {'login': BOT}, 'body': TICKED}])),
                           ('no box', Rig(comments=[]))):
             with self.subTest(what):
                 ticked(rig, turns=self.turns, clock='2026-10-13T10:00:00Z')
