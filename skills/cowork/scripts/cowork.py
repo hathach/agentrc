@@ -42,9 +42,10 @@ the idle ones, --all lists every lane; reset removes
 everything of a lane, its worktree included once its branch is merged, and
 with --read-only only a read-only lane, checked under the lane's lock.
 COWORK_READ_ONLY in the environment, even empty, as the coworker agent's
-hook exports it (coworker_guard.py), makes send and reset --read-only
-whatever the flags, refuses send --worktree, and lets kill stop only a
-read-only lane's request, its lane checked under the lane's lock.
+hook requires of its commands (coworker_guard.py), makes send and reset
+--read-only whatever the flags, refuses send --worktree, and lets kill
+stop only a read-only lane's request, its lane checked under the lane's
+lock.
 
 Exit codes: 0 success, for a delivery a reply; 1 the turn failed, was
 killed or died, or never ran because a --no-edit tree could not be read

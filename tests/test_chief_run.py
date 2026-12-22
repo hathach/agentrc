@@ -1333,6 +1333,29 @@ class ChiefRun(unittest.TestCase):
                                              'by': 'classifier', 'reason': '[Undermining Oversight]'})
         self.assertNotIn('denied', self.ledger()[-1], 'the ledger end keeps its shape')
 
+    def test_a_call_auto_mode_asks_for_again_is_a_reissue_and_not_a_classifier_block(self):
+        """claude 2.1.355's event when a hook changed a call's input after auto mode's review; the code alone tells it
+        from a classifier that gave the same reason."""
+        said = ("The server-side auto mode classifier gave no verdict for Bash: a hook changed this call's input after "
+                'auto mode reviewed it, so the review does not cover what would run.')
+
+        def refused(i, **code):
+            return [{**text(f'm{i}'), 'message': {'id': f'm{i}', 'content': [
+                        {'type': 'tool_use', 'id': f't{i}', 'name': 'Bash', 'input': {'command': f'cowork.py send {i}'}}]}},
+                    {'type': 'system', 'subtype': 'permission_denied', 'tool_name': 'Bash', 'tool_use_id': f't{i}',
+                     'decision_reason_type': 'classifier', 'decision_reason': 'Classifier unavailable', 'message': said,
+                     **code},
+                    {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': f't{i}', 'content': said}]},
+                     'tool_result_meta': [{'id': f't{i}', 'permission_decision': {'decision': 'reject',
+                                                                                 'reason_type': 'classifier'}}]}]
+        self.stream(init(), *refused(0, decision_reason_code='auto_mode_reissue_asked'), *refused(1), result())
+        self.assertEqual(self.run_it('--permission-mode', 'auto').returncode, 0)
+        rec = json.loads((self.out / 'run.json').read_text(encoding='utf-8'))
+        self.assertEqual(rec['denied'], 2, 'each refused call once, its reject after the event included')
+        self.assertEqual([(d['by'], d['reason']) for d in rec['denials']],
+                         [('reissue', said[:119] + '…'), ('classifier', 'Classifier unavailable')])
+        self.assertIn(f'launcher: denied 1: Bash cowork.py send 0 — {said[:119]}…', self.denied())
+
     def test_a_long_or_odd_denial_stays_one_bounded_line_and_a_bad_entry_loses_no_other(self):
         """The `'odd'` block stops the status-line pass over that message; the denial pass still takes its call."""
         call = {'type': 'tool_use', 'id': 'toolu_w', 'name': 'Write', 'input': {'file_path': '/w/' + 'x' * 300, 'content': 'y'}}
