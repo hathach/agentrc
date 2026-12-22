@@ -127,8 +127,8 @@ STALLED = {
     'github-rate-limited': 'GitHub refused a call for a rate limit (`rateLimit`): relaunch from the stateRef after its resetAt, '
                            'or after a few minutes for a secondary limit',
     'coderabbit-rate-limited': 'CodeRabbit stayed rate-limited on the head, and `waitHours` hours after the limit was first seen '
-                               "(`limitedSince`) ran out before its next turn to ask among this host's launches "
-                               '(`coderabbitAsk.nextAt`), so nothing more was asked: a relaunch from the stateRef stops the same way, and '
+                               '(`limitedSince`) ended before this launch could ask again (its turn among this host\'s launches: '
+                               '`coderabbitAsk.nextAt`), so nothing more was asked: a relaunch from the stateRef stops the same way, and '
                                'waits on only with a larger coderabbitWaitHours, which the user grants by asking to keep waiting; '
                                "shipping the head unreviewed is the user's decision",
     'unactionable': 'the launch found nothing to act on: relaunch only on a named change (a push, a review, a CI result)',
