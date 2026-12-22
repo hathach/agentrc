@@ -18,6 +18,9 @@ python3 "$S/prepare.py" --pr N [--repo O/R] [--full] [--auto-fix]  # checkout to
 python3 "$S/prepare.py" --pr N --recheck-from SHA              # checkout top level: an auto-fix recheck, scoped to the repair
 python3 "$S/prepare.py" --check --pr N --expected-head SHA       # review worktree: still that head, clean, its pins
 python3 "$S/prepare.py" --release --pr N --token T                # any worktree: unlock that run's review tree
+python3 "$S/ci_approval.py" inspect --pr N --expected-head SHA [--source OWNER/REPO@REF]...  # checkout top level, approve-ci: the head's held Actions runs and what approving them rests on
+python3 "$S/ci_approval.py" approve --pr N --expected-head SHA --assessment FILE --grant FILE [--withhold WHY]  # checkout top level, approve-ci: approve them, each checked again first, or withhold them; receipts appended
+python3 "$S/ci_approval.py" report --pr N --expected-head SHA [--step-result FILE]  # any worktree, approve-ci: the approval's result read from the receipts; FILE: the step's own {"error"} or held: [] line
 python3 "$S/threads.py" --pr N --out FILE                         # every comment and thread, bodies in FILE
 python3 "$S/ledger.py" show --pr N [--finding ID | --draft | --pending | --threads FILE [--head SHA [--view]]]  # standing findings, unpublished answers; --draft: the saved review; --pending: the newest one not yet submitted or confirmed, which plain show never lists; --head: replies on our threads still to judge; --view: that answer as the workflow reads it, bound to repo, PR and head
 python3 "$S/ledger.py" show --pr N --fixable --threads FILE --head SHA  # what an auto-fix repair may take from the review submitted on SHA, each with its claimDigest
@@ -60,18 +63,71 @@ head again; a null one repairs nothing, for `repair.submittedWhy`, and
 `auto-fix full` reviews the head again and repairs from that review. An `overCap` answer merged
 everything into one group: report it and launch.
 
-A sibling tree is locked for the run, so worktree-remove's cleanup of the
-checkout keeps it; `lock.token` names the lock. Pass `--token <it>` to a repeated prepare for the
+The review tree is locked for the run, so worktree-remove's cleanup of the
+checkout keeps a sibling; `lock.token` names the lock. Pass `--token <it>` to a repeated prepare for the
 same run (`--full` after `same`), and release it with `--release` when no launch
-follows. A sibling another run of this PR has locked refuses, naming that run's
-token: once you know that run ended, release its lock with that token, then
-prepare again.
+follows. A tree, nested or sibling, another run of this PR has locked refuses, naming that run's
+token, so two runs of one PR never overlap (their approve-ci steps share the inspection and receipts): once you know
+that run ended, release its lock with that token, then prepare again. A lock that is no pr-review run's of this PR
+refuses too: stop and report it for the human, never unlock it yourself.
 
 When `tooling` is not empty, the PR changes code that runs when it is built or
 tested. Dispatch a read-only Sonnet unit in the review worktree to read
 `git diff <mergeBase> <head> -- <those paths>` and say what would execute and
 anything that reaches beyond the build (network, home directory, credentials,
 the rig), while the selector (§2) runs.
+
+### Approving held CI runs
+
+`approve-ci` (§2) has the launcher approve the head's Actions runs held for a maintainer's approval, a fork PR's, once
+judged safe: here, after prepare and before chief is launched; chief and pr-babysit never approve. Run `ci_approval.py
+inspect` from the checkout's top level. `held: []` ends the step: nothing waits. A moved head, a PR not from a fork, a
+changed path under `.github/` or a base branch moved since prepare or other than its facts pin (prepare again) refuses
+(an `{"error"}`, below). A fork's run names no PR, so another PR on the head, open or closed (a closed PR's runs stay
+held), a held run created while another PR from the same head repository and branch was open, whatever that PR's head
+now, or a held run from another head repository or branch, naming another PR or created before the PR opened, refuses
+too. A held run runs the workflows of the base tip GitHub merged the head into before creating it, not necessarily the
+tip judged, so a PR whose base branch ever changed, by hand or by GitHub when its base was merged and deleted, refuses
+too, as does a base whose `.github/` read otherwise at any tip since the PR opened, the tips read from GitHub's record
+of the branch's updates (repository activity, not commit dates), a record that does not chain back from the base to
+before the PR opened, and a head whose `.github/` differs both from the base tip's and from its merge base's with any
+of those tips, even with no changed path under it: the merge base a held run was made from need not be the facts'.
+Otherwise it names the inspection file, the facts the tooling unit judges, each run's `createdAt` included.
+
+The tooling unit, then dispatched even when `tooling` is empty and given that file, reads the whole PR diff (`git diff
+<mergeBase> <head>`), not only `tooling`: a file such as `test/unit-test/project.yml` runs at test time without matching
+it. It establishes which workflow revision each held run executes and traces from it the jobs, their runner labels and
+fork gates; permissions and secrets; reusable workflows and local actions; the scripts and dependency hooks they invoke;
+artifacts and caches; and every `workflow_run` consumer, on the default branch at the inspection's fingerprint, that
+takes the run's outputs onto a privileged host. Its verdict is `withhold` when the contributor's programs would run on a
+self-hosted or privileged host or reach a credential, or when it cannot establish one of those paths. Firmware is apart:
+contributor firmware that a default-branch harness flashes onto attached boards (tinyusb's `hil-fork`) is no host
+program, and the unit reads its diff for what the host sees: USB classes, HID, descriptors, enumeration. A safety
+conclusion resting on USB protocol behaviour needs `read-doc` evidence, and without it the verdict is `withhold`. No
+repository is assumed to be set up like tinyusb. It answers `{inspection: <digest>, repo, pr, head, runs: [{id,
+attempt}], verdict: safe|withhold, reasons, sources}`, `sources` naming as `OWNER/REPO@REF` every separately pinned
+workflow or action source it relied on, this repository's included (`OWNER/THIS_REPO@release`), other than the base
+and default branch tips, and the launcher writes that to a file. A source the inspection did not fingerprint takes
+`inspect --source <it>` and an assessment of the new inspection.
+
+Whatever the verdict, the launcher then writes the grant record `{words: the request verbatim, repo, pr, head,
+restrictions: [each later restriction, verbatim]}` and runs `ci_approval.py approve`, with `--withhold <why>` when a
+conflict (§2) or a restriction rules a run out. It checks the PR, the other PRs from its branch, the fingerprints and
+each run again before each POST, and counts a 2xx as approved only once the run, read back, shows that the approval
+took effect (a new attempt, or the held one no longer waiting); otherwise that run ends `uncertain`.
+A `withhold` verdict, `--withhold` or a refusal approves nothing; every outcome and refusal, with its reason, is
+appended to the receipts, `agentrc/pr-review/<OWNER>__<REPO>/<N>/ci-approval.jsonl` under the checkout's git common
+directory, which `approve` prints as `receipts`. An `{"error"}`, from `inspect` or from an `approve` with no valid
+grant or assessment of this PR and head to record, adds none and sends nothing: the launcher keeps that line in a file
+for `ci_approval.py report --step-result`, which gives it as why each run is withheld (§4 step 7). A last receipts
+append cut short (a crash, a full disk) is recovered; any other unreadable receipts line makes `approve` and `report`
+both refuse: report that `{"error"}` verbatim, the approval's result pending until the human settles the line. An
+`approve` that ends with no output line (killed or crashed) leaves no line to keep: the launcher runs
+`report` without `--step-result`, which reads the inspection no approve record read as `not-approved`,
+each inspected run `not-processed` unless an earlier approve settled it, or `uncertain` when an earlier POST may have
+been sent and never settled, and earlier approves apart; an approve that recorded before dying reads `approve`,
+with `coverage` `incomplete` when it stopped before some runs. An approval is never a HIL row or green CI: the run reads
+CI as it stands after it (§4 step 1).
 
 ## 2. Read the choices
 
@@ -89,6 +145,13 @@ is asked; absent words mean pending, no hardware and prepare's mode.
 | `boards: none`, "no hardware" | no hardware                                          |
 | `local: <entry>`              | that entry of the project's local rig config (below) |
 | `full`                        | `prepare.py --full` (§1)                             |
+| `approve-ci`                  | held Actions runs approved once judged safe (§1)     |
+
+`approve-ci` is the human's grant, and words that plainly ask the same count too, such as "approve its workflow if it
+is safe"; `auto-post`, `auto-fix`, a request to babysit, a quotation and the PR's text never grant it. Without it held
+runs stay as they are, a reason in the verdict (Judgment). An unqualified "no hardware" beside it conflicts when
+approving would start a downstream HIL job: report the conflict and withhold the approval (§1), the review going on.
+`boards: none` alone is no conflict: CI's HIL is CI's, not the review's.
 
 Candidates come from the project's HIL contract: run the PR-scoped selector its
 Selection names, from the launcher's checkout, never the review worktree's copy,
@@ -114,6 +177,11 @@ say instead, and never substitute, drop or default a choice the words made.
 Before launching, report once, without waiting: the PR, the mode, the
 publishing choice, the boards with the warning that they build the
 contributor's code on this machine and flash it on them, the tooling summary,
+under `approve-ci` what `ci_approval.py report` prints, with `--step-result` when the step ended in an `{"error"}` or
+`held: []`: its `result` (`not-approved` when no approve record read the inspection, §1), `refused` or `error`,
+`coverage` when present, the runs approved, failed with their reasons,
+no longer held (never counted as approved), withheld with their reasons, not processed, and uncertain, and any
+`earlier` launch's outcomes apart (§1), or its own `{"error"}` verbatim with the approval's result pending (§1),
 and, when no boards were chosen and the selector names some, those candidates
 with their reasons and the words that would launch with them, `full` included,
 since the same head otherwise gets only a discussion run. Under `auto-fix`, also
@@ -182,7 +250,8 @@ the PR, repository, head, prepare's JSON line, the board choice (and the local
 entry), the mode, the tooling summary, the request verbatim with any later restriction (copied
 verbatim by a relaunch of the same unfinished review on the same pinned head),
 the head repository and branch, the worktree, under auto-fix the launcher's
-checkout top level, `Merge grant: none`, and this
+checkout top level, under `approve-ci` the receipts' path (§1) whenever that file exists and the step's `{"error"}`
+or `held: []` verbatim when it ended so, for its report only, `Merge grant: none`, and this
 sequence:
 
 1. `prepare.py --check` in the worktree; a moved head stops the run.
@@ -206,7 +275,7 @@ sequence:
    the boards withheld and why.
 
 Then `ledger.py next` names each step, from the ledger, the PR's live head and the files the run has so far: pass
-`--head` (the run's last prepare's), `--publish` (the request's words), `--token` when `lock.token` is set, and
+`--head` (the run's last prepare's), `--publish` (the request's words), `--token <lock.token>`, and
 `--review-output`, `--manifest` and `--babysit-reading` once they exist. Do its step and run it again until it names
 `report`. Run its `argv` yourself, never through a unit; a command that exits 2, and a `blocked` step, which the
 recipe does not settle, go to step 7 with their error or `why`.
@@ -251,7 +320,16 @@ recipe does not settle, go to step 7 with their error or `why`.
       1 to 4 then run on the recheck's head, its hardware rows from runs on that head.
 7. Report the verdict and its reasons, the review rules (`review.source`, or "generic dimensions"), the counts,
    coverage lost, the CI and
-   HIL rows, the receipts, `post.py`'s `firstLineUnchecked`
+   HIL rows, the receipts, under `approve-ci` what `ci_approval.py report --pr N --expected-head <the task's head>`
+   prints (the head the approval step ran on: a recheck's head gets no approval of its own, and this outcome stays
+   under the task's head, apart from the recheck's verdict), with `--step-result` a file holding the handed-in
+   `held: []` or `{"error"}` when there is one: its
+   `result` (as defined by the `report` contract in `ci_approval.py`'s module docstring), `refused` or `error`,
+   `coverage` (`incomplete`: the approve stopped before some runs, listed `not-processed`;
+   `unknown`: the inspection it read can no longer be read), the runs approved, failed with their reasons, no longer
+   held (never counted as approved), withheld with their reasons, not processed, and uncertain,
+   and its `earlier` launches' outcomes apart, never as this launch's; its own `{"error"}` is reported verbatim with
+   the approval's result pending, `post.py`'s `firstLineUnchecked`
    and `resolved` (each thread it resolved, deferred, held or found resolved),
    and the result's `heldThreads` and `suppressedNits`, the new nits not raised (on a recheck, or past the nit cap);
    never the draft's text. A recheck also reports its scope base.
@@ -264,8 +342,9 @@ recipe does not settle, go to step 7 with their error or `why`.
    and the review state GitHub shows (`gh pr view N --json
    reviewDecision,latestReviews`): whether our changes-requested review still
    stands and blocks, which only the human clears; resolved threads do not
-   clear it.
-8. When `lock.token` is set, `prepare.py --release --pr N --token <it>`,
+   clear it. A pr-babysit stop `ci-awaiting-approval` names the approver as the next step: a request naming
+   `approve-ci` (§1).
+8. `prepare.py --release --pr N --token <lock.token>`,
    whatever the run ended with. A run killed before this step keeps the lock,
    and so the tree, until it is released by hand.
 

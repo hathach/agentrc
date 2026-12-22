@@ -399,7 +399,9 @@ task then also names the base branch and carries `Merge grant: yes — "<the
 words>"`, else `Merge grant: none`, a line a relaunch copies too. A PR review
 submits under its own PR review exception, as `skills/pr-review/SKILL.md` asks
 it, an auto-fix review with the babysitting of its repairs; its pending reviews
-need no grant, under chief's standing exception.
+need no grant, under chief's standing exception. A review's `approve-ci` approval of held CI runs happens in the
+launching session before the launch (`skills/pr-review/SKILL.md` §1), never in chief, whose task carries only the
+path of its receipts, when they exist, and the step's error or `held: []`, when it ended so, for the report.
 Leave the checkout to chief until it exits.
 
 ## Starting a session

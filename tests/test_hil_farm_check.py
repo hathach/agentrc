@@ -471,6 +471,8 @@ class Engine(unittest.TestCase):
         self.outcomes[RESET] = (0, 'unknown', 'ok')
         self.p.boards = [dict(BOARD), dict(BOARD, name='c')]
         real = lk._log_failure
+        prev = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, prev)
 
         def log_failure(board, fields):
             signal.raise_signal(signal.SIGINT)

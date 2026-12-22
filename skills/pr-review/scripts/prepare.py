@@ -14,13 +14,13 @@ checkout is a linked worktree (worktree-remove refuses to remove one with a
 worktree nested in it); git failing to tell refuses. An existing worktree at either
 place is reused only when it is clean and its branch tip is a head this script
 pinned; anything else, and a tree at both places, is refused, never reset.
-The sibling tree is locked for the run (`git worktree lock --reason "pr-review
+The tree is locked for the run (`git worktree lock --reason "pr-review
 <N> running <token>"`; worktree-remove's cleanup of the checkout keeps a locked sibling),
 reported as `lock`: `taken` (a new token, or --token's when a prepare for the
-same run is repeated), `held` when it already carries --token's lock, `foreign`
-when someone else's lock is there, left as it is, `none` for a nested tree. A
-sibling another run of this PR has locked is refused before anything is checked
-out, naming that run's token. It
+same run is repeated) or `held` when it already carries --token's lock. A tree, nested or sibling,
+another run of this PR has locked is refused before anything is checked
+out, naming that run's token, and so is one locked by anything else, its lock
+left as it is, so two runs of one PR never overlap. It
 first settles the pending reviews of ours on the ledger (post.py
 --sync): what the human submitted or deleted on GitHub is recorded, and one still
 pending, or a post never confirmed, refuses the run. Then it brings the last review's standing
@@ -71,7 +71,7 @@ has none; an unusable one refuses (parse_review has the grammar). nitCap caps th
 never defects, carried findings, other reviewers' claims or nits across reviews; it applies before grouping, so
 duplicate scan findings can take more than one slot.
 
---release unlocks the pr-review-<N> sibling whose lock carries the token, once
+--release unlocks the pr-review-<N> tree whose lock carries the token, once
 the run that took it has ended; nothing locked by it is a no-op, and while
 another run of the PR holds its tree the call is refused.
 
@@ -137,7 +137,7 @@ def gh_json(*argv, ok=(0,)):
 
 def pr_view(repo, pr):
     fields = ('number,url,title,state,author,headRefOid,headRefName,headRepository,headRepositoryOwner,isCrossRepository,'
-              'maintainerCanModify,baseRefName')
+              'maintainerCanModify,baseRefName,createdAt')
     return gh_json('pr', 'view', str(pr), '--repo', repo, '--json', fields)[1]
 
 
@@ -475,14 +475,16 @@ def places(top, pr):
     return Path(top) / '.worktrees' / branch, Path(top).parent / f'{Path(top).name}--{branch}'
 
 
+def worktrees():
+    """The fields of each of this repository's worktrees, from git worktree list --porcelain."""
+    entries = (dict(f.partition(' ')[::2] for f in entry.split('\0') if f)
+               for entry in git('worktree', 'list', '--porcelain', '-z').split('\0\0'))
+    return [e for e in entries if 'worktree' in e]
+
+
 def locks():
     """{real path: lock reason} of this repository's locked worktrees."""
-    found = {}
-    for entry in git('worktree', 'list', '--porcelain', '-z').split('\0\0'):
-        fields = dict(f.partition(' ')[::2] for f in entry.split('\0') if f)
-        if 'locked' in fields:
-            found[os.path.realpath(fields['worktree'])] = fields['locked']
-    return found
+    return {os.path.realpath(w['worktree']): w['locked'] for w in worktrees() if 'locked' in w}
 
 
 def run_of(reason, pr):
@@ -511,7 +513,12 @@ def worktree(top, pr, head, token):
         return path.as_posix(), branch
     path = found[0]
     own_worktree(path, top)
-    other = run_of(locks().get(os.path.realpath(path)), pr) if path == sibling else None
+    reason = locks().get(os.path.realpath(path))
+    other = run_of(reason, pr)
+    if reason is not None and not other:
+        raise Unusable(f'{path} is locked by something else ({reason or "no reason given"}), so this run cannot hold it: stop '
+                       'and report it for the human, never unlock it yourself. Theirs to run once its owner no longer needs that lock: '
+                       f'git worktree unlock {path}')
     if other and other != token:
         raise Unusable(f'{path} is locked by pr-review run {other} of PR {pr}: once you know that run ended, release it with '
                        f'prepare.py --release --pr {pr} --token {other}, then prepare again')
@@ -525,16 +532,12 @@ def worktree(top, pr, head, token):
     return path.as_posix(), branch
 
 
-def hold(top, pr, wt, token):
-    """Lock the sibling tree for this run, which worktree-remove's cleanup then keeps; a nested tree needs none:
-    worktree-remove refuses a checkout holding one."""
-    if Path(wt) != places(top, pr)[1]:
-        return {'state': 'none', 'token': None}
-    reason = locks().get(os.path.realpath(wt))
-    if reason is None:
-        git('worktree', 'lock', '--reason', f'pr-review {pr} running {token}', wt)
-        return {'state': 'taken', 'token': token}
-    return {'state': 'held', 'token': token} if run_of(reason, pr) == token else {'state': 'foreign', 'token': None}
+def hold(pr, wt, token):
+    """Lock the tree for this run, so another run of the PR is refused and worktree-remove's cleanup keeps a sibling."""
+    if run_of(locks().get(os.path.realpath(wt)), pr) == token:
+        return {'state': 'held', 'token': token}
+    git('worktree', 'lock', '--reason', f'pr-review {pr} running {token}', wt)  # refuses a tree locked since worktree()
+    return {'state': 'taken', 'token': token}
 
 
 def ancestor(a, b):
@@ -632,8 +635,8 @@ def prepare(a):
         ci, checks = ci_summary(repo, a.pr, head)
         facts = facts_path(repo, a.pr, head)
         facts.parent.mkdir(parents=True, exist_ok=True)
-        pins = {'head': head, 'mergeBase': merge_base, 'scopeBase': scope_base, 'mode': mode, 'groups': groups,
-                'recheckFrom': a.recheck_from, 'priorHead': prior}
+        pins = {'head': head, 'base': base, 'baseBranch': info['baseRefName'], 'mergeBase': merge_base, 'scopeBase': scope_base,
+                'mode': mode, 'groups': groups, 'recheckFrom': a.recheck_from, 'priorHead': prior}
         facts.write_text(json.dumps({**pins, 'changed': pr_paths, 'scope': scope, 'conflicts': conflicts, 'checks': checks,
                                      'repair': repair, 'review': review}, indent=1) + '\n', encoding='utf-8')
         # The selector reads one path a line: a path that line splitting breaks cannot go in the file.
@@ -643,7 +646,7 @@ def prepare(a):
             # Bytes: text mode would end each line with CRLF on Windows.
             changed_file.write_bytes(listing.encode('utf-8'))
         # Last, so a prepare that fails leaves no lock behind.
-        lock = hold(top, a.pr, wt, token)
+        lock = hold(a.pr, wt, token)
     head_repo = f"{(info.get('headRepositoryOwner') or {}).get('login')}/{(info.get('headRepository') or {}).get('name')}"
     return {
         'repo': repo, 'pr': a.pr, 'url': info['url'], 'title': info['title'],
@@ -694,8 +697,11 @@ def release(a):
         if runs and not ours:
             raise Unusable(f"no tree carries run {a.token}'s lock and another pr-review run of PR {a.pr} holds "
                            f"{', '.join(runs)}: nothing released")
+        # locks() resolves paths, so a symlinked .worktrees hides the literal parent: match any worktree's nested place.
+        nested = {os.path.realpath(places(w['worktree'], a.pr)[0]) for w in worktrees()} if ours else set()
         for p in ours:
-            if not Path(p).name.endswith(f'--pr-review-{a.pr}'):
+            if not (Path(p).name.endswith(f'--pr-review-{a.pr}') or Path(p).parts[-2:] == ('.worktrees', f'pr-review-{a.pr}')
+                    or p in nested):
                 raise Unusable(f"{p} carries run {a.token}'s lock but is not a pr-review-{a.pr} tree: unlock it by hand")
         for p in ours:
             git('worktree', 'unlock', p)
