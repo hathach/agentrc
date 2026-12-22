@@ -38,7 +38,8 @@ class Path_(unittest.TestCase):
             self.assertEqual(turn.record_path('Hathach/agentrc'), Path('/state/agentrc/pr-babysit/coderabbit/hathach.json'))
             self.assertEqual(turn.record_path('hathach/tinyusb'), turn.record_path('hathach/agentrc'))
             self.assertNotEqual(turn.record_path('adafruit/tinyusb'), turn.record_path('hathach/tinyusb'))
-        with mock.patch.dict(os.environ, {'HOME': '/home/u'}):
+        # Path.home() reads USERPROFILE on Windows, HOME elsewhere
+        with mock.patch.dict(os.environ, {'HOME': '/home/u', 'USERPROFILE': '/home/u'}):
             os.environ.pop('XDG_STATE_HOME', None)
             self.assertEqual(turn.record_path('o/r'), Path('/home/u/.local/state/agentrc/pr-babysit/coderabbit/o.json'))
 
