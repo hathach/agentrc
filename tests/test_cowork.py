@@ -396,7 +396,7 @@ class CoworkTest(unittest.TestCase):
         self.assertEqual((code, out.strip()), (0, 'codex/review: no session'))
 
     def test_the_relays_marker_holds_send_and_reset_to_read_only_lanes_whatever_the_flags(self):
-        # The coworker agent's hook exports it: a relay that leaves out --read-only, or follows a prompt
+        # The coworker agent's hook requires it exported: a relay that leaves out --read-only, or follows a prompt
         # naming a writable lane, still reaches only read-only lanes.
         self.commit('a.txt', 'a')
         self.send('--task', 'a')

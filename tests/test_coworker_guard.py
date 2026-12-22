@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,48 +32,64 @@ def hook(payload):
 
 
 class HookTest(unittest.TestCase):
-    """The hook as Claude Code runs it: exit 2 denies with the reason on stderr; exit 0 with updatedInput rewrites."""
+    """The hook as Claude Code runs it: exit 0 with no output leaves the call as it is; exit 2 denies with the reason
+    on stderr."""
 
-    def test_every_command_runs_with_the_marker_exported_and_its_other_fields_kept(self):
-        command = "python3 ~/.claude/skills/cowork/scripts/cowork.py kill codex-main-1"
-        done = hook({'tool_name': 'Bash', 'agent_type': 'coworker',
-                     'tool_input': {'command': command, 'timeout': 600000, 'run_in_background': True}})
-        self.assertEqual((done.returncode, done.stderr), (0, ''))
-        out = json.loads(done.stdout)['hookSpecificOutput']
-        self.assertEqual(out['hookEventName'], 'PreToolUse')
-        self.assertEqual(out['updatedInput'], {'command': f'{guard.PREFIX}\n{command}', 'timeout': 600000,
-                                               'run_in_background': True})
+    def test_a_command_that_begins_with_the_marker_line_passes_unchanged(self):
+        for rest in ('python3 ~/.claude/skills/cowork/scripts/cowork.py kill codex-main-1',
+                     'D="COWORK_TASK_$(openssl rand -hex 8)"; echo $D',
+                     "python3 cowork.py send --lane review --read-only --task - <<'END'\ntask\nEND"):
+            with self.subTest(rest):
+                done = hook({'tool_name': 'Bash', 'agent_type': 'coworker',
+                             'tool_input': {'command': f'{guard.PREFIX}\n{rest}', 'timeout': 600000,
+                                            'run_in_background': True}})
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, '', ''))
 
-    def rewritten_run(self, command):
-        """The command as the hook rewrites it, run through bash outside any marker; its completed process."""
+    def test_a_command_without_the_marker_first_line_is_refused_with_the_line_to_add(self):
+        send = 'python3 cowork.py send --lane review --read-only --task -'
+        for command in (send, f' {guard.PREFIX}\n{send}', f'{guard.PREFIX}; {send}', guard.PREFIX,
+                        f'export {guard.MARKER}=0; readonly {guard.MARKER}\n{send}',
+                        f'export {guard.MARKER}=1\n{send}', f'cd /tmp\n{guard.PREFIX}\n{send}',
+                        f"{send} <<'END'\n{guard.PREFIX}\ntask\nEND"):
+            with self.subTest(command):
+                done = hook({'tool_name': 'Bash', 'tool_input': {'command': command}})
+                self.assertEqual((done.returncode, done.stdout), (2, ''))
+                self.assertEqual(done.stderr, f'coworker guard: {guard.MISSING}: issue the call once more with this '
+                                              f'first line\n{guard.PREFIX}\n')
+
+    def accepted_run(self, rest):
+        """The command with the marker line first, once the hook passed it, run through bash outside any marker; its
+        completed process."""
+        command = f'{guard.PREFIX}\n{rest}'
         done = hook({'tool_name': 'Bash', 'tool_input': {'command': command}})
-        self.assertEqual((done.returncode, done.stderr), (0, ''))
-        rewritten = json.loads(done.stdout)['hookSpecificOutput']['updatedInput']['command']
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, '', ''))
         env = {k: v for k, v in os.environ.items() if not k.startswith('COWORK_')}
-        return subprocess.run(['bash', '-c', rewritten], capture_output=True, text=True, env=env)
+        return subprocess.run(['bash', '-c', command], capture_output=True, text=True, env=env)
 
     @unittest.skipIf(os.name == 'nt' or shutil.which('bash') is None, 'needs a POSIX bash')
     def test_a_heredoc_task_naming_the_marker_reaches_the_script_with_it_set(self):
         script = 'import os, sys; print(repr(os.environ.get(sys.argv[1])), sys.stdin.read(), end="")'
         task = f'Review {guard.MARKER} handling in cowork.py.\n'
-        ran = self.rewritten_run(f"{sys.executable} -c '{script}' {guard.MARKER} <<'END'\n{task}END")
+        ran = self.accepted_run(f"{sys.executable} -c '{script}' {guard.MARKER} <<'END'\n{task}END")
         self.assertEqual(ran.stdout, f"'1' {task}", ran.stderr)
 
     @unittest.skipIf(os.name == 'nt' or shutil.which('bash') is None, 'needs a POSIX bash')
-    def test_an_unset_or_assignment_after_the_prefix_leaves_the_marker_set(self):
+    def test_an_unset_or_assignment_after_the_marker_line_leaves_the_marker_set(self):
         show = f"{sys.executable} -c 'import os, sys; print(os.environ.get(sys.argv[1]))' {guard.MARKER}"
         for command in (f'unset {guard.MARKER}; {show}', f'{guard.MARKER}= {show}', f'{guard.MARKER}=0; {show}'):
             with self.subTest(command):
-                ran = self.rewritten_run(command)
+                ran = self.accepted_run(command)
                 self.assertIn('readonly variable', ran.stderr)
                 self.assertIn(ran.stdout, ('1\n', ''), 'the marker kept, or the command not run')
 
-    def test_garbage_or_a_missing_command_denies(self):
-        for payload in ('not json', {'tool_name': 'Bash', 'tool_input': {}}):
+    def test_garbage_or_a_command_that_is_not_text_denies(self):
+        for payload in ('not json', {'tool_name': 'Bash', 'tool_input': {}},
+                        {'tool_name': 'Bash', 'tool_input': {'command': [guard.PREFIX, 'ls']}}):
             with self.subTest(payload):
                 done = hook(payload)
-                self.assertEqual(done.returncode, 2)
+                self.assertEqual((done.returncode, done.stdout), (2, ''))
                 self.assertIn('so the call is denied', done.stderr)
+                self.assertNotIn(guard.MISSING, done.stderr, 'the relay retries on that phrase only')
 
 
 class DeclarationTest(unittest.TestCase):
@@ -87,8 +104,16 @@ class DeclarationTest(unittest.TestCase):
         self.assertEqual(entry['command'], f'python3 "${{AGENTRC_DIR:-$HOME/.claude}}/skills/cowork/scripts/{SCRIPT.name}"')
         self.assertEqual(entry['onFailure'], 'block')
 
-    def test_the_hook_exports_the_marker_cowork_reads(self):
+    def test_the_hook_requires_the_marker_cowork_reads(self):
         self.assertEqual(guard.MARKER, cowork.READ_ONLY)
+
+    def test_the_agent_file_gives_the_line_and_the_phrase_the_hook_uses(self):
+        text = (REPO / 'agents' / 'coworker.md').read_text(encoding='utf-8')
+        blocks = re.findall(r'```bash\n(.*?)```', text, re.S)
+        self.assertEqual(len(blocks), 2, 'the marker line alone, and the send template')
+        for block in blocks:
+            self.assertTrue(block.startswith(f'{guard.PREFIX}\n'), block)
+        self.assertIn(f'`{guard.MISSING}`', text)
 
     def test_script_is_executable(self):
         self.assertTrue(os.access(SCRIPT, os.X_OK))
