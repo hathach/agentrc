@@ -27,8 +27,7 @@ with open(os.environ['HC_STUB'], encoding='utf-8') as f:
     st = json.load(f)
 argv = sys.argv[1:]
 with open(st['log'], 'a', encoding='utf-8') as f:
-    f.write(json.dumps({'argv': argv, 'id': os.environ.get('HC_TERMINAL_ID'),
-                        'socket': os.environ.get('HC_TERMINAL_SOCKET')}) + '\n')
+    f.write(json.dumps({'argv': argv}) + '\n')
 time.sleep(st.get('sleep', 0))
 for key, stream in (('out', sys.stdout), ('err', sys.stderr)):
     if key in st:
@@ -79,22 +78,12 @@ class RunTest(StubbedHc):
                 self.assertTrue(msg)
                 with self.assertRaises(hc.Error):
                     hc.get('t7', timeout=5)
-                with self.assertRaises(hc.Error):
-                    hc.call('ls', '--json', timeout=5)
-                self.assertEqual(hc.send('t7', 'x', timeout=5)[0], hc.UNCERTAIN)
 
     def test_a_deadline_and_a_missing_hc_are_failures_with_their_own_kind(self):
         self.answer(sleep=10)
         self.assertEqual(hc.run('ls', timeout=0.5)[::2], (None, 'timeout'))
         with mock.patch.dict('os.environ', {'PATH': str(self.dir)}):
             self.assertEqual(hc.run('ls', timeout=5)[::2], (None, 'spawn_failed'))
-
-    def test_call_refuses_anything_but_a_json_object(self):
-        for scenario in ({'out': 'not json'}, {'out': [1]}, {'rc': 1, 'err': err('io', 'down')}, {}):
-            with self.subTest(scenario):
-                self.answer(**scenario)
-                with self.assertRaises(hc.Error):
-                    hc.call('ls', '--json', timeout=5)
 
 
 class GetTest(StubbedHc):
@@ -108,56 +97,6 @@ class GetTest(StubbedHc):
                 self.answer(**scenario)
                 with self.assertRaises(hc.Error):
                     hc.get('t7', timeout=5)
-
-    def test_terminals_needs_a_list(self):
-        self.answer(out={'terminals': [{'address': 't7'}]})
-        self.assertEqual(hc.terminals(timeout=5), [{'address': 't7'}])
-        for out in ({}, {'terminals': {}}, {'terminals': ['t7']}):
-            with self.subTest(out):
-                self.answer(out=out)
-                with self.assertRaises(hc.Error):
-                    hc.terminals(timeout=5)
-
-
-class SendTest(StubbedHc):
-    def test_outcomes(self):
-        for scenario, outcome in (
-                ({'out': {'started': True, 'status': 'idle', 'turn': 3}}, hc.SENT),
-                ({'out': {'started': None}}, hc.UNCERTAIN),          # a program that reports no status
-                ({'out': {'started': False}}, hc.UNCERTAIN),
-                ({'out': 'garbled'}, hc.UNCERTAIN),
-                ({'rc': 10, 'err': err('status_mismatch')}, hc.NOT_TYPED_OUTCOME),
-                ({'rc': 9, 'err': err('blocked')}, hc.NOT_TYPED_OUTCOME),
-                ({'rc': 3, 'err': err('not_found')}, hc.NOT_TYPED_OUTCOME),
-                ({'rc': 11, 'err': err('finished')}, hc.NOT_TYPED_OUTCOME),
-                ({'rc': 1, 'err': err('unavailable')}, hc.UNCERTAIN),
-                ({'rc': 1}, hc.UNCERTAIN),
-                ({'sleep': 10}, hc.UNCERTAIN)):
-            with self.subTest(scenario):
-                self.answer(**scenario)
-                self.assertEqual(hc.send('t7', 'text', timeout=0.5 if 'sleep' in scenario else 5)[0], outcome)
-
-    def test_caller_is_passed_as_hc_terminal_id_and_the_rest_of_the_environment_kept(self):
-        """hc tags what it pastes into an agent by the sender's HC_TERMINAL_ID; a shell that dropped it sends
-        untagged, as a person would."""
-        self.answer(out={'started': True})
-        with mock.patch.dict('os.environ', {'HC_TERMINAL_SOCKET': '/run/s.sock'}):
-            os.environ.pop('HC_TERMINAL_ID', None)
-            hc.send('t7', 'x', timeout=5, caller='t5')
-            hc.send('t7', 'x', timeout=5)
-            os.environ['HC_TERMINAL_ID'] = 't9'
-            hc.send('t7', 'x', timeout=5, caller='t5')
-        self.assertEqual([(c['id'], c['socket']) for c in self.calls()],
-                         [('t5', '/run/s.sock'), (None, '/run/s.sock'), ('t5', '/run/s.sock')])
-
-    def test_options_precede_the_terminal_and_text(self):
-        self.answer(out={'started': True})
-        hc.send('t7', '--if idle', timeout=5, only_if='working')
-        self.assertEqual(self.argv()[-1], ['send', '--json', '--if', 'working', '--', 't7', '--if idle'])
-
-    def test_hc_that_cannot_start_typed_nothing(self):
-        with mock.patch.dict('os.environ', {'PATH': str(self.dir)}):
-            self.assertEqual(hc.send('t7', 'x', timeout=5)[0], hc.NOT_TYPED_OUTCOME)
 
 
 class LaunchTest(StubbedHc):
@@ -184,16 +123,6 @@ class LaunchTest(StubbedHc):
             self.assertEqual(hc.launch('--bg', timeout=5)[0], hc.NOT_STARTED_OUTCOME)
 
 
-class ReadTest(StubbedHc):
-    def test_returns_the_text_as_is(self):
-        self.answer(out='❯ \x1b[2mnot json\n')
-        self.assertEqual(hc.read('t7', timeout=5, lines=50), '❯ \x1b[2mnot json\n')
-        self.assertEqual(self.argv()[-1], ['read', '--lines', '50', '--', 't7'])
-        self.answer(rc=3, err=err('not_found'))
-        with self.assertRaises(hc.Error):
-            hc.read('t7', timeout=5)
-
-
 class ProgramTest(StubbedHc):
     @unittest.skipUnless(os.name == 'nt', 'CreateProcess tries the working directory before PATH')
     def test_an_hc_in_the_working_directory_is_never_run(self):
@@ -207,8 +136,6 @@ class ProgramTest(StubbedHc):
         with mock.patch.dict('os.environ', {'PATH': os.pathsep.join(['', '.', str(empty)])}):
             os.environ.pop('NoDefaultCurrentDirectoryInExePath', None)
             self.assertEqual(hc.run('ls', timeout=5)[::2], (None, 'spawn_failed'))
-            with self.assertRaisesRegex(hc.Error, 'did not start'):
-                hc.read('t7', timeout=5)
         self.assertFalse(self.log.exists(), 'the checkout-local hc ran')
 
     def test_hc_on_path_is_run_by_its_path_on_windows_and_by_name_elsewhere(self):
@@ -221,8 +148,6 @@ class ProgramTest(StubbedHc):
         with mock.patch.object(hc, 'program', return_value=None), \
              mock.patch.object(hc.subprocess, 'run', side_effect=AssertionError('a bare name was launched')):
             self.assertEqual(hc.run('ls', timeout=5)[::2], (None, 'spawn_failed'))
-            with self.assertRaisesRegex(hc.Error, 'hc read did not start'):
-                hc.read('t7', timeout=5)
 
 
 class ProcessTest(unittest.TestCase):

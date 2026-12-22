@@ -3,9 +3,9 @@ process helpers worktree-remove uses. Judgment stays with the caller: these only
 processes.
 
 Every call takes an explicit deadline in seconds. hc prints its result as JSON on stdout and `{error: {kind,
-message}}` on stderr; options go before `--`, so a terminal name or a text never reads as one. A malformed answer,
+message}}` on stderr; options go before `--`, so a terminal name never reads as one. A malformed answer,
 a timeout or an unknown failure stays a failure (Error), never an empty result; only `get` turns exit 3 with kind
-not_found into None. `read` returns hc's plain text as is.
+not_found into None.
 
 A script reaches it through its resolved path: `sys.path.insert(0, str(Path(__file__).resolve().parents[N] /
 'lib'))`, then `import hc`."""
@@ -17,13 +17,9 @@ import sys
 import windows
 
 NOT_FOUND = 3   # hc's exit code for an unknown terminal
-# hc send error kinds raised before anything is typed, and a failure to start hc at all. Anything else, a timeout
-# and a success that does not say the program started working, may have typed: uncertain.
-NOT_TYPED = ('blocked', 'status_mismatch', 'not_found', 'finished', 'spawn_failed')
-SENT, NOT_TYPED_OUTCOME, UNCERTAIN = 'sent', 'not-typed', 'uncertain'
 # hc run refusals that start nothing; any other failure, a timeout included, may have started a terminal
 NOT_STARTED = ('name_taken', 'invalid_params', 'spawn_failed', 'not_found', 'invalid_template')
-STARTED, NOT_STARTED_OUTCOME = 'started', 'not-started'
+STARTED, NOT_STARTED_OUTCOME, UNCERTAIN = 'started', 'not-started', 'uncertain'
 
 
 class Error(Exception):
@@ -40,17 +36,15 @@ def program():
     return windows.on_path('hc', ('.exe',)) if os.name == 'nt' else 'hc'
 
 
-def run(*args, timeout, caller=None):
+def run(*args, timeout):
     """(exit status, parsed stdout or None, error kind or None, message) of `hc args`; exit None with kind 'timeout'
-    past the deadline, or 'spawn_failed' when hc did not start (not on PATH, an argument past the OS limit). caller,
-    the sender's terminal address, is passed as HC_TERMINAL_ID (the rest of the environment as is)."""
-    env = {**os.environ, 'HC_TERMINAL_ID': caller} if caller else None
+    past the deadline, or 'spawn_failed' when hc did not start (not on PATH, an argument past the OS limit)."""
     exe = program()
     if exe is None:
         return None, None, 'spawn_failed', f'hc {args[0]} did not start: no hc.exe on PATH'
     try:
         out = subprocess.run([exe, *args], capture_output=True, text=True, encoding='utf-8', errors='replace',
-                             timeout=timeout, env=env)
+                             timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, None, 'timeout', f'hc {args[0]} gave no answer within {timeout} s'
     except OSError as e:
@@ -70,14 +64,6 @@ def run(*args, timeout, caller=None):
     return out.returncode, body, kind if isinstance(kind, str) else None, msg or f'exit {out.returncode}'
 
 
-def call(*args, timeout):
-    """hc's JSON object for `hc args` (pass --json yourself); Error on anything else."""
-    rc, body, kind, msg = run(*args, timeout=timeout)
-    if rc != 0 or not isinstance(body, dict):
-        raise Error(f'hc {" ".join(args[:1])} failed: {msg if rc != 0 else "no JSON object in its answer"}')
-    return body
-
-
 def get(address, *, timeout):
     """`hc get` of one terminal, None only when hc knows none by that address (exit 3, kind not_found)."""
     rc, body, kind, msg = run('get', '--json', '--', address, timeout=timeout)
@@ -86,44 +72,6 @@ def get(address, *, timeout):
     if rc != 0 or not isinstance(body, dict):
         raise Error(f'hc get {address} failed: {msg if rc != 0 else "no JSON object in its answer"}')
     return body
-
-
-def terminals(*, timeout):
-    """The records of `hc ls`: live terminals, local and remote."""
-    found = call('ls', '--json', timeout=timeout).get('terminals')
-    if not isinstance(found, list) or not all(isinstance(t, dict) for t in found):
-        raise Error('hc ls answered without a terminal list')
-    return found
-
-
-def read(address, *, timeout, lines=None):
-    """`hc read`: the terminal's screen and history as plain text, unaltered."""
-    exe = program()
-    if exe is None:
-        raise Error('hc read did not start: no hc.exe on PATH')
-    try:
-        out = subprocess.run([exe, 'read', *(['--lines', str(lines)] if lines else []), '--', address],
-                             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise Error(f'hc read {address} gave no answer within {timeout} s') from None
-    except OSError as e:
-        raise Error(f'hc read did not start: {e}') from None
-    if out.returncode != 0:
-        raise Error(f'hc read {address} failed: {(out.stderr or out.stdout).strip()}')
-    return out.stdout
-
-
-def send(address, text, *, timeout, only_if=None, caller=None):
-    """Paste text into address and press Enter: (SENT | NOT_TYPED_OUTCOME | UNCERTAIN, detail); only_if ('idle' or
-    'working') is hc's --if. SENT needs exit 0 and a JSON object with `started: true`. caller is run's: into an agent
-    hc wraps the text as <hc from="<caller> ...">, untagged without one, which reads as a person's input."""
-    rc, body, kind, msg = run('send', '--json', *(['--if', only_if] if only_if else []), '--', address, text,
-                              timeout=timeout, caller=caller)
-    if rc == 0:
-        if isinstance(body, dict) and body.get('started') is True:
-            return SENT, body
-        return UNCERTAIN, f'hc send answered {body!r}, not started: true'
-    return (NOT_TYPED_OUTCOME if kind in NOT_TYPED else UNCERTAIN), f'{kind or "unknown"}: {msg}'
 
 
 def launch(*args, timeout):
