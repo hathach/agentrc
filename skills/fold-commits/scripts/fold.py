@@ -94,8 +94,9 @@ def git(*argv, cwd=None, input=None, strict=False):
 
 
 def metadata(fmt, sha, cwd=None):
-    """A commit's author or message as UTF-8, whatever i18n.logOutputEncoding asks git to re-encode it to."""
-    return git('show', '-s', '--encoding=UTF-8', f'--format={fmt}', sha, cwd=cwd, strict=True)
+    """A commit's author or message as UTF-8, whatever i18n.logOutputEncoding asks git to re-encode it to, without the
+    signature check log.showSignature prints before it."""
+    return git('show', '-s', '--no-show-signature', '--encoding=UTF-8', f'--format={fmt}', sha, cwd=cwd, strict=True)
 
 
 def said(done):
@@ -388,8 +389,8 @@ def fold(path):
         if len(authors) > 1:
             raise Refused(f"group {n} mixes authors: {', '.join(authors)}")
         # format: puts no newline after the message, which commit.cleanup=verbatim would keep
-        messages.append(checked(g.get('message') or metadata('format:%B', g['commits'][0]), n))
-    if named == list(by) and all(len(g['commits']) == 1 and not g.get('message') for g in groups):
+        messages.append(checked(g['message'] if 'message' in g else metadata('format:%B', g['commits'][0]), n))
+    if named == list(by) and all(len(g['commits']) == 1 and 'message' not in g for g in groups):
         return {'outcome': 'nothing', 'branch': found['branch'], 'onto': found['onto'], 'old': head, 'new': head}
     old_tree = git('rev-parse', f'{head}^{{tree}}').strip()
     ref, backup = f"refs/heads/{found['branch']}", f"refs/fold/{found['branch']}"

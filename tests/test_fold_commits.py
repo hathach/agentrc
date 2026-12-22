@@ -556,6 +556,13 @@ class FoldTest(unittest.TestCase):
         return subprocess.run(['git', 'cat-file', 'commit', rev], cwd=self.repo, env=ENV, check=True,
                               capture_output=True).stdout
 
+    def reset_to_raw(self, raw):
+        """The branch moved to the commit these bytes make, its tree the current one."""
+        sha = subprocess.run(['git', 'hash-object', '-t', 'commit', '-w', '--stdin'], cwd=self.repo, env=ENV,
+                             input=raw, check=True, capture_output=True).stdout.decode().strip()
+        self.git('reset', '-q', '--soft', sha)
+        return sha
+
     def test_metadata_keeps_its_bytes_whatever_the_encoding_settings(self):
         who = {**ENV, 'GIT_AUTHOR_NAME': 'Jörg Ñandú'}
         commits = [self.commit('msc: läs den', env=who, b='1\n'), self.commit('fix ü', env=who, b='1\n2\n')]
@@ -573,6 +580,24 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(author, ['author Jörg Ñandú <t@t'.encode()])
         self.assertEqual(new[1], old[1])
         self.assertNotIn(b'\nencoding ', new[0])
+
+    def test_metadata_leaves_out_the_signature_check_git_is_configured_to_show(self):
+        gpg = tmpdir(self) / 'gpg'
+        gpg.write_text('#!/bin/sh\necho "gpg: Good signature" >&2\n', newline='\n')
+        gpg.chmod(0o755)
+        self.git('config', 'gpg.program', gpg.as_posix())
+        self.git('config', 'log.showSignature', 'true')
+        made = self.commit('msc: add the reader', b='1\n')
+        signature = b'\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n stub\n -----END PGP SIGNATURE-----\n\n'
+        signed = self.reset_to_raw(self.raw_commit(made).replace(b'\n\n', signature, 1))
+        self.assertIn('gpg: Good signature', self.git('show', '-s', '--format=%s', signed), 'the config takes effect')
+        commits = [signed, self.commit('fix the reader', b='1\n2\n')]
+        code, out = self.plan()
+        self.assertEqual([(c['author'], c['subject']) for c in out['commits']],
+                         [('t <t@t>', 'msc: add the reader'), ('t <t@t>', 'fix the reader')])
+        code, out = self.apply(commits)
+        self.assertEqual((code, out['outcome']), (0, 'folded'), out)
+        self.assertEqual(self.message_bytes('HEAD'), b'msc: add the reader\n')
 
     def make_branch(self, name, start):
         """A branch whose name is these bytes, where the platform can hold it."""
@@ -614,10 +639,7 @@ class FoldTest(unittest.TestCase):
     def test_metadata_that_is_not_utf8_refuses(self):
         made = self.commit('to be redone', b='1\n')
         # ISO-8859-1 in a commit that names no encoding: hash-object, as `git commit` would convert it to UTF-8
-        raw = self.raw_commit(made).replace(b'to be redone', b'l\xe4s den')
-        bad = subprocess.run(['git', 'hash-object', '-t', 'commit', '-w', '--stdin'], cwd=self.repo, env=ENV,
-                             input=raw, check=True, capture_output=True).stdout.decode().strip()
-        self.git('reset', '-q', '--soft', bad)
+        bad = self.reset_to_raw(self.raw_commit(made).replace(b'to be redone', b'l\xe4s den'))
         commits = [bad, self.commit('fix', b='1\n2\n')]
         self.refused(self.plan(), 'not UTF-8')
         self.refused(self.apply(commits), 'not UTF-8')
@@ -643,6 +665,7 @@ class FoldTest(unittest.TestCase):
                 (('group 1: "fixup! x" is an autosquash subject',),
                  self.apply({'commits': commits, 'message': 'fixup! x'})),
                 (('group 1: its message has no subject',), self.apply({'commits': commits, 'message': '\nbody'})),
+                (('group 1: its message has no subject',), self.apply({'commits': commits, 'message': ''})),
                 (('group 2: its message credits an agent or links a session',),
                  self.apply([reader, fix_reader],
                             {'commits': [parser, fix_parser],
