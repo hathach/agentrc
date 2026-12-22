@@ -9159,6 +9159,13 @@ test('the reviews lane stops coderabbit-rate-limited too, and another reviewer s
     crQueue: () => turn('notDue', 82), reviews: quiet([limitedCr(at(20))]),
   })
   assert.deepEqual([lane.result.reason, lane.result.nextAt, lane.napMs], ['coderabbit-rate-limited', atSeconds(82), []])
+  // A repair pushed in the cycle: the wait that ran out was the old head's, and the launch yields on the new one.
+  const pushed = await run({
+    args: { coderabbitTrigger: true, autoPush: true, coderabbitWaitHours: 1, lane: 'reviews', yieldAfterCycle: true, maxCycles: 3 }, napClock: true,
+    crQueue: () => turn('notDue', 82), reviews: { findings: [finding()], replies: [], bots: [limitedCr(at(20))] },
+  })
+  assert.ok(pushed.labels.includes('push#1-review'), pushed.labels.join(' '))
+  assert.deepEqual([pushed.result.reason, pushed.result.state.expectedHead], ['yielded', shaFor(1)])
   let n = 0
   const both = await run({
     args: { coderabbitTrigger: true, coderabbitWaitHours: 1, maxCycles: 5, reviewers: ['coderabbit', 'greptile'], autoRun: ['coderabbit', 'greptile'] }, napClock: true,

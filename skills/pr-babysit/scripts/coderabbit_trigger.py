@@ -340,7 +340,7 @@ def post(pr, body):
     try:
         posted = json.loads(out)
         back = gh_json('api', f"repos/{{owner}}/{{repo}}/issues/comments/{posted['id']}")
-    except (ValueError, KeyError, TypeError, Unusable) as e:
+    except (ValueError, KeyError, TypeError, Unusable, OSError) as e:
         raise Failed(f'the posted request does not read back ({e})')
     if (back.get('body') or '').strip() != body:
         raise Failed(f"comment {posted['id']} reads back as another body")

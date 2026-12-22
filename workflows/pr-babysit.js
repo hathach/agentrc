@@ -2672,7 +2672,8 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
 }
 // The stop of a launch left waiting only on a CodeRabbit whose next turn is past its wait (#664): reported, never passed.
 const waitSpentStop = (cycle, pending) => {
-  if (!pending.length || !pending.every(b => b.waitSpent)) return null
+  // A head pushed this cycle has no reading yet: the wait that ran out was the one before it.
+  if (reviewClock.sha !== expectedHead || !pending.length || !pending.every(b => b.waitSpent)) return null
   const cr = pending[0]
   log(`cycle ${cycle}: CodeRabbit rate-limited since ${reviewClock.limitSeen} and its next turn, ${cr.waitSpent}, is past the ${coderabbitWaitHours}h wait — stopping`)
   return stop(cycle, 'coderabbit-rate-limited', { head: expectedHead, waitHours: coderabbitWaitHours, limitedSince: reviewClock.limitSeen,

@@ -564,6 +564,19 @@ class Turns(unittest.TestCase):
         self.assertIn('comment 99 is posted, the turn record not written', out['detail'])
         self.assertEqual(self.asked()['commentId'], None, 'the claim made before the POST stands')
 
+    def test_a_read_back_the_system_refuses_is_a_post_that_may_have_landed(self):
+        rig = RequestRig(observed='2026-10-13T10:56:30Z', turns=self.turns)
+        real = trigger.gh_json
+
+        def read_back_refused(*argv):
+            if '/issues/comments/' in argv[-1]:
+                raise OSError(24, 'Too many open files')
+            return real(*argv)
+        with mock.patch.object(trigger, 'gh_json', read_back_refused):
+            out = requested(rig)[1]
+        self.assertEqual((out['outcome'], out['phase'], len(rig.posts)), ('failed', 'post', 1))
+        self.assertIsNone(self.asked()['commentId'])
+
     def test_a_post_that_may_have_landed_keeps_its_claim_a_grace_longer(self):
         for what, rig in (('post failed', {'post_code': 1}), ('timed out', {'post_code': 124}), ('read back differs', {'readback': 'else'})):
             with self.subTest(what):
