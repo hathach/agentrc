@@ -163,12 +163,12 @@ NOW = '2026-10-13T11:00:00Z'
 class RequestRig:
     """A fake `gh api` for --request: the PR, harvest.observe's reading, the PR's comments, and each POST of BODY with its
     read-back (BODY unless READBACK). TURNS is the state home holding the owner's turn record, a new empty one for each
-    run unless given."""
+    run unless given; SENT the time the request is sent, OBSERVED unless given."""
 
     def __init__(self, cr=LIMITED, observed=NOW, comments=(), state='open', head=HEAD, readback=None, post_code=0, later=None,
-                 event_at='2026-10-13T09:00:00Z', body=trigger.REQUEST, turns=None, pr=7, posted_at='2026-10-13T11:00:01Z'):
+                 event_at='2026-10-13T09:00:00Z', body=trigger.REQUEST, turns=None, pr=7, posted_at='2026-10-13T11:00:01Z', sent=None):
         self.cr, self.observed, self.comments, self.state, self.head, self.event_at = dict(cr), observed, list(comments), state, head, event_at
-        self.turns, self.pr, self.posted_at = turns, pr, posted_at
+        self.turns, self.pr, self.posted_at, self.sent = turns, pr, posted_at, sent
         self.later, self.pulls = later, 0  # later: the PR's (state, head) on the read just before posting
         self.body, self.readback, self.post_code, self.posts = body, body if readback is None else readback, post_code, []
 
@@ -200,6 +200,7 @@ def requested(rig, *extra):
     """(exit status, the line) of --request on RIG's PR."""
     out = io.StringIO()
     with tempfile.TemporaryDirectory() as fresh, mock.patch.dict(os.environ, {'XDG_STATE_HOME': rig.turns or fresh}), \
+            mock.patch.object(trigger, 'clock', lambda: harvest.stamp(rig.sent or rig.observed)), \
             mock.patch.object(trigger, 'attempt', rig.attempt), mock.patch.object(harvest, 'run', rig.run), \
             mock.patch.object(trigger, 'observe', rig.observe), redirect_stdout(out):
         code = trigger.report(trigger.collect, ['--pr', str(rig.pr), '--head', HEAD, '--repo', 'o/r', '--request', *extra], seal=True)
@@ -521,6 +522,47 @@ class Turns(unittest.TestCase):
         # A rerun finds the same comment and moves no claim back.
         self.at('10:59:00', pr=7, comments=[typed])
         self.assertEqual(self.asked()['at'], '2026-10-13T10:57:00Z')
+
+    def test_the_newest_of_several_standing_requests_dates_the_claim(self):
+        typed = [{'id': 50 + n, 'body': trigger.REQUEST, 'created_at': f'2026-10-13T{clock}Z'} for n, clock in enumerate(('10:57:00', '11:50:00'))]
+        out, _ = self.at('11:51:00', comments=typed)
+        self.assertEqual((out['outcome'], out['commentId'], out['again']), ('already', 50, '2026-10-13T12:51:00Z'))
+        self.assertEqual(self.asked(), {'at': '2026-10-13T11:50:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': 51})
+
+    def test_a_claim_is_dated_when_the_request_is_sent_not_when_the_head_was_observed(self):
+        out, _ = self.at('10:56:30', sent='2026-10-13T11:20:00Z', post_code=1)
+        self.assertEqual((out['outcome'], out['phase']), ('failed', 'post'))
+        self.assertEqual(self.asked()['at'], '2026-10-13T11:20:00Z')
+        self.assertEqual(self.at('12:25:59', pr=8)[0]['again'], '2026-10-13T12:31:00Z', 'an hour, the margin and two graces on')
+
+    def test_a_post_the_budget_never_let_start_posted_nothing_and_spends_no_window(self):
+        self.at('10:10:00', pr=7)
+        rig = RequestRig(observed='2026-10-13T10:56:30Z', turns=self.turns)
+        rig.attempt = lambda *argv, input=None: trigger.NOT_STARTED
+        out = requested(rig)[1]
+        self.assertEqual((out['outcome'], out['phase']), ('failed', 'read'))
+        self.assertIsNone(self.asked())
+        self.assertEqual(json.loads(self.record.read_text())['entries']['o/r#7']['again'], '2026-10-13T10:56:19Z')
+        self.assertEqual(self.at('10:57:30', pr=7)[0]['outcome'], 'requested')
+
+    def test_a_record_that_cannot_be_written_fails_by_whether_the_request_was_posted(self):
+        full = OSError(28, 'No space left on device')
+        with mock.patch.object(trigger, 'write_record', side_effect=full):
+            out, rig = self.at('10:56:30')
+        self.assertEqual((out['outcome'], out['phase'], rig.posts), ('failed', 'read', []))
+        self.assertIn('No space left', out['detail'])
+        real, writes = trigger.write_record, []
+
+        def third_fails(path, record):
+            writes.append(record['asked'])
+            if len(writes) == 3:
+                raise full
+            real(path, record)
+        with mock.patch.object(trigger, 'write_record', third_fails):
+            out, rig = self.at('10:56:30')
+        self.assertEqual((out['outcome'], out['phase'], len(rig.posts)), ('failed', 'post', 1))
+        self.assertIn('comment 99 is posted, the turn record not written', out['detail'])
+        self.assertEqual(self.asked()['commentId'], None, 'the claim made before the POST stands')
 
     def test_a_post_that_may_have_landed_keeps_its_claim_a_grace_longer(self):
         for what, rig in (('post failed', {'post_code': 1}), ('timed out', {'post_code': 124}), ('read back differs', {'readback': 'else'})):

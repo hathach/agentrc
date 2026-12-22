@@ -62,9 +62,10 @@ another PR's turn holds it, and the next one on requested and already.
               skipped it for a manual review or with no files to review, nor
               failed its review
   failed      a read before the post, the post or its read-back failed, the
-              owner's record did not read or stayed locked for LOCK_WAIT
-              seconds, or on a skip or a failed review a standing comment
-              cannot be placed against an unknown head event time
+              owner's record did not read, was not written or stayed locked
+              for LOCK_WAIT seconds, or on a skip or a failed review a
+              standing comment cannot be placed against an unknown head
+              event time
 
 and the line adds retryAt, the reset it read, null when it read none. A failed
 line adds phase: `read` when it failed before the POST, so nothing was posted;
@@ -89,7 +90,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import coderabbit_turn as turn  # noqa: E402
 import facts  # noqa: E402
 from coderabbit_turn import MARGIN  # noqa: E402
-from facts import FULL_SHA, Parser, Unusable, attempt, bind_repo, locked, report, write_record  # noqa: E402
+from facts import FULL_SHA, NOT_STARTED, Parser, Unusable, attempt, bind_repo, locked, report, write_record  # noqa: E402
 from harvest import CR_TRIGGER_BOX as BOX, coderabbit, gh_json, observe, pages, stamp  # noqa: E402
 
 SKIP = 'review skipped: manual review required'
@@ -97,7 +98,7 @@ NO_FILES = 'check run skipped: no files to review'
 REQUEST = '@coderabbitai review'
 FULL_REQUEST = '@coderabbitai full review'
 # Seconds a limited request waits for the owner's turn record, and its gh commands under that lock may take in all:
-# together under coderabbit_turn.GRACE, which a claim whose POST was cut short blocks beyond its hour.
+# BUDGET is under coderabbit_turn.GRACE, which a claim whose POST was cut short blocks beyond its hour.
 LOCK_WAIT = 60
 BUDGET = 60
 
@@ -106,6 +107,10 @@ class Failed(Exception):
     def __init__(self, why, phase='post'):
         super().__init__(why)
         self.phase = phase
+
+
+def clock():
+    return datetime.now(timezone.utc).replace(microsecond=0)
 
 
 def utc(text):
@@ -244,10 +249,10 @@ def limited(repo, pr, head, seen, not_before):
         ask = limited_ask(comments, seen['headEventAt'])
         asked = [c for c in comments if (c.get('body') or '').strip() == ask and stamp(c['created_at']) >= window]
         if asked:
-            # One typed by hand, or a lost line's, spent the window too.
-            at = stamp(asked[0]['created_at'])
-            if not record['asked'] or turn.parsed(record['asked']['at']) < at:
-                turn.claim(record, key, head, at, asked[0]['id'])
+            # One typed by hand, or a lost line's, spent the window too: the newest dates it.
+            last = max(asked, key=lambda c: stamp(c['created_at']))
+            if not record['asked'] or turn.parsed(record['asked']['at']) < stamp(last['created_at']):
+                turn.claim(record, key, head, stamp(last['created_at']), last['id'])
             return on_comment('already', asked[0], at=asked[0]['created_at'], **full(ask), **reset, **turned(path, record, key, head, now))
         if again > now:
             return {'outcome': 'notDue', 'detail': f"{cr['reason']}; this host's launches ask in turn, this one after {turn.iso(again)}",
@@ -256,12 +261,24 @@ def limited(repo, pr, head, seen, not_before):
         why = unopened(pr, head)
         if why:
             return {'outcome': 'notLimited', 'detail': why}
-        # Claimed before the POST: one whose answer is lost is not asked over by the next PR in turn.
-        turn.claim(record, key, head, now)
+        # Claimed before the POST, at the time it is sent: one whose answer is lost is not asked over by the next PR in turn.
+        before = record['asked']
+        turn.claim(record, key, head, clock())
         turned(path, record, key, head, now)
-        posted, back = post(pr, ask)
-        turn.claim(record, key, head, stamp(back['created_at']), posted['id'])
-        return on_comment('requested', posted, at=back['created_at'], **full(ask), **reset, **turned(path, record, key, head, now))
+        try:
+            posted, back = post(pr, ask)
+        except Failed as e:
+            if e.phase == 'read':
+                record['asked'] = before
+                turn.take(record, key, head, due, now)
+                write_record(path, record)
+            raise
+        try:
+            turn.claim(record, key, head, stamp(back['created_at']), posted['id'])
+            again = turned(path, record, key, head, now)
+        except (Unusable, OSError) as e:
+            raise Failed(f"comment {posted['id']} is posted, the turn record not written ({e})")
+        return on_comment('requested', posted, at=back['created_at'], **full(ask), **reset, **again)
 
 
 def turned(path, record, key, head, now):
@@ -305,7 +322,7 @@ def unasked_skip(pr, head, event_at, box=True, ask=REQUEST):
 def request(repo, pr, head, not_before=None):
     try:
         out, ask = unasked(repo, pr, head, not_before)
-    except Unusable as e:
+    except (Unusable, OSError) as e:
         raise Failed(str(e), 'read')
     if out:
         return out
@@ -317,9 +334,9 @@ def request(repo, pr, head, not_before=None):
 def post(pr, body):
     """BODY posted as a comment on PR N: (GitHub's answer to the POST, the comment as it reads back)."""
     path = f'repos/{{owner}}/{{repo}}/issues/{pr}/comments'
-    code, out, err = attempt('gh', 'api', '-X', 'POST', path, '-f', f'body={body}')
+    code, out, err = sent = attempt('gh', 'api', '-X', 'POST', path, '-f', f'body={body}')
     if code:
-        raise Failed(f'gh api {path}: {err.strip() or f"exit {code}"}')
+        raise Failed(f'gh api {path}: {err.strip() or f"exit {code}"}', 'read' if sent == NOT_STARTED else 'post')
     try:
         posted = json.loads(out)
         back = gh_json('api', f"repos/{{owner}}/{{repo}}/issues/comments/{posted['id']}")
