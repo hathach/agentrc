@@ -154,6 +154,12 @@ class Start(unittest.TestCase):
         self.assertIn('--base-kind bootstrap', err)
         self.assertFalse(self.out.exists())
 
+    def test_a_refused_inventory_leaves_no_run_dir(self):
+        with mock.patch.object(audit, 'inventory', side_effect=audit.Refused('git log failed')):
+            code, _, err = self.start('--base', self.base)
+        self.assertEqual((code, 'git log failed' in err), (2, True))
+        self.assertFalse(self.out.exists())
+
     def test_a_base_takes_its_kind(self):
         code, _, err = run(audit.main, 'start', '--repo', str(self.repo.path), '--head', 'main', '--base', self.base,
                            '--out', str(self.out))

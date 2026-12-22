@@ -1175,7 +1175,6 @@ def start(args):
     else:
         key = hashlib.sha256('\n'.join(roots).encode()).hexdigest()[:12]
         out = state_dir() / key / f'{time.strftime("%Y%m%dT%H%M%S")}-{secrets.token_hex(3)}'
-    out.mkdir(parents=True, exist_ok=False, mode=0o700)
     status = git(repo, '--no-optional-locks', 'status', '--porcelain').stdout.splitlines()
     tool = Path(__file__).resolve().parent
     tool_rev = git(tool, 'rev-parse', 'HEAD', check=False).stdout.strip() or None
@@ -1183,6 +1182,7 @@ def start(args):
            'start_head': head, 'since': since, 'until': until, 'tool_revision': tool_rev,
            'dirty': sum(not s.startswith('??') for s in status), 'untracked': sum(s.startswith('??') for s in status)}
     inv = inventory(repo, base, head)
+    out.mkdir(parents=True, exist_ok=False, mode=0o700)
     create(out / 'inventory.json', json.dumps(inv, indent=1) + '\n')
     create(out / 'carried.json', json.dumps(carried, indent=1) + '\n')
     # last: a run.json means start wrote the others; unsynced, a crash can still lose them (finish refuses a lost
