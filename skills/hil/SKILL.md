@@ -151,9 +151,7 @@ nothing in it through a link.
   holds once every project on the host pins a helper with it.
 - `hil_lock.PendingSessions(<lock>, <kind>)` (`<lock>.<kind>-pending.json` in
   the lock dir) is a consumer's per-board record; its class docstring has the
-  mechanics. agentrc's Arduino engine rechecks the sessions an older engine
-  left in its `arduino-hil` record, reports those not proven ended and clears
-  the record once every one is, never refusing on it.
+  mechanics.
 - Taking the lock is no permission to touch the probe. Every consumer, before
   its first hardware operation, reports the open failures found at take and
   checks for live processes using its probe or the board's devices: a busy
