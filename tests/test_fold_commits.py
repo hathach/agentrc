@@ -197,7 +197,8 @@ class FoldTest(unittest.TestCase):
         cases = {'a shared destination': ([], ['+refs/heads/*:refs/shared/*'], ['+refs/heads/*:refs/shared/*']),
                  'a symbolic destination': ([alias], ['+refs/heads/main:refs/shared/one'],
                                             ['+refs/heads/main:refs/shared/two']),
-                 # one fetch: git writes one, through to two, then two
+                 # one fetch: git before 2.51 writes one, through to two, then two; later ones, which batch a fetch's
+                 # updates, reject the pair and fail the fetch
                  'a symbolic destination in one fetch': (
                      [['push', '-q', 'origin', f'{self.base}:refs/heads/old'], alias],
                      ['+refs/heads/main:refs/shared/one', '+refs/heads/old:refs/shared/two'],
@@ -222,6 +223,9 @@ class FoldTest(unittest.TestCase):
                                        ('remote.other.pruneTags', 'true')):
                         self.git('config', key, value)
                 code, out = self.plan()
+                if case == 'a symbolic destination in one fetch' and code:
+                    self.refused((code, out), 'cannot fetch origin, so what it holds is unknown')
+                    continue
                 self.assertEqual((code, out['onto'], [c['sha'] for c in out['commits']]), (0, pushed, [later]), out)
 
     def test_a_remote_whose_refs_cannot_be_checked_after_the_fetch_refuses(self):
@@ -441,6 +445,8 @@ class FoldTest(unittest.TestCase):
         old = self.head()
         untracked = self.repo / '.untracked'
         untracked.mkdir()
+        # what git init found; unset means true, which on Windows reads the tracked +x hook as modified
+        file_mode = self.git('config', 'core.fileMode').strip()
 
         def cases():
             yield 'empty', lambda: self.git('config', 'core.hooksPath', ''), 'core.hooksPath is set but empty'
@@ -472,7 +478,7 @@ class FoldTest(unittest.TestCase):
                 setup()
                 self.refused(self.apply(commits), said)
                 self.assertEqual(self.head(), old)
-                for undo in (('config', '--unset', 'core.fileMode'), ('config', '--remove-section', 'filter.up'),
+                for undo in (('config', 'core.fileMode', file_mode), ('config', '--remove-section', 'filter.up'),
                              ('update-index', '--no-skip-worktree', '.hooks/lib.sh')):
                     subprocess.run(['git', *undo], cwd=self.repo, env=ENV, capture_output=True)
                 for path in ('.git/info/exclude', '.git/info/attributes', '.hooks/extra', '.hooks/x.log'):
