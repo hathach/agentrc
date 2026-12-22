@@ -54,9 +54,11 @@ A run approved or no longer held is not sent again, nor one whose POST may have 
 or a run that died in it), which is only read again, whatever a later approve withheld. A new run or attempt needs a new
 inspection and assessment.
 
-The receipts, ci-approval.jsonl beside the inspection, are appended, never rewritten: each approve's grant, assessment,
-the inspection it read (`inspection` its digest, `inspected` its id) and refusal, then each run's send intent, stored
-before its POST, and its outcome, a settled run's included.
+The receipts, ci-approval.jsonl beside the inspection, are appended, no record ever rewritten or dropped: each approve's
+grant, assessment, the inspection it read (`inspection` its digest, `inspected` its id) and refusal, then each run's send
+intent, stored before its POST, and its outcome, a settled run's included. A last append cut short (a crash, a full
+disk), a last line with neither a newline nor a whole record, was never acted on: it is skipped, and the next append
+removes it. Any other unreadable line refuses approve and report until it is settled by hand.
 
 report reads the receipts and the inspection, never GitHub, for the approval's result on SHA (`runs`, each {id, attempt,
 name when the inspection holds it, outcome, sent when recorded, why}). --step-result is the step's own JSON line, kept
@@ -74,7 +76,8 @@ uncertain or withheld reads uncertain in `runs` whatever else this launch says, 
 
 stdout ends with one JSON line; exit 0 when inspect read, approve left every run approved or report read, 1 when
 approve left any otherwise or refused, 2 with {"error"} when it recorded and sent nothing: inspect's refusals,
-approve's without a valid grant or an assessment of this PR and head, and an unreadable receipts line or step result.
+approve's without a valid grant or an assessment of this PR and head, a receipts line unreadable but for a cut last
+append, and an unreadable step result.
 """
 
 import json
@@ -409,27 +412,48 @@ def check_assessment(got, insp):
                        f"with {' '.join('--source ' + s for s in missing)}, then assess again")
 
 
+def record_of(line):
+    """The JSON object a receipts line holds, else None."""
+    try:
+        r = json.loads(line.decode('utf-8'))
+    except ValueError:
+        return None
+    return r if isinstance(r, dict) else None
+
+
+def cut_tail(data):
+    """The last append of the receipts' bytes when it was cut short, else empty: append() stores a line whole before
+    anything acts on it, so nothing acted on this one. A whole record that only lacks its newline is kept: a dropped
+    send would be sent again."""
+    tail = data[data.rfind(b'\n') + 1:]
+    return tail if record_of(tail) is None else b''
+
+
 def append(path, record):
-    with open(path, 'a', encoding='utf-8', newline='\n') as f:
-        f.write(json.dumps(record, sort_keys=True) + '\n')
+    """Store the record as the last line, past a cut or unterminated one; the caller holds the receipts' lock."""
+    with open(path, 'a+b') as f:
+        f.seek(0)
+        data = f.read()
+        whole = data.removesuffix(cut_tail(data))
+        if whole != data:
+            f.truncate(len(whole))
+        newline = b'\n' if whole and not whole.endswith(b'\n') else b''
+        f.write(newline + json.dumps(record, sort_keys=True).encode() + b'\n')
         f.flush()
         os.fsync(f.fileno())
     fsync_dir(path.parent)
 
 
 def receipt_records(path):
-    """The receipts' records in order, none when the file does not exist yet."""
+    """The receipts' records in order but a cut last append, none when the file does not exist yet."""
     try:
-        lines = path.read_text(encoding='utf-8').splitlines()
+        data = path.read_bytes()
     except FileNotFoundError:
         return []
     records = []
-    for n, line in enumerate(lines, 1):
-        try:
-            r = json.loads(line)
-        except ValueError:
-            r = None
-        if not isinstance(r, dict):
+    for n, line in enumerate(data.removesuffix(cut_tail(data)).splitlines(), 1):
+        r = record_of(line)
+        if r is None:
             raise Unusable(f'receipts {path} line {n} unreadable: settle it by hand')
         records.append(r)
     return records

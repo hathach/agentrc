@@ -116,11 +116,13 @@ each run again before each POST, and counts a 2xx as approved only once the run,
 took effect (a new attempt, or the held one no longer waiting); otherwise that run ends `uncertain`.
 A `withhold` verdict, `--withhold` or a refusal approves nothing; every outcome and refusal, with its reason, is
 appended to the receipts, `agentrc/pr-review/<OWNER>__<REPO>/<N>/ci-approval.jsonl` under the checkout's git common
-directory, which `approve` prints as `receipts`. Only an `{"error"}`, from `inspect` or from an `approve` with no valid
-grant or assessment of this PR and head to record, or with an unreadable receipts line, adds none and sends nothing:
-the launcher keeps that line in a file for `ci_approval.py report --step-result`, which gives it as why each run is
-withheld (§4 step 7). An `approve` that ends with no output line (killed or crashed) leaves no line to keep: the
-launcher runs `report` without `--step-result`, which reads the inspection no approve record read as `not-approved`,
+directory, which `approve` prints as `receipts`. An `{"error"}`, from `inspect` or from an `approve` with no valid
+grant or assessment of this PR and head to record, adds none and sends nothing: the launcher keeps that line in a file
+for `ci_approval.py report --step-result`, which gives it as why each run is withheld (§4 step 7). A last receipts
+append cut short (a crash, a full disk) is recovered; any other unreadable receipts line makes `approve` and `report`
+both refuse: report that `{"error"}` verbatim, the approval's result pending until the human settles the line. An
+`approve` that ends with no output line (killed or crashed) leaves no line to keep: the launcher runs
+`report` without `--step-result`, which reads the inspection no approve record read as `not-approved`,
 each inspected run `not-processed` unless an earlier approve settled it, or `uncertain` when an earlier POST may have
 been sent and never settled, and earlier approves apart; an approve that recorded before dying reads `approve`,
 with `coverage` `incomplete` when it stopped before some runs. An approval is never a HIL row or green CI: the run reads
@@ -178,7 +180,7 @@ under `approve-ci` what `ci_approval.py report` prints, with `--step-result` whe
 `held: []`: its `result` (`not-approved` when no approve record read the inspection, §1), `refused` or `error`,
 `coverage` when present, the runs approved, failed with their reasons,
 no longer held (never counted as approved), withheld with their reasons, not processed, and uncertain, and any
-`earlier` launch's outcomes apart (§1),
+`earlier` launch's outcomes apart (§1), or its own `{"error"}` verbatim with the approval's result pending (§1),
 and, when no boards were chosen and the selector names some, those candidates
 with their reasons and the words that would launch with them, `full` included,
 since the same head otherwise gets only a discussion run. Under `auto-fix`, also

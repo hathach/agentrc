@@ -5119,6 +5119,59 @@ class CiApproval(Case):
         self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'no-longer-held', False), (B, 'approved', True)])
         self.assertEqual(self.gh.approves, [A, B])
 
+    def test_an_unterminated_receipts_tail_after_a_send_never_sends_it_again(self):
+        """An outcome cut short is dropped; the send itself, whole but for its newline, is kept."""
+        for name, tear in (('cut outcome', lambda data: data + b'{"attempt": 1, "kind": "outc'), ('send', lambda data: data[:-1])):
+            with self.subTest(name):
+                self.setUp()
+                paths = self.inputs(self.inspect())
+                self.gh.approve_fails = {A: 'lost'}
+                self.gh.on_approve = mock.Mock(side_effect=KeyboardInterrupt)
+                with self.assertRaises(KeyboardInterrupt):
+                    self.approve(paths)
+                self.gh.on_approve, self.gh.approve_fails = None, {}
+                receipts = ci_approval.receipts_path(REPO, PR)
+                intact = receipts.read_bytes()
+                self.assertEqual(json.loads(intact.splitlines()[-1])['kind'], 'send')
+                receipts.write_bytes(tear(intact))
+                self.assertEqual(self.reported(self.report()['runs']), [(A, 'uncertain'), (B, 'not-processed')])
+                self.assertEqual(self.reported(self.report({'error': 'x'})['runs']), [(A, 'uncertain'), (B, 'withheld')])
+                self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'uncertain', False), (B, 'approved', True)])
+                self.assertEqual(self.gh.approves, [A, B])
+                after = receipts.read_bytes()
+                self.assertTrue(after.startswith(intact), 'every record before the tail is kept')
+                self.assertEqual([json.loads(line)['kind'] for line in after[len(intact):].splitlines()],
+                                 ['approve', 'outcome', 'send', 'outcome'])
+
+    def test_a_cut_approve_or_send_was_never_acted_on(self):
+        for kind, result in (('approve', 'not-approved'), ('send', 'approve')):
+            with self.subTest(kind):
+                self.setUp()
+                insp = self.inspect()
+                receipts = ci_approval.receipts_path(REPO, PR)
+                ci_approval.append(receipts, self.read_approve(insp))
+                if kind == 'send':
+                    ci_approval.append(receipts, {'kind': 'send', 'run': A, 'attempt': 1})
+                receipts.write_bytes(receipts.read_bytes()[:-2])  # its closing brace and newline
+                got = self.report()
+                self.assertEqual((got['result'], self.reported(got['runs'])), (result, [(A, 'not-processed'), (B, 'not-processed')]))
+                self.assertEqual(self.outcomes(self.approve(self.inputs(insp))), [(A, 'approved', True), (B, 'approved', True)])
+                self.assertEqual(self.gh.approves, [A, B])
+                self.assertEqual(self.report()['result'], 'approve')
+
+    def test_any_other_unreadable_receipts_line_stops_approve_and_both_reports(self):
+        insp = self.inspect()
+        paths, receipts = self.inputs(insp), ci_approval.receipts_path(REPO, PR)
+        ci_approval.append(receipts, self.read_approve(insp))
+        whole = receipts.read_bytes()
+        for name, data, line in (('ends in a newline', whole + b'{"kind": "send\n', 2), ('not last', b'{"kind": "send\n' + whole, 1),
+                                 ('not UTF-8', whole + b'\xff\n', 2)):
+            receipts.write_bytes(data)
+            for reader in (lambda: self.approve(paths), self.report, lambda: self.report({'error': 'x'})):
+                with self.subTest(name), self.assertRaisesRegex(facts.Unusable, f'line {line} unreadable: settle it by hand'):
+                    reader()
+            self.assertEqual((self.gh.approves, receipts.read_bytes()), ([], data), name)
+
     def test_receipts_are_appended_across_attempts(self):
         insp = self.inspect()
         paths = self.inputs(insp)
