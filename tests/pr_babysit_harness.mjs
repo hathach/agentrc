@@ -9160,33 +9160,46 @@ test('a registration answered notLimited still waits for the review an earlier r
   assert.deepEqual(b.result.state.reviewClock.request, a.result.state.reviewClock.request)
 })
 
-test('a registration that posted nothing readable leaves the earlier request on record', async () => {
+test('a registration that failed or was lost spends the hour, the earlier request still waited for until its cap', async () => {
   const args = { coderabbitTrigger: true, maxCycles: 8, yieldAfterCycle: true }
-  const failed = bot('coderabbit', { state: 'settled', kind: 'failed', evidence: ['check run completed/neutral'], reason: 'check run: Review failed' })
+  const skip = bot('coderabbit', { state: 'settled', kind: 'skipped', evidence: ['check run completed/skipped'], reason: 'check run skipped: No files to review: stub' })
   const queued = bot('coderabbit', { state: 'queued', reason: 'status pending: Review queued' })
+  const postFailed = { outcome: 'failed', detail: 'post failed', phase: 'post' }
   // Pushed at 0m: at 13m only the request's own wait is left.
   const read = (cr) => ({ ...quiet([cr]), headEventAt: at(0) })
-  const a = await run({ args, clockOffset: 9, reviews: read(failed) })
+  const a = await run({ args, clockOffset: 9, reviews: read(skip), crRequest: { outcome: 'requested', detail: 'comment 99', commentId: 99, retryAt: null, full: true } })
   const { request } = a.result.state.reviewClock
-  assert.equal(request.at, at(9))
+  assert.deepEqual(request, { at: at(9), retryAt: null, tried: at(9), full: true })
   const limitedAt = (state, clockOffset, over = {}) => run({ args: { ...args, state }, clockOffset, ...over, reviews: read(limitedCr(at(20))) })
-  for (const [name, crQueue] of [['lost', null], ['errored', { error: 'gh answered in a shape it does not read', outcome: '', detail: '' }]]) {
+  for (const [name, crQueue] of [['failed', postFailed], ['lost', null],
+    ['errored', { error: 'gh answered in a shape it does not read', outcome: '', detail: '' }]]) {
     const b = await limitedAt(a.result.state, 11, { crQueue })
     assert.deepEqual([queues(b.labels), b.result.history.at(-1).bots.bots[0].retryWaitMs], [['crqueue#2'], 8 * 60000], name)
     const c = await run({ args: { ...args, state: b.result.state }, clockOffset: 13, reviews: read(queued) })
     assert.deepEqual([c.result.reason, c.result.history.at(-1).bots.bots[0].done], ['yielded', false], `${name}: its review is still waited for`)
+    const capped = await run({ args: { ...args, state: c.result.state }, clockOffset: 19, reviews: read(queued) })
+    assert.equal(capped.result.reason, 'coderabbit-unreviewed', `${name}: until its cap`)
     const { registered, requests: asks, request: kept } = b.result.state.reviewClock
-    assert.deepEqual([registered, asks, kept], [true, 1, request], name)
-    const d = await limitedAt(c.result.state, 69)
+    assert.deepEqual([registered, asks, kept], [true, 2, { ...request, tried: at(11) }], name)
+    const d = await limitedAt(c.result.state, 71)
     assert.deepEqual([queues(d.labels), requests(d.labels)], [[], []], `${name}: registered once, not asked within the hour`)
-    const e = await limitedAt(d.result.state, 70)
+    const e = await limitedAt(d.result.state, 72)
     assert.deepEqual([queues(e.labels), requests(e.labels)], [[], ['crrequest#5']], name)
   }
-  const late = await limitedAt(a.result.state, 30, { crQueue: null })
-  assert.deepEqual([late.result.state.reviewClock.request, late.result.history.at(-1).bots.bots[0].retryWaitMs], [request, 40 * 60000], 'past its cap too')
-  // Its deadline came before the script ran: that one tried to post, an attempt of its own.
-  const posted = await limitedAt(a.result.state, 69, { crQueue: { outcome: 'failed', detail: 'post failed', phase: 'post' } })
-  assert.deepEqual([posted.result.state.reviewClock.requests, posted.result.state.reviewClock.request], [2, { at: null, retryAt: at(20), tried: at(69) }])
+  // Past its cap there is no review left to wait for: the attempt is the one on record.
+  for (const [name, crQueue, minute] of [['lost', null, 30], ['failed', postFailed, 69]]) {
+    const late = await limitedAt(a.result.state, minute, { crQueue })
+    assert.deepEqual([late.result.state.reviewClock.requests, late.result.state.reviewClock.request], [2, { at: null, retryAt: at(20), tried: at(minute) }], name)
+  }
+})
+
+test('a registration answered notDue with no time to ask is no attempt', async () => {
+  const args = { coderabbitTrigger: true, maxCycles: 8, yieldAfterCycle: true }
+  const failed = bot('coderabbit', { state: 'settled', kind: 'failed', evidence: ['check run completed/neutral'], reason: 'check run: Review failed' })
+  const a = await run({ args, clockOffset: 9, reviews: quiet([failed]) })
+  const b = await run({ args: { ...args, state: a.result.state }, clockOffset: 11, crQueue: { outcome: 'notDue', detail: 'no reset', retryAt: null }, reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual([queues(b.labels), b.result.history.at(-1).bots.bots[0].retryWaitMs], [['crqueue#2'], 8 * 60000])
+  assert.deepEqual([b.result.state.reviewClock.requests, b.result.state.reviewClock.request], [1, a.result.state.reviewClock.request])
 })
 
 test('a head whose first limit registered nothing registers when limited again after its request', async () => {

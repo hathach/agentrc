@@ -1277,8 +1277,9 @@ let expectedHead = restored ? restored.expectedHead : ''
 let pin = restored ? restored.pin : null
 // When the wait for a silent bot began, per head; kept across launches so a resume does not restart the cap.
 // triggeredAt: absent until this head's one CodeRabbit trigger, then when the script finished, or null when it failed.
-// greptileAt the same for its one `@greptileai` request. limitSeen dates the first limit, request the last attempt, requests
-// counts attempts on this head. requestUnposted holds the one pre-POST retry allowance until that attempt is recorded;
+// greptileAt the same for its one `@greptileai` request. limitSeen dates the first limit, request the last attempt (its
+// `at` an earlier ask's when the attempt failed inside that one's cap), requests counts attempts on this head.
+// requestUnposted holds the one pre-POST retry allowance until that attempt is recorded;
 // greptileRetried marks this head's one Greptile request retried after a read failed before its claim; registered marks
 // a head whose rate-limit call may have put its wait in the host's turn record.
 let reviewClock = restored ? restored.reviewClock : null
@@ -2673,13 +2674,15 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
     if (cap > observed) waitTurn(turn, observed)
     return
   }
-  // A registration that reports no post is no attempt: the earlier request stays the one on record.
-  if (joining && asked && (!t || outcome === 'notDue')) return waitTurn(turn, observed)
+  // A registration answered notDue with no time to ask is no attempt: the earlier request stays the one on record.
+  if (joining && asked && outcome === 'notDue') return waitTurn(turn, observed)
   const asking = ['requested', 'already', 'notLimited'].includes(outcome) && atOk
   reviewClock.requests = requestCount(reviewClock) + 1
-  // The script reads CodeRabbit again and asks a no-files skip for a full review: its receipt names the command.
-  reviewClock.request = { at: asking ? t.at : null, retryAt: reset ?? cr.retryAt, tried: atOk ? t.at : r.observedAt,
-    ...(asking && t.full === true ? { full: true } : {}) }
+  const tried = atOk ? t.at : r.observedAt
+  // A failed or lost attempt spends the hour, but an earlier request inside its cap stays the one waited for. The script
+  // reads CodeRabbit again and asks a no-files skip for a full review: its receipt names the command.
+  reviewClock.request = !asking && cap > observed ? { ...asked, tried }
+    : { at: asking ? t.at : null, retryAt: reset ?? cr.retryAt, tried, ...(asking && t.full === true ? { full: true } : {}) }
   delete reviewClock.requestUnposted
   if (asking) waitAfter(cr, t.at, r.observedAt)
   if (!quota) return
