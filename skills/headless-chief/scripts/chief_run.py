@@ -334,7 +334,7 @@ class Denials:
     `reject` in the next user event's `tool_result_meta`, after a `permission_denied` event naming its reason for all
     but a Read deny rule's and a hook's. Counts every one; logs the first LINES and keeps the first KEPT."""
     BY = {'subcommandResults': 'rule', 'asyncAgent': 'prompt'}   # classifier, rule and hook pass through
-    REISSUE = 'auto_mode_reissue_asked'   # a hook changed the input after auto mode's review: no classifier verdict
+    REISSUE = 'auto_mode_reissue_asked'   # auto mode's review no longer holds, e.g. a hook edit: no classifier verdict
     LINES, KEPT = 10, 50
 
     def __init__(self, progress):
