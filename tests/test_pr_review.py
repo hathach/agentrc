@@ -588,17 +588,24 @@ class Prepare(Case):
         self.assertEqual(self.reason(tree), f'pr-review {PR} running {new}')
         self.assertEqual(self.release(new)['released'], [tree])
 
-    def test_a_foreign_lock_is_left_by_prepare_and_release(self):
+    def test_a_foreign_lock_refuses_prepare_and_is_left_by_it_and_release(self):
+        """Under it no run could hold the tree, so two launches would share it, and approve-ci's inspection and receipts."""
         self.sibling_run()
         p = self.prepare(hold=True)
-        token = p['lock']['token']
+        token, tree = p['lock']['token'], p['worktree']
         self.release(token)
-        for foreign in ('kept by hand', f'pr-review {PR + 1} running {token}'):
-            sh(self.clone, 'git', 'worktree', 'lock', '--reason', foreign, p['worktree'])
-            self.assertEqual(self.prepare()['lock'], {'state': 'foreign', 'token': None})
-            self.assertEqual(self.release(token)['released'], [])
-            self.assertEqual(self.reason(p['worktree']), foreign)
-            sh(self.clone, 'git', 'worktree', 'unlock', p['worktree'])
+        self.commit('src/core/a.c', 'int c;\n', 'c')
+        self.push_pr()
+        for foreign in ('kept by hand', '', f'pr-review {PR + 1} running {token}'):
+            with self.subTest(foreign):
+                sh(self.clone, 'git', 'worktree', 'lock', *(('--reason', foreign) if foreign else ()), tree)
+                for extra in ([], ['--token', token]):
+                    with self.assertRaisesRegex(facts.Unusable, re.escape(f'is locked by something else ({foreign or "no reason given"})')):
+                        self.prepare(*extra)
+                self.assertEqual(sh(tree, 'git', 'rev-parse', 'HEAD'), p['head'])
+                self.assertEqual(self.release(token)['released'], [])
+                self.assertEqual(self.reason(tree), foreign)
+                sh(self.clone, 'git', 'worktree', 'unlock', tree)
 
     def test_release_refuses_a_tree_that_is_not_the_prs_review_tree_and_a_missing_or_malformed_token(self):
         other = self.tmp / 'clone--elsewhere'

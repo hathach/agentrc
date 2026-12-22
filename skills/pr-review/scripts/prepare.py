@@ -17,11 +17,10 @@ pinned; anything else, and a tree at both places, is refused, never reset.
 The tree is locked for the run (`git worktree lock --reason "pr-review
 <N> running <token>"`; worktree-remove's cleanup of the checkout keeps a locked sibling),
 reported as `lock`: `taken` (a new token, or --token's when a prepare for the
-same run is repeated), `held` when it already carries --token's lock, `foreign`
-when someone else's lock is there, left as it is. A tree, nested or sibling,
+same run is repeated) or `held` when it already carries --token's lock. A tree, nested or sibling,
 another run of this PR has locked is refused before anything is checked
-out, naming that run's token, so two runs of one PR never overlap, except
-under a `foreign` lock: this run then holds none, and a second is not refused. It
+out, naming that run's token, and so is one locked by anything else, its lock
+left as it is, so two runs of one PR never overlap. It
 first settles the pending reviews of ours on the ledger (post.py
 --sync): what the human submitted or deleted on GitHub is recorded, and one still
 pending, or a post never confirmed, refuses the run. Then it brings the last review's standing
@@ -514,7 +513,11 @@ def worktree(top, pr, head, token):
         return path.as_posix(), branch
     path = found[0]
     own_worktree(path, top)
-    other = run_of(locks().get(os.path.realpath(path)), pr)
+    reason = locks().get(os.path.realpath(path))
+    other = run_of(reason, pr)
+    if reason is not None and not other:
+        raise Unusable(f'{path} is locked by something else ({reason or "no reason given"}), so this run cannot hold it: once '
+                       f'its owner no longer needs that lock, git worktree unlock {path}, then prepare again')
     if other and other != token:
         raise Unusable(f'{path} is locked by pr-review run {other} of PR {pr}: once you know that run ended, release it with '
                        f'prepare.py --release --pr {pr} --token {other}, then prepare again')
@@ -530,11 +533,10 @@ def worktree(top, pr, head, token):
 
 def hold(pr, wt, token):
     """Lock the tree for this run, so another run of the PR is refused and worktree-remove's cleanup keeps a sibling."""
-    reason = locks().get(os.path.realpath(wt))
-    if reason is None:
-        git('worktree', 'lock', '--reason', f'pr-review {pr} running {token}', wt)
-        return {'state': 'taken', 'token': token}
-    return {'state': 'held', 'token': token} if run_of(reason, pr) == token else {'state': 'foreign', 'token': None}
+    if run_of(locks().get(os.path.realpath(wt)), pr) == token:
+        return {'state': 'held', 'token': token}
+    git('worktree', 'lock', '--reason', f'pr-review {pr} running {token}', wt)  # refuses a tree locked since worktree()
+    return {'state': 'taken', 'token': token}
 
 
 def ancestor(a, b):
