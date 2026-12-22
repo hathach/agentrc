@@ -125,8 +125,8 @@ rules bind the unit; its role file adds only what it may edit and when it stops.
   state not established is a failed cleanup. Do only the cleanup your own actions or the explicitly assigned recovery
   state call for, establishing ownership before restoring a predecessor's state. Blocked before touching hardware with
   no recovery state assigned, the untouched actions are `n-a`, nothing is flashed and another holder's lock stays. If
-  restoration cannot complete, keep the lock where you can, report the exact remaining source, firmware, process and
-  lock state, and do not call the board ready.
+  restoration cannot complete, log it and release the lock (`hil` Board locks), report the exact remaining source,
+  firmware, process and lock state, and do not call the board ready.
 - **Return.** The tested firmware identity, decisive observations, artifact locations, cleanup state and budget used;
   sampling done by hand on a native probe comes back with its command, and the limits name only what was actually
   unavailable.

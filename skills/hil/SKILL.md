@@ -88,7 +88,9 @@ nothing in it through a link.
   outcome: no hold outlives its task for recovery, and no manual unlock step
   follows a failed cleanup. A detached manual hold (`hil_lock.py hold`, a
   project's manual session) is the exception: it lasts until its holder
-  releases it, and a failed cleanup under it is logged all the same. Its
+  releases it, and a failed cleanup under it is logged all the same: where no
+  harness command logged it, run this skill's own `scripts/hil_lock.py log-failure
+  <lock> --detail TEXT` with what the board was left with, then release. Its
   holder, like a remote attempt's supervisor, starts without the hc terminal's
   `HC_SCOPE`, so that terminal's cleanup does not end it. The
   flock is the only refusal to take the lock, but for a `hil_reserve.py` host
