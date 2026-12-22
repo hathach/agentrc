@@ -161,6 +161,27 @@ class AgentFiles(unittest.TestCase):
             self.assertIn('git commit --only -m "<subject>" -- <same paths>', body, name)
             self.assertNotIn('git commit --only -- <same paths>', body, name)
 
+    def test_commits_fold_for_review_once_and_only_while_unpublished(self):
+        """What a fold may never rewrite and when it runs, in the user rules and in chief's own step; the grouping rule
+        the skill page quotes for an agent that runs without the user rules is theirs word for word."""
+        rules = ' '.join((AGENTS.parent / 'instructions' / 'user.md').read_text().split())
+        for phrase in ('with the `fold-commits` skill', 'Never while working, and never a commit a remote holds',
+                       'rewriting a published one needs my word', "chief's own fold step replaces this bullet"):
+            self.assertIn(phrase, rules)
+        skill = ' '.join((SKILLS / 'fold-commits' / 'SKILL.md').read_text().split())
+        quoted = re.search(r"Grouping is the user rules' Coding style rule:\*\* (.*? judges whole)", skill)
+        self.assertTrue(quoted, 'the skill page no longer quotes the grouping rule')
+        self.assertIn(quoted[1], rules)
+        chief = ' '.join((AGENTS / 'chief.md').read_text().split())
+        fold = chief.split('Fold for review:')[1].split('## Coworker lanes')[0]
+        for phrase in ('dispatch one fold unit, a `general-purpose` agent on `model: sonnet`',
+                       'editing no file, building nothing and making no commit of its own',
+                       "Only commits no remote holds fold: never a published commit, never `pr-babysit`'s own repairs",
+                       'before the `adoptHead` that then names the folded tip',
+                       '`git rev-parse <old>^{tree} HEAD^{tree}` prints one tree twice'):
+            self.assertIn(phrase, fold)
+        self.assertIn('revalidate when they change, except across a fold (below)', chief)
+
     def test_headless_pr_exception_is_bounded(self):
         body = ' '.join((AGENTS / 'chief.md').read_text().split())
         self.assertIn('Except for the headless PR launch below, a grant is only what the human said to you directly', body)

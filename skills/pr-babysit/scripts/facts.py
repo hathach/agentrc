@@ -41,6 +41,8 @@ from gh_repo import HOST, REPO, github_repo  # noqa: E402,F401  re-exported for 
 FULL_SHA = re.compile(r'\A[0-9a-f]{40}\Z')  # \Z: $ would let a trailing newline through
 # The repository bind_repo named: every gh call run and attempt make carries it as GH_REPO.
 GH_REPO = None
+# IDE metadata is never the task's: a dirty path under an .idea/ directory is no change to it.
+IDE_DRIFT = re.compile(r'(?:.*/)?\.idea/')
 
 
 class Unusable(Exception):
