@@ -1,7 +1,9 @@
 import importlib.util
 import io
 import json
+import os
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime
@@ -33,6 +35,10 @@ NO_AUTO = 'This repository does not receive automatic reviews because it has few
 
 def setUpModule():
     guard_survivors(__name__)
+    # No test's --request writes this host's own turn records.
+    state = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(state.cleanup)
+    unittest.enterModuleContext(mock.patch.dict(os.environ, {'XDG_STATE_HOME': state.name}))
 
 
 class Rig:
@@ -156,20 +162,22 @@ NOW = '2026-10-13T11:00:00Z'
 
 class RequestRig:
     """A fake `gh api` for --request: the PR, harvest.observe's reading, the PR's comments, and each POST of BODY with its
-    read-back (BODY unless READBACK)."""
+    read-back (BODY unless READBACK). TURNS is the state home holding the owner's turn record, a new empty one for each
+    run unless given."""
 
     def __init__(self, cr=LIMITED, observed=NOW, comments=(), state='open', head=HEAD, readback=None, post_code=0, later=None,
-                 event_at='2026-10-13T09:00:00Z', body=trigger.REQUEST):
+                 event_at='2026-10-13T09:00:00Z', body=trigger.REQUEST, turns=None, pr=7, posted_at='2026-10-13T11:00:01Z'):
         self.cr, self.observed, self.comments, self.state, self.head, self.event_at = dict(cr), observed, list(comments), state, head, event_at
+        self.turns, self.pr, self.posted_at = turns, pr, posted_at
         self.later, self.pulls = later, 0  # later: the PR's (state, head) on the read just before posting
         self.body, self.readback, self.post_code, self.posts = body, body if readback is None else readback, post_code, []
 
     def observe(self, repo, n, reviewers, auto):
-        assert (repo, n, reviewers, auto) == ('o/r', 7, ['coderabbit'], ['coderabbit'])
+        assert (repo, n, reviewers, auto) == ('o/r', self.pr, ['coderabbit'], ['coderabbit'])
         return {'headSha': self.head, 'observedAt': self.observed, 'headEventAt': self.event_at, 'bots': [self.cr], 'comments': []}
 
     def attempt(self, *argv, input=None):
-        assert argv[2:5] == ('-X', 'POST', 'repos/{owner}/{repo}/issues/7/comments') and argv[5:] == ('-f', f'body={self.body}'), argv
+        assert argv[2:5] == ('-X', 'POST', f'repos/{{owner}}/{{repo}}/issues/{self.pr}/comments') and argv[5:] == ('-f', f'body={self.body}'), argv
         self.posts.append(argv)
         return self.post_code, json.dumps({'id': 99, 'body': self.body}), 'boom' if self.post_code else ''
 
@@ -177,24 +185,30 @@ class RequestRig:
         path = argv[-1]
         if path == 'nameWithOwner':
             return 0, json.dumps({'nameWithOwner': 'o/r'})
-        if path.endswith('/pulls/7'):
+        if path.endswith(f'/pulls/{self.pr}'):
             self.pulls += 1
             state, head = self.later if self.later and self.pulls > 1 else (self.state, self.head)
             return 0, json.dumps({'state': state, 'head': {'sha': head}})
         if path.endswith('/issues/comments/99'):
-            return 0, json.dumps({'id': 99, 'body': self.readback, 'created_at': '2026-10-13T11:00:01Z'})
+            return 0, json.dumps({'id': 99, 'body': self.readback, 'created_at': self.posted_at})
         if '/comments?' in path:
             return 0, json.dumps([self.comments])
         raise trigger.Unusable(f'unexpected {path}')
 
 
+def requested(rig, *extra):
+    """(exit status, the line) of --request on RIG's PR."""
+    out = io.StringIO()
+    with tempfile.TemporaryDirectory() as fresh, mock.patch.dict(os.environ, {'XDG_STATE_HOME': rig.turns or fresh}), \
+            mock.patch.object(trigger, 'attempt', rig.attempt), mock.patch.object(harvest, 'run', rig.run), \
+            mock.patch.object(trigger, 'observe', rig.observe), redirect_stdout(out):
+        code = trigger.report(trigger.collect, ['--pr', str(rig.pr), '--head', HEAD, '--repo', 'o/r', '--request', *extra], seal=True)
+    return code, json.loads(out.getvalue())
+
+
 class Request(unittest.TestCase):
     def run_with(self, rig, *extra):
-        out = io.StringIO()
-        with mock.patch.object(trigger, 'attempt', rig.attempt), mock.patch.object(harvest, 'run', rig.run), \
-                mock.patch.object(trigger, 'observe', rig.observe), redirect_stdout(out):
-            code = trigger.report(trigger.collect, ['--pr', '7', '--head', HEAD, '--repo', 'o/r', '--request', *extra], seal=True)
-        return code, json.loads(out.getvalue())
+        return requested(rig, *extra)
 
     def test_the_request_waits_a_minute_past_the_reset(self):
         for observed, outcome in (('2026-10-13T10:55:19Z', 'notDue'), ('2026-10-13T10:56:18Z', 'notDue'), ('2026-10-13T10:56:19Z', 'requested')):
@@ -426,6 +440,140 @@ class Request(unittest.TestCase):
         self.assertEqual(self.run_with(retry := RequestRig(comments=[mine]))[1]['outcome'], 'already', 'a retry still finds a standing request first')
         self.assertEqual(retry.posts, [])
         self.assertNotIn('phase', self.run_with(RequestRig())[1], 'only a failed line has a phase')
+
+
+class Turns(unittest.TestCase):
+    """#664: launches on one host share the owner's turn record, so one asks in a window, in the order they began waiting.
+    LIMITED's reset is 10:55:19, so a PR's own clock lets it ask from 10:56:19."""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.turns = home.name
+        self.record = Path(home.name) / 'agentrc/pr-babysit/coderabbit/o.json'
+
+    def at(self, clock, pr=7, **rig):
+        """(the line, the rig) of PR's --request observed at CLOCK on 2026-10-13."""
+        rig = RequestRig(observed=f'2026-10-13T{clock}Z', pr=pr, turns=self.turns, posted_at=f'2026-10-13T{clock}Z', **rig)
+        code, out = requested(rig)
+        self.assertEqual(code, 0, out)
+        return out, rig
+
+    def asked(self):
+        return json.loads(self.record.read_text())['asked']
+
+    def test_a_call_before_the_reset_registers_the_wait_and_reads_no_comment(self):
+        out, rig = self.at('10:10:00')
+        self.assertEqual((out['outcome'], out['again'], out['retryAt']), ('notDue', '2026-10-13T10:56:19Z', LIMITED['retryAt']))
+        self.assertEqual((rig.posts, rig.pulls), ([], 1), 'the PR is read once, as open at the head')
+        entry = json.loads(self.record.read_text())['entries']['o/r#7']
+        self.assertEqual(entry, {'head': HEAD, 'joined': '2026-10-13T10:10:00Z', 'seen': '2026-10-13T10:10:00Z',
+                                 'due': '2026-10-13T10:56:19Z', 'again': '2026-10-13T10:56:19Z'})
+        self.assertIsNone(self.asked())
+
+    def test_one_pr_asks_in_a_window_and_the_next_in_the_next(self):
+        self.assertEqual(self.at('10:10:00', pr=7)[0]['again'], '2026-10-13T10:56:19Z')
+        self.assertEqual(self.at('10:20:00', pr=8)[0]['again'], '2026-10-13T11:01:19Z', 'a grace behind PR 7')
+        first, rig = self.at('10:56:30', pr=7)
+        self.assertEqual((first['outcome'], first['again'], len(rig.posts)), ('requested', '2026-10-13T11:57:30Z', 1))
+        self.assertEqual(self.asked(), {'at': '2026-10-13T10:56:30Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': 99})
+        waits, rig = self.at('11:01:19', pr=8)
+        self.assertEqual((waits['outcome'], waits['again'], rig.posts), ('notDue', '2026-10-13T12:02:30Z', []))
+        self.assertIn("this host's launches ask in turn", waits['detail'])
+        self.assertNotIn('commentId', waits)
+        # PR 7 was reviewed and never calls again: a grace past its time, PR 8 asks.
+        self.assertEqual(self.at('12:02:29', pr=8)[0]['outcome'], 'notDue')
+        second, rig = self.at('12:02:30', pr=8)
+        self.assertEqual((second['outcome'], second['again'], len(rig.posts)), ('requested', '2026-10-13T13:03:30Z', 1))
+
+    def test_a_refused_front_asks_again_before_the_pr_behind_it(self):
+        self.at('10:10:00', pr=7)
+        self.at('10:20:00', pr=8)
+        self.at('10:56:30', pr=7)
+        self.at('11:01:19', pr=8)
+        refused = dict(LIMITED, retryAt='2026-10-13T11:40:00Z')
+        again, rig = self.at('11:57:30', pr=7, cr=refused)
+        self.assertEqual((again['outcome'], len(rig.posts)), ('requested', 1))
+        self.assertEqual(self.at('12:02:30', pr=8)[0]['outcome'], 'notDue')
+
+    def test_a_front_that_stays_silent_is_passed_a_grace_later(self):
+        self.at('10:10:00', pr=7)
+        self.at('10:20:00', pr=8)
+        self.assertEqual(self.at('11:01:18', pr=8)[0]['outcome'], 'notDue')
+        out, rig = self.at('11:01:19', pr=8)
+        self.assertEqual((out['outcome'], len(rig.posts)), ('requested', 1))
+        self.assertEqual(self.at('11:02:00', pr=7)[0]['outcome'], 'notDue', 'the window is spent')
+
+    def test_a_late_front_claims_a_window_nobody_took(self):
+        self.at('10:10:00', pr=7)
+        self.at('10:20:00', pr=8)
+        out, rig = self.at('11:30:00', pr=7)
+        self.assertEqual((out['outcome'], len(rig.posts)), ('requested', 1))
+
+    def test_a_request_standing_in_the_window_spends_it_for_the_others(self):
+        typed = {'id': 50, 'body': trigger.REQUEST, 'created_at': '2026-10-13T10:57:00Z'}
+        self.at('10:10:00', pr=7)
+        self.at('10:20:00', pr=8)
+        out, rig = self.at('10:58:00', pr=7, comments=[typed])
+        self.assertEqual((out['outcome'], out['commentId'], out['again'], rig.posts), ('already', 50, '2026-10-13T11:58:00Z', []))
+        self.assertEqual(self.asked(), {'at': '2026-10-13T10:57:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': 50})
+        self.assertEqual(self.at('11:01:19', pr=8)[0]['outcome'], 'notDue')
+        # A rerun finds the same comment and moves no claim back.
+        self.at('10:59:00', pr=7, comments=[typed])
+        self.assertEqual(self.asked()['at'], '2026-10-13T10:57:00Z')
+
+    def test_a_post_that_may_have_landed_keeps_its_claim_a_grace_longer(self):
+        for what, rig in (('post failed', {'post_code': 1}), ('timed out', {'post_code': 124}), ('read back differs', {'readback': 'else'})):
+            with self.subTest(what):
+                self.record.unlink(missing_ok=True)
+                self.at('10:10:00', pr=7)
+                self.at('10:20:00', pr=8)
+                out, _ = self.at('10:56:30', pr=7, **rig)
+                self.assertEqual((out['outcome'], out['phase']), ('failed', 'post'))
+                self.assertEqual(self.asked(), {'at': '2026-10-13T10:56:30Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': None})
+                # An hour, the margin and a grace after the claim, PR 7 first: its request may not have landed.
+                waits, posted = self.at('11:57:30', pr=8)
+                self.assertEqual((waits['outcome'], waits['again'], posted.posts), ('notDue', '2026-10-13T12:07:30Z', []))
+                self.assertEqual(self.at('11:57:30', pr=7)[0]['again'], '2026-10-13T12:02:30Z')
+                self.assertEqual(self.at('12:02:30', pr=7)[0]['outcome'], 'requested')
+
+    def test_a_pr_closed_or_pushed_during_the_reads_claims_nothing(self):
+        out, rig = self.at('10:56:30', later=('closed', HEAD))
+        self.assertEqual((out['outcome'], rig.posts), ('notLimited', []))
+        self.assertIsNone(self.asked())
+
+    def test_a_record_that_does_not_read_blocks_the_request_before_any_post(self):
+        self.record.parent.mkdir(parents=True)
+        for text in ('null', '{"version": 1}', '{'):
+            with self.subTest(text):
+                self.record.write_text(text)
+                out, rig = self.at('10:56:30')
+                self.assertEqual((out['outcome'], out['phase'], rig.posts), ('failed', 'read', []))
+                self.assertEqual(self.record.read_text(), text)
+
+    def test_a_record_another_launch_holds_past_the_wait_fails_before_any_post(self):
+        self.record.parent.mkdir(parents=True)
+        with trigger.locked(self.record), mock.patch.object(trigger, 'LOCK_WAIT', 0):
+            out, rig = self.at('10:56:30')
+        self.assertEqual((out['outcome'], out['phase'], rig.posts), ('failed', 'read', []))
+        self.assertIn('stayed held by another process', out['detail'])
+
+    def test_each_gh_command_under_the_lock_runs_against_the_budget(self):
+        seen = []
+        rig = RequestRig(observed='2026-10-13T10:56:30Z', turns=self.turns)
+        post = rig.attempt
+        rig.attempt = lambda *argv, input=None: (seen.append(trigger.facts.time_left()), post(*argv, input=input))[1]
+        self.assertEqual(requested(rig)[1]['outcome'], 'requested')
+        self.assertTrue(0 < seen[0] <= trigger.BUDGET, seen)
+        self.assertIsNone(trigger.facts.DEADLINE, 'cleared once the lock is released')
+        self.assertLess(trigger.LOCK_WAIT + trigger.BUDGET, trigger.turn.GRACE.total_seconds())
+
+    def test_a_skip_or_a_failed_review_takes_no_turn(self):
+        skip = dict(LIMITED, kind='skipped', reason=SKIP['description'], retryAt=None)
+        out, rig = self.at('10:56:30', cr=skip)
+        self.assertEqual((out['outcome'], len(rig.posts)), ('requested', 1))
+        self.assertNotIn('again', out)
+        self.assertFalse(self.record.exists())
 
 
 class LimitDatedByItsEditHistory(unittest.TestCase):
