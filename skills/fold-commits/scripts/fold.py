@@ -34,8 +34,9 @@ session (lib/attribution.py's attribution_in, the check pr-babysit's commits.py 
 beside this skill), a core.hooksPath that is empty, holds `..`, or is relative and not a folder HEAD tracks with nothing
 untracked or ignored under it, with no link or special file on its way or under it, and the same names, bytes and
 executability in every group's rebuilt tree as in the checkout (a layout the script cannot prove is left to the user;
-what a hook reads outside that folder is not compared), a hooks path, or a commit's author or message once git
-re-encodes it, that is not UTF-8, and git's location variables set (GIT_DIR, GIT_INDEX_FILE, ...: a hook's environment).
+what a hook reads outside that folder is not compared), a hooks path, the name of a remote or of a ref the fold reads, a
+fetch refspec, or a commit's author or message once git re-encodes it, that is not UTF-8, and git's location variables
+set (GIT_DIR, GIT_INDEX_FILE, ...: a hook's environment).
 
 stdout ends with one JSON line. plan: {"outcome": "planned" | "nothing", "branch", "base", "head", "onto", "commits":
 [{"sha", "subject", "author", "date", "paths"}], "remotes", "alsoOn"}, onto the parent the range would be rebuilt on,
@@ -106,7 +107,8 @@ def survey(base, details=True):
     """What plan prints, read from the checkout and its remotes as they are now; without details, the commits'
     SHAs alone, which fix the rest."""
     # In full: --short says heads/<name> when a tag shares the branch's name.
-    found = tried('symbolic-ref', '--quiet', 'HEAD')
+    # strict, as every read of a ref, remote or refspec name: with a byte replaced it names another ref, or none
+    found = tried('symbolic-ref', '--quiet', 'HEAD', strict=True)
     if found.returncode or not found.stdout.startswith('refs/heads/'):
         raise Refused('HEAD is detached: a fold moves a branch')
     ref = found.stdout.strip()
@@ -125,7 +127,7 @@ def survey(base, details=True):
     dirty = sorted({p for p in changed.split('\0') if p and not IDE_DRIFT.match(p)})
     if dirty:
         raise Refused(f"uncommitted changes, so HEAD is not what was reviewed: {', '.join(dirty)}")
-    remotes = git('remote').split()
+    remotes = git('remote', strict=True).split()
     tips = set()
     # One at a time, each one's tips read before the next fetch: a later fetch, or a later ref of the same one, can
     # overwrite, through a shared destination or a symbolic ref, or prune, as pruneTags does any tag, what an earlier
@@ -164,7 +166,8 @@ def survey(base, details=True):
         commits.append({'sha': sha, 'subject': subject, 'author': author, 'date': date, 'paths': paths})
     also = []
     if commits and details:
-        held = git('for-each-ref', '--format=%(refname)', '--contains', commits[0]['sha'], 'refs/heads')
+        held = git('for-each-ref', '--format=%(refname)', '--contains', commits[0]['sha'], 'refs/heads',
+                   strict=True)
         also = [b.removeprefix('refs/heads/') for b in held.splitlines() if b != ref]
     return {'outcome': 'planned' if commits else 'nothing', 'branch': branch, 'base': base, 'head': head,
             'onto': onto, 'commits': commits, 'remotes': remotes, 'alsoOn': also}
@@ -172,7 +175,8 @@ def survey(base, details=True):
 
 def held_by(remote):
     """The objects that the refs remote's fetch wrote, every remote-tracking ref and every tag point at now."""
-    names = fetched_into(remote) + git('for-each-ref', '--format=%(refname)', 'refs/remotes', 'refs/tags').split()
+    names = fetched_into(remote) + git('for-each-ref', '--format=%(refname)', 'refs/remotes', 'refs/tags',
+                                       strict=True).split()
     # cat-file resolves a symbolic ref, and its batch takes more names than a command line holds
     found = git('cat-file', '--batch-check=%(objectname)', input=''.join(f'{name}\n' for name in names))
     return {sha for sha in found.split() if SHA.fullmatch(sha)}
@@ -182,8 +186,8 @@ def fetched_into(remote):
     """The refs remote's fetch refspecs write, wherever they write them: each a glob destination matches whose
     source no negative refspec excludes, and a name as git's get_local_ref spells it out, when it
     exists and no negative excludes the remote ref its source resolves to."""
-    held, refs = [], None
-    specs = tried('config', '--get-all', f'remote.{remote}.fetch').stdout.splitlines()
+    held = []
+    specs = tried('config', '--get-all', f'remote.{remote}.fetch', strict=True).stdout.splitlines()
     negatives = [spec[1:] for spec in specs if spec.startswith('^')]
     positives = [spec for spec in specs if not spec.startswith('^')]
     if not positives:
@@ -197,15 +201,16 @@ def fetched_into(remote):
             raise Refused(f'{remote} has the fetch refspec {spec}, which maps to no local ref, so none records '
                           'what it fetched')
         if '*' in dst:
-            if refs is None:
-                refs = git('for-each-ref', '--format=%(refname)').splitlines()
+            # the glob's own folder: a name that is not UTF-8 elsewhere is no reason to refuse
+            refs = git('for-each-ref', '--format=%(refname)', dst.partition('*')[0].rpartition('/')[0],
+                       strict=True).splitlines()
             held += [ref for ref in refs if (part := starred(dst, ref)) is not None
                      and not excluded(src.replace('*', part, 1), negatives)]
             continue
         # git matches a negative against the remote ref a named source resolves to; an object name matches none
         if negatives and not SHA.fullmatch(src.lower()):
             if names is None:
-                found = tried('ls-remote', remote)
+                found = tried('ls-remote', remote, strict=True)
                 if found.returncode:
                     raise Refused(f'cannot list {remote}, so what its refspec {spec} fetched is unknown: '
                                   f'{said(found)}')

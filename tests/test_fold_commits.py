@@ -554,6 +554,43 @@ class FoldTest(unittest.TestCase):
         self.assertEqual(new[1], old[1])
         self.assertNotIn(b'\nencoding ', new[0])
 
+    def make_branch(self, name, start):
+        """A branch whose name is these bytes, where the platform can hold it."""
+        if os.name == 'nt' or subprocess.run(['git', 'branch', name, start], cwd=self.repo, env=ENV,
+                                             capture_output=True).returncode:
+            self.skipTest('this platform refuses a non-UTF-8 ref')
+
+    def test_a_ref_the_fold_relies_on_that_is_not_utf8_refuses(self):
+        pushed = self.commit('pushed', b='b\n')
+        later = self.commit('later', c='c\n')
+        self.make_branch(b'caf\xe9', pushed)
+        self.fetches('+refs/heads/*:refs/upstream/*')
+        self.git('push', '-q', 'origin', b'caf\xe9')
+        self.git('fetch', '-q', 'origin')
+        # published, then deleted there: only refs/upstream still says so, and the local branch is no part of the fold
+        self.git('--git-dir', str(self.remote), 'update-ref', '-d', b'refs/heads/caf\xe9')
+        self.git('branch', '-f', b'caf\xe9', self.base)
+        self.refused(self.plan(), 'not UTF-8')
+        self.refused(self.apply([pushed, later]), 'not UTF-8')
+        self.assertEqual(self.head(), later)
+        self.git('update-ref', '-d', b'refs/upstream/caf\xe9')
+        code, out = self.plan()
+        self.assertEqual((code, out['outcome']), (0, 'planned'), out)
+        self.git('branch', '-f', b'caf\xe9', later)
+        self.refused(self.plan(), 'not UTF-8')   # alsoOn would name it
+
+    def test_a_current_branch_that_is_not_utf8_refuses(self):
+        commits = self.series()
+        old = self.head()
+        self.make_branch(b'caf\xe9', old)
+        self.git('branch', 'caf\ufffd', old)   # what a replaced byte would name
+        self.git('checkout', '-q', b'caf\xe9')
+        results = self.plan(), self.apply(commits)
+        self.assertEqual((self.head(), self.git('rev-parse', 'refs/heads/caf\ufffd').strip()), (old, old))
+        self.git('checkout', '-q', 'task')   # refused lists the worktrees, their branches named
+        for result in results:
+            self.refused(result, 'not UTF-8')
+
     def test_metadata_that_is_not_utf8_refuses(self):
         made = self.commit('to be redone', b='1\n')
         # ISO-8859-1 in a commit that names no encoding: hash-object, as `git commit` would convert it to UTF-8
