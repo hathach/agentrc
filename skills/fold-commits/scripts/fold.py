@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""Fold the current branch's unpublished commits into the groups a caller names, the tip tree unchanged.
+
+  fold.py plan --base SHA
+  fold.py apply --groups FILE
+
+plan fetches every configured remote, one at a time (git 2.41 or later), then lists the commits of the current branch
+that neither BASE, a commit one of those fetches reported fetching, nor anything a remote-tracking ref, a tag or another
+ref a remote's fetch refspec writes pointed at once that remote was fetched holds: the only ones a fold may rewrite.
+BASE is the caller's lower bound, the newest commit it knows was ever published or that is not the task's; a fetch
+follows each remote's own refspecs, so a branch outside them, or one since deleted, is protected only by BASE.
+
+apply reads {"base": SHA, "head": SHA, "groups": [{"commits": [SHA, ...], "message": "..."}]}, full SHAs as plan printed
+them, base and head the ones it was run on. The groups must hold each listed commit exactly once; they become one commit
+each, in the file's order, a group's commits picked in the order it names them. A group without "message" keeps its
+first commit's; every group keeps its commits' one author and its first commit's author date. The commits are rebuilt by
+cherry-pick on the listed range's parent in a temporary worktree, through the commit hooks a commit in the checkout
+would run: git's own folder when core.hooksPath is unset, an absolute one as it is, and a relative one as each group's
+tree holds it, once that copy is shown to be the checkout's. The branch moves only when the new tip's tree is the old
+tip's and a second plan still reads the same; the old tip is kept at refs/fold/<branch>, written in the branch's own ref
+transaction. The checkout's index and files are never written, so anything that goes wrong (a conflict, a failing hook,
+a hook that rewrites a commit, a group that changes nothing, a backup ref that cannot be written) leaves the branch as
+it was. Nothing else may push the branch while apply runs: a push landing after that second plan is not seen. A killed
+run leaves the branch at the old or the new tip, the same content either way, and may leave its locked temporary
+worktree, which `git worktree list` names.
+
+Refused, with nothing changed: a detached HEAD, staged or unstaged changes to tracked files outside .idea/, a remote
+that cannot be fetched, or listed where a negative refspec is matched against the ref a named source resolves to, or
+that no longer has that ref when it is listed, a remote with no fetch refspec, or with one that maps to no local ref (no
+destination, or a glob one outside refs/), so that nothing here records what it holds, a merge or an empty commit in the
+range, groups that miss, repeat or add a commit, a group of several authors, a message, as given or as the commit hooks
+left it, with no subject, an autosquash subject (fixup!, squash!, amend!) or a line crediting an agent or linking a
+session (lib/attribution.py's attribution_in, the check pr-babysit's commits.py runs, through its facts.py installed
+beside this skill), a core.hooksPath that is empty, holds `..`, or is relative and not a folder HEAD tracks with nothing
+untracked or ignored under it, with no link or special file on its way or under it, and the same names, bytes and
+executability in every group's rebuilt tree as in the checkout (a layout the script cannot prove is left to the user;
+what a hook reads outside that folder is not compared), a commit's author or message that is not UTF-8 once git
+re-encodes it, and git's location variables set (GIT_DIR, GIT_INDEX_FILE, ...: a hook's environment).
+
+stdout ends with one JSON line. plan: {"outcome": "planned" | "nothing", "branch", "base", "head", "onto", "commits":
+[{"sha", "subject", "author", "date", "paths"}], "remotes", "alsoOn"}, onto the parent the range would be rebuilt on,
+remotes the ones fetched, alsoOn the other local branches that hold a listed commit and would keep the old one. apply:
+{"outcome": "folded" | "nothing", "branch", "onto", "old", "new", "backup", "groups": [{"sha", "subject", "from"}],
+"left"}, left the temporary paths, and the temporary worktree's registration, that could not be removed; "nothing" when
+every group is one commit kept in place with its message. A refusal is {"outcome": "refused", "error"}. Exit 0, or 2 on
+a refusal; a usage error exits 2 with argparse's message and no JSON line.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'pr-babysit' / 'scripts'))
+from facts import IDE_DRIFT, attribution_in  # noqa: E402
+from hooks import registers, registration  # noqa: E402
+
+GIT_LOCATION = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
+                'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX', 'GIT_NAMESPACE')
+AUTOSQUASH = re.compile(r'(?:fixup|squash|amend)! ')
+SHA = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
+KEPT = 20   # lines of a failed command's output a refusal quotes
+
+
+class Refused(Exception):
+    pass
+
+
+def tried(*argv, cwd=None, input=None, strict=False):
+    """git argv; with strict, a successful stdout that is not UTF-8 raises UnicodeDecodeError."""
+    # Bytes in: a text-mode stdin writes each \n as \r\n on Windows, which git's --stdin protocols refuse.
+    done = subprocess.run(['git', *argv], cwd=cwd, input=None if input is None else input.encode('utf-8'),
+                          capture_output=True, env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+    # replace: a stray byte in a hook's output must reach the refusal, not raise past it
+    done.stderr = done.stderr.decode('utf-8', 'replace')
+    done.stdout = done.stdout.decode('utf-8', 'strict' if strict and not done.returncode else 'replace')
+    return done
+
+
+def git(*argv, cwd=None, input=None, strict=False):
+    try:
+        done = tried(*argv, cwd=cwd, input=input, strict=strict)
+    except UnicodeDecodeError as e:
+        raise Refused(f"git {' '.join(argv)}: not UTF-8, so it cannot be rebuilt as it is: {e}") from None
+    if done.returncode:
+        raise Refused(f"git {' '.join(argv)}: {said(done)}")
+    return done.stdout
+
+
+def metadata(fmt, sha, cwd=None):
+    """A commit's author or message as UTF-8, whatever i18n.logOutputEncoding asks git to re-encode it to."""
+    return git('show', '-s', '--encoding=UTF-8', f'--format={fmt}', sha, cwd=cwd, strict=True)
+
+
+def said(done):
+    lines = (done.stderr + done.stdout).strip().splitlines()
+    return '\n'.join(lines[-KEPT:]) or f'exit {done.returncode}'
+
+
+def survey(base, details=True):
+    """What plan prints, read from the checkout and its remotes as they are now; without details, the commits'
+    SHAs alone, which fix the rest."""
+    # In full: --short says heads/<name> when a tag shares the branch's name.
+    found = tried('symbolic-ref', '--quiet', 'HEAD')
+    if found.returncode or not found.stdout.startswith('refs/heads/'):
+        raise Refused('HEAD is detached: a fold moves a branch')
+    ref = found.stdout.strip()
+    branch = ref.removeprefix('refs/heads/')
+    head = git('rev-parse', 'HEAD').strip()
+    found = tried('rev-parse', '--verify', '--quiet', f'{base}^{{commit}}')
+    if found.returncode:
+        raise Refused(f'--base {base} names no commit')
+    base = found.stdout.strip()
+    if tried('merge-base', '--is-ancestor', base, head).returncode:
+        raise Refused(f'--base {base} is not an ancestor of HEAD {head}')
+    # the index and the files apart: a staged change whose file was put back differs from HEAD in the index alone;
+    # --no-relative: diff.relative would hide what is outside the current directory
+    changed = (git('diff', '--name-only', '--no-relative', '--no-renames', '-z', '--cached')
+               + git('diff', '--name-only', '--no-relative', '-z'))
+    dirty = sorted({p for p in changed.split('\0') if p and not IDE_DRIFT.match(p)})
+    if dirty:
+        raise Refused(f"uncommitted changes, so HEAD is not what was reviewed: {', '.join(dirty)}")
+    remotes = git('remote').split()
+    tips = set()
+    # One at a time, each one's tips read before the next fetch: a later fetch, or a later ref of the same one, can
+    # overwrite, through a shared destination or a symbolic ref, or prune, as pruneTags does any tag, what an earlier
+    # one wrote; so what each ref fetched is kept as the fetch reports it (--porcelain, git 2.41). By name: --all would
+    # leave out a remote whose skipFetchAll is set.
+    for remote in remotes:
+        fetched = tried('fetch', '--porcelain', '--verbose', remote)
+        if fetched.returncode:
+            raise Refused(f'cannot fetch {remote}, so what it holds is unknown: {said(fetched)}')
+        # <flag> <old> <new> <ref>; a pruned ref's new is all zeros
+        tips |= {sha for line in fetched.stdout.splitlines() if len(fields := line[2:].split(' ')) == 3
+                 and SHA.fullmatch(sha := fields[1]) and sha.strip('0')}
+        tips |= held_by(remote)
+    parents = {}
+    # --: a ref name that is also a file in the checkout would be ambiguous; --stdin: a glob destination can name
+    # more refs than a command line holds
+    for line in git('rev-list', '--parents', '--stdin', head, '--not', base, '--remotes', '--tags', '--',
+                    input=''.join(f'^{tip}\n' for tip in sorted(tips))).splitlines():
+        sha, *parents[sha] = line.split()
+    chain, onto = [], head
+    while onto in parents:
+        # base is an ancestor of HEAD, so below a merge-free line there is always a parent, and nothing beside it
+        if len(parents[onto]) != 1:
+            raise Refused(f'{onto} is a merge: only a line of ordinary commits folds')
+        chain.append(onto)
+        onto = parents[onto][0]
+    commits = []
+    for sha in reversed(chain):
+        if not details:
+            commits.append({'sha': sha})
+            continue
+        author, date, subject = metadata('%an <%ae>%x00%aI%x00%s', sha).rstrip('\n').split('\0')
+        paths = [p for p in git('diff-tree', '--no-commit-id', '--name-only', '-r', '-z', sha).split('\0') if p]
+        if not paths:
+            raise Refused(f'{sha} is an empty commit')
+        commits.append({'sha': sha, 'subject': subject, 'author': author, 'date': date, 'paths': paths})
+    also = []
+    if commits and details:
+        held = git('for-each-ref', '--format=%(refname)', '--contains', commits[0]['sha'], 'refs/heads')
+        also = [b.removeprefix('refs/heads/') for b in held.splitlines() if b != ref]
+    return {'outcome': 'planned' if commits else 'nothing', 'branch': branch, 'base': base, 'head': head,
+            'onto': onto, 'commits': commits, 'remotes': remotes, 'alsoOn': also}
+
+
+def held_by(remote):
+    """The objects that the refs remote's fetch wrote, every remote-tracking ref and every tag point at now."""
+    names = fetched_into(remote) + git('for-each-ref', '--format=%(refname)', 'refs/remotes', 'refs/tags').split()
+    # cat-file resolves a symbolic ref, and its batch takes more names than a command line holds
+    found = git('cat-file', '--batch-check=%(objectname)', input=''.join(f'{name}\n' for name in names))
+    return {sha for sha in found.split() if SHA.fullmatch(sha)}
+
+
+def fetched_into(remote):
+    """The refs remote's fetch refspecs write, wherever they write them: each a glob destination matches whose
+    source no negative refspec excludes, and a name as git's get_local_ref spells it out, when it
+    exists and no negative excludes the remote ref its source resolves to."""
+    held, refs = [], None
+    specs = tried('config', '--get-all', f'remote.{remote}.fetch').stdout.splitlines()
+    negatives = [spec[1:] for spec in specs if spec.startswith('^')]
+    positives = [spec for spec in specs if not spec.startswith('^')]
+    if not positives:
+        # git then fetches the remote's HEAD into FETCH_HEAD alone, or with only negatives nothing
+        raise Refused(f'{remote} has no fetch refspec, negative ones aside, so no local ref records what it holds')
+    names = None
+    for spec in positives:
+        src, _, dst = spec.removeprefix('+').partition(':')
+        # with no destination git writes FETCH_HEAD alone, and it ignores a glob's "funny ref" outside refs/
+        if not dst or '*' in dst and not dst.startswith('refs/'):
+            raise Refused(f'{remote} has the fetch refspec {spec}, which maps to no local ref, so none records '
+                          'what it fetched')
+        if '*' in dst:
+            if refs is None:
+                refs = git('for-each-ref', '--format=%(refname)').splitlines()
+            held += [ref for ref in refs if (part := starred(dst, ref)) is not None
+                     and not excluded(src.replace('*', part, 1), negatives)]
+            continue
+        # git matches a negative against the remote ref a named source resolves to; an object name matches none
+        if negatives and not SHA.fullmatch(src.lower()):
+            if names is None:
+                found = tried('ls-remote', remote)
+                if found.returncode:
+                    raise Refused(f'cannot list {remote}, so what its refspec {spec} fetched is unknown: '
+                                  f'{said(found)}')
+                names = {line.partition('\t')[2] for line in found.stdout.splitlines()}
+            if excluded(remote_ref(remote, spec, 'HEAD' if src in ('', '@') else src, names), negatives):
+                continue
+        if not dst.startswith('refs/'):
+            dst = ('refs/' if dst.startswith(('heads/', 'tags/', 'remotes/')) else 'refs/heads/') + dst
+        if not tried('show-ref', '--verify', '--quiet', dst).returncode:
+            held.append(dst)
+    return held
+
+
+def remote_ref(remote, spec, src, names):
+    """The remote ref of names that a refspec's named source stands for: the first of git's ref_rev_parse_rules
+    spellings, as its find_ref_by_name_abbrev picks."""
+    for rule in ('{}', 'refs/{}', 'refs/tags/{}', 'refs/heads/{}', 'refs/remotes/{}', 'refs/remotes/{}/HEAD'):
+        if rule.format(src) in names:
+            return rule.format(src)
+    raise Refused(f'{remote} no longer has the ref its refspec {spec} fetched, so what that fetch wrote is unknown')
+
+
+def excluded(src, negatives):
+    """Whether a negative refspec keeps the remote's ref src, a full name as git compares it, from being fetched."""
+    return any(starred(n, src) is not None if '*' in n else n == src for n in negatives)
+
+
+def starred(pattern, name):
+    """What a refspec pattern's one * stands for in name, as git's match_name_with_pattern reads it, or None."""
+    prefix, _, suffix = pattern.partition('*')
+    if name.startswith(prefix) and name.endswith(suffix) and len(name) >= len(prefix) + len(suffix):
+        return name[len(prefix):len(name) - len(suffix)]
+    return None
+
+
+def read_groups(path):
+    try:
+        spec = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e:
+        raise Refused(f'--groups {path}: {e}') from None
+    groups = spec.get('groups') if isinstance(spec, dict) else None
+    if (not isinstance(groups, list) or not all(isinstance(spec.get(k), str) and SHA.fullmatch(spec[k])
+                                                 for k in ('base', 'head'))
+            or not all(isinstance(g, dict) and isinstance(g.get('commits'), list) and g['commits']
+                       and all(isinstance(s, str) and SHA.fullmatch(s) for s in g['commits'])
+                       and isinstance(g.get('message', ''), str) for g in groups)):
+        raise Refused(f'--groups {path}: expected {{"base": SHA, "head": SHA, "groups": [{{"commits": [SHA, ...], '
+                      '"message": "..."}]}, full SHAs')
+    return spec['base'], spec['head'], groups
+
+
+def checked(message, n):
+    subject = message.split('\n', 1)[0].strip()
+    if not subject:
+        raise Refused(f'group {n}: its message has no subject')
+    if AUTOSQUASH.match(subject):
+        raise Refused(f'group {n}: "{subject}" is an autosquash subject; give the group a message')
+    credit = attribution_in(message)
+    if credit:
+        raise Refused(f'group {n}: its message credits an agent or links a session: {credit}')
+    return message
+
+
+def hooks_rule():
+    """The core.hooksPath every rebuilt commit runs, the relative folder each group's tree must hold as the
+    checkout does and what the checkout holds there, else None for both: git's own folder when unset, an absolute
+    path as it is."""
+    found = tried('config', '--null', '--path', '--get', 'core.hooksPath')
+    if found.returncode == 1:
+        # Absolute: .git/hooks names nothing in a worktree, whose .git is a file, nor a per-worktree config's choice.
+        return git('rev-parse', '--path-format=absolute', '--git-path', 'hooks').strip(), None, None
+    if found.returncode:
+        raise Refused(f'cannot read core.hooksPath: {said(found)}')
+    path = found.stdout.split('\0', 1)[0]
+    if not path:
+        raise Refused('core.hooksPath is set but empty')
+    # Root-only on Windows (\\hooks, which Python 3.12 calls absolute) names another folder on each drive.
+    rooted = os.name == 'nt' and path[:1] in ('/', '\\') and path[1:2] not in ('/', '\\')
+    if os.path.isabs(path) and not rooted:
+        return path, None, None
+    parts = [part for part in path.replace(os.sep, '/').split('/') if part not in ('', '.')]
+    if os.path.splitdrive(path)[0] or path[:1] in ('/', '\\') or '..' in parts or not parts:
+        raise Refused(f'core.hooksPath {path} is neither absolute nor a plain folder under the top level')
+    rel = '/'.join(parts)
+    top = git('rev-parse', '--show-toplevel').strip()
+    # Exact case: git applies core.ignoreCase to no pathspec, and a case alias is no folder the tree tracks.
+    entry = git('--literal-pathspecs', 'ls-tree', '--full-tree', '-z', 'HEAD', '--', rel).rstrip('\0')
+    if not entry.startswith('040000 tree ') or entry.split('\t', 1)[1] != rel:
+        raise Refused(f'core.hooksPath {path} is no folder HEAD tracks')
+    # No exclude option: ignored files are listed too.
+    if untracked := [name for name in git('--literal-pathspecs', 'ls-files', '--others', '-z', '--', rel,
+                                          cwd=top).split('\0') if name]:
+        raise Refused(f"core.hooksPath {path} holds files HEAD does not track: {', '.join(untracked)}")
+    if (held := materialized(top, rel)) is None:
+        raise Refused(f'core.hooksPath {path} is tracked but missing from the checkout')
+    return path, rel, held
+
+
+def materialized(top, rel):
+    """What git finds at rel under top, no link followed: {name: None for a folder, (bytes, whether it runs) for a
+    file}, None when rel is missing. A link or special file on the way or under it refuses."""
+    here = top
+    for part in rel.split('/'):
+        here = os.path.join(here, part)
+        if linked(here) or os.path.lexists(here) and not os.path.isdir(here):
+            raise Refused(f'core.hooksPath {rel} goes through {os.path.relpath(here, top)}, which is no folder')
+        if not os.path.lexists(here):
+            return None
+    found = {}
+
+    def walk(folder, prefix):
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        except OSError as e:
+            raise Refused(f'cannot read {rel}/{prefix}: {e.strerror or e}') from None
+        for e in entries:
+            name = f'{prefix}{e.name}'
+            if e.is_dir(follow_symlinks=False) and not linked(e.path):
+                found[name] = None
+                walk(e.path, f'{name}/')
+            elif e.is_file(follow_symlinks=False):
+                try:
+                    data = Path(e.path).read_bytes()
+                except OSError as err:
+                    raise Refused(f'cannot read {rel}/{name}: {err.strerror or err}') from None
+                # git's own test, access(2); Windows runs any hook file
+                found[name] = (data, os.name == 'nt' or os.access(e.path, os.X_OK))
+            else:
+                raise Refused(f'core.hooksPath {rel} holds {name}, a link or special file')
+    walk(here, '')
+    return found
+
+
+def linked(path):
+    """A symlink, or a Windows junction, which is no symlink to Python and is followed as a folder."""
+    return os.path.islink(path) or getattr(os.path, 'isjunction', lambda _: False)(path)
+
+
+def differs(held, there):
+    """The first name whose entry differs between two materialized folders, else None."""
+    if there is None:
+        return 'the folder itself'
+    return next((name for name in sorted(held.keys() | there.keys()) if held.get(name, 0) != there.get(name, 0)), None)
+
+
+def forget(tmp, tree):
+    """Remove the temporary worktree and its registration; the paths that stay."""
+    tried('worktree', 'remove', '--force', '--force', tree)
+    admin = registration(tree)
+    shutil.rmtree(tmp, ignore_errors=True)
+    # Read again: once its tree is gone, another session's `worktree add` may reuse the entry's name.
+    if admin and not os.path.lexists(tree) and registers(admin, tree):
+        # What `git worktree prune` does to this entry alone; prune would drop every unlocked entry whose tree is gone.
+        shutil.rmtree(admin, ignore_errors=True)
+    return [str(p) for p in (tmp, admin) if p and os.path.lexists(p)]
+
+
+def fold(path):
+    base, head, groups = read_groups(path)
+    found = survey(base)
+    if found['head'] != head:
+        raise Refused(f"HEAD is {found['head']}, the groups were planned on {head}")
+    by = {c['sha']: c for c in found['commits']}
+    named = [sha for g in groups for sha in g['commits']]
+    missing = [sha for sha in by if sha not in named]
+    wrong = sorted({sha for sha in named if sha not in by or named.count(sha) > 1})
+    faults = [f"{what} {', '.join(shas)}" for what, shas in (('missing', missing), ('unplanned or repeated', wrong))
+              if shas]
+    if faults:
+        raise Refused(f"the groups must hold each planned commit once: {'; '.join(faults)}")
+    messages = []
+    for n, g in enumerate(groups, 1):
+        authors = sorted({by[sha]['author'] for sha in g['commits']})
+        if len(authors) > 1:
+            raise Refused(f"group {n} mixes authors: {', '.join(authors)}")
+        # format: puts no newline after the message, which commit.cleanup=verbatim would keep
+        messages.append(checked(g.get('message') or metadata('format:%B', g['commits'][0]), n))
+    if named == list(by) and all(len(g['commits']) == 1 and not g.get('message') for g in groups):
+        return {'outcome': 'nothing', 'branch': found['branch'], 'onto': found['onto'], 'old': head, 'new': head}
+    old_tree = git('rev-parse', f'{head}^{{tree}}').strip()
+    ref, backup = f"refs/heads/{found['branch']}", f"refs/fold/{found['branch']}"
+    hooks, rel, held = hooks_rule()
+    try:
+        tmp = tempfile.mkdtemp(prefix='fold-')
+    except OSError as e:
+        raise Refused(f'cannot make a temporary directory: {e}') from None
+    tree, made, new = os.path.join(tmp, 'fold'), [], found['onto']
+    try:
+        # Locked till forget: another session's prune could drop the entry while a hook runs in it.
+        git('worktree', 'add', '--lock', '--detach', '--quiet', tree, found['onto'])
+        for n, (g, message) in enumerate(zip(groups, messages), 1):
+            for sha in g['commits']:
+                picked = tried('cherry-pick', '--no-commit', sha, cwd=tree)
+                if picked.returncode:
+                    raise Refused(f'group {n}: {sha} does not apply in this order: {said(picked)}')
+            if rel and (name := differs(held, materialized(tree, rel))):
+                raise Refused(f'group {n}: core.hooksPath {rel} in its rebuilt tree differs from the checkout\'s '
+                              f'at {name}')
+            try:
+                # newline='': text mode writes each \n as \r\n on Windows, which commit.cleanup=verbatim keeps
+                Path(tmp, 'message').write_text(message, encoding='utf-8', newline='')
+            except OSError as e:
+                raise Refused(f'group {n}: cannot write its message: {e}') from None
+            first = by[g['commits'][0]]
+            # commitEncoding: the message file and the author are UTF-8, whatever the config would label them
+            committed = tried('-c', f'core.hooksPath={hooks}', '-c', 'i18n.commitEncoding=UTF-8', 'commit', '--quiet',
+                              '-F', os.path.join(tmp, 'message'), f"--author={first['author']}",
+                              f"--date={first['date']}", cwd=tree)
+            if committed.returncode:
+                raise Refused(f'group {n} was not committed (a hook failed, or its commits change nothing '
+                              f'together): {said(committed)}')
+            # What a hook left, not what was asked: one can rewrite the message, or the commit itself.
+            parent = new
+            new, parents, author, date, message = metadata('%H%x00%P%x00%an <%ae>%x00%aI%x00%B', 'HEAD',
+                                                           cwd=tree).split('\0', 4)
+            if parents.split() != [parent]:
+                raise Refused(f"group {n}: a hook left {new} on {', '.join(parents.split()) or 'no parent'}, "
+                              f"not on {parent}")
+            for what, left, kept in (('author', author, first['author']), ('author date', date, first['date'])):
+                if left != kept:
+                    raise Refused(f'group {n}: a hook left {new} with {what} {left}, not {kept}')
+            message = checked(message, f'{n}, as its hooks left it')
+            made.append({'sha': new, 'subject': message.split('\n', 1)[0].strip(), 'from': g['commits']})
+        new_tree = git('rev-parse', f'{new}^{{tree}}').strip()
+        if new_tree != old_tree:
+            raise Refused(f'the folded tip {new} has tree {new_tree}, HEAD has {old_tree}: a hook or the new order '
+                          'changed the content')
+        again = survey(base, details=False)
+        if (any(again[k] != found[k] for k in ('branch', 'head', 'onto'))
+                or [c['sha'] for c in again['commits']] != list(by)):
+            raise Refused('the branch, or what its remotes hold, changed while folding')
+        # Compare-and-swap on the ref alone, nothing between it and that second plan: identical trees leave the index
+        # and the files as they are. One transaction with the backup: the branch never moves without it.
+        swapped = tried('update-ref', '-m', f'fold-commits: {len(named)} commits into {len(groups)}', '--stdin',
+                        input=f'update {ref} {new} {head}\nupdate {backup} {head}\n')
+        # Read back: a hook of the ref transaction can fail the command after the ref moved.
+        now = git('rev-parse', ref).strip()
+        if now != new:
+            raise Refused(f'{ref} is at {now} and was not moved to {new}: {said(swapped)}')
+    finally:
+        left = forget(tmp, tree)
+        if left:
+            print(f"fold.py: could not remove {', '.join(left)}", file=sys.stderr)
+    return {'outcome': 'folded', 'branch': found['branch'], 'onto': found['onto'], 'old': head, 'new': new,
+            'backup': backup, 'groups': made, 'left': left}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('plan').add_argument('--base', required=True)
+    sub.add_parser('apply').add_argument('--groups', required=True)
+    args = parser.parse_args(argv)
+    try:
+        held = [name for name in GIT_LOCATION if name in os.environ]
+        if held:
+            # `worktree add` would check out into a GIT_INDEX_FILE: the caller's index, its staged changes lost
+            raise Refused(f"{', '.join(held)} set: run it outside a git hook")
+        out = survey(args.base) if args.command == 'plan' else fold(args.groups)
+    except Refused as e:
+        print(json.dumps({'outcome': 'refused', 'error': str(e)}))
+        return 2
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
