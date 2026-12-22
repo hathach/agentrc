@@ -494,6 +494,21 @@ class Admission(LockDir):
             threading.Timer(0.2, creator.close).start()
             hil_lock.close_admission(wait=5).close()
 
+    def test_an_interrupt_once_admission_is_held_drops_it(self):
+        """A caller that keeps the KeyboardInterrupt, and so the frame, never keeps ADMISSION closed."""
+        real = hil_lock._flock_wait
+
+        def held_then_interrupted(fd, wait):
+            real(fd, wait)
+            raise KeyboardInterrupt
+        with mock.patch.object(hil_lock, '_flock_wait', held_then_interrupted):
+            try:
+                hil_lock.close_admission()
+            except KeyboardInterrupt as e:
+                kept = e
+        self.assertIsNotNone(kept.__traceback__)
+        hil_lock.close_admission(wait=0).close()
+
 
 class CleanupHolder(LockDir):
     def setUp(self):
@@ -1241,6 +1256,7 @@ class LeftCleanup(LockDir):
             real_pwrite(fd, data, offset)
         full = mock.Mock(side_effect=OSError(28, 'full'))
         for name, patches, left in (
+                ('checking the host fence', {'_refuse_fenced': interrupt}, 'old'),
                 ('logging the leftover', {'_log_append': interrupt}, 'old'),
                 ('writing our record, leftover logged', {'_pwrite_all': at_body}, 'empty'),
                 ('writing our record, leftover not logged', {'_pwrite_all': at_body, '_log_append': full}, 'old'),
@@ -1273,7 +1289,13 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 m.BOARD_LOCK_DIR = sys.argv[2]
 m.LOG_WAIT = 30
-print('taking', flush=True)
+real_wait = m._flock_wait
+
+
+def in_mutex_wait(fd, wait):      # the take's first blocking flock: its cleanup log's mutex, held here
+    print('waiting', flush=True)
+    return real_wait(fd, wait)
+m._flock_wait = in_mutex_wait
 try:
     m.take_board_lock(sys.argv[3], 'selftest')
 except KeyboardInterrupt as e:
@@ -1284,11 +1306,8 @@ sys.stdin.read()
         self.addCleanup(child.wait)
         self.addCleanup(child.stdin.close)
         self.addCleanup(child.stdout.close)
-        self.assertEqual(child.stdout.readline().strip(), 'taking')
-        deadline = time.monotonic() + 10
-        while self.flock_is_free():       # it holds the board's flock while it waits for the mutex
-            self.assertLess(time.monotonic(), deadline)
-            _sleep(0.02)
+        self.assertEqual(child.stdout.readline().strip(), 'waiting')
+        self.assertFalse(self.flock_is_free())       # it holds the board's flock while it waits for the mutex
         child.send_signal(signal.SIGINT)
         self.assertEqual(child.stdout.readline().strip(), 'interrupted')
         self.assertIsNone(child.poll())

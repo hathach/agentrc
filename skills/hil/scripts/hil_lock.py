@@ -262,14 +262,18 @@ def flock_nb(board: str):
     dfd = _open_dir(create=True)
     try:
         fh = os.fdopen(_open_lock_file(dfd, board), 'r+')
+    except BaseException:
+        os.close(dfd)
+        raise
+    try:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             _refuse_fenced(dfd)      # after the flock: a keeper that held it until it died had armed its fence first
-        except (OSError, FenceHeld):
-            fh.close()
-            raise
-    finally:
-        os.close(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:            # an interrupt included: a caller keeping it must not keep the flock (agentrc#663)
+        fh.close()
+        raise
     return fh
 
 
@@ -343,6 +347,9 @@ def close_admission(wait=None):
     except OSError as e:
         fh.close()
         raise _unavailable(e) from e
+    except BaseException:            # an interrupt once held: a caller keeping it must not keep ADMISSION
+        fh.close()
+        raise
     if not held:
         fh.close()
         raise LockUnavailable(f'board lock unavailable: {ADMISSION} still shared after {wait:g} s')
