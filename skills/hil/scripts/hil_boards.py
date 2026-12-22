@@ -38,7 +38,7 @@ resolve_roster(roster) resolves `boards` and `boards-skip`.
 Both raise ValueError naming every problem. board(file, name, parked=) is the resolved entry a roster file
 names `name`, refusing a name no entry or several carry and, unless `parked`, one in `boards-skip`.
 lock_name(entry) is an entry's board lock.
-A flasher is hil_flash.py's (SKILL.md, Flashers) or tinyusb's `wch_uart_loader` (`args` "" or absent); an
+A flasher is hil_flash.py's (FLASHERS.md) or tinyusb's `wch_uart_loader` (`args` "" or absent); an
 `openocd` one may carry `args_program`, the openocd commands tinyusb runs after program or reset.
 
   hil_boards.py roster FILE         the resolved roster as JSON (exit 1 refused, 2 usage)

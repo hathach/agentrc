@@ -421,6 +421,5 @@ Needs PyYAML, pytest and pytest-xdist; `BUILD.md` is the full contract. The pre-
 (`pre-commit install`) runs the same command with `-n 8`, well inside pr-babysit's 540 s hook
 deadline; CI shards it across jobs (`.github/workflows/tests.yml`), and `--shard I/K`
 (`tests/conftest.py`) runs one part of it.
-Where Git for Windows has `core.fsmonitor=true` (an installer option), each
-temporary test repository leaves a `git fsmonitor--daemon` behind; run the suite
-with `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false`.
+The suite turns `core.fsmonitor` off for every git it runs (`tests/helpers.py`), so
+Git for Windows' installer option leaves no `git fsmonitor--daemon` behind.

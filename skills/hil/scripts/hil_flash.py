@@ -10,7 +10,7 @@ through `run` (default hil_process.run_cmd, the instance loaded here as
 `run(argv, cwd=..., env=..., timeout=...)`, so a caller injects its own runner and never
 parses a shell string. Every operation takes `timeout` explicitly. A flash or reset returns
 an Operation of its Attempts; what their kinds, cleanup and receipts mean to a caller is the
-`hil` skill's (SKILL.md, Flashers).
+`hil` skill's (FLASHERS.md).
 """
 
 from __future__ import annotations

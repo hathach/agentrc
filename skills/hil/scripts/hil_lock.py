@@ -97,8 +97,9 @@ class RecoveryBlocked(BoardLocked):
 
 class FenceHeld(RecoveryBlocked):
     """A hil_reserve keeper's host fence is in the lock dir: its command, or a descendant of it, may still
-    change the rig, so no lock is taken or created, never waited on. It goes with that keeper's checked end;
-    one whose keeper is gone before proving its command's subtree ended stays until the host reboots."""
+    change the rig, so no lock is taken, never waited on, though a missing lock file may be created first.
+    It goes with that keeper's checked end; one whose keeper is gone before proving its command's subtree
+    ended stays until the host reboots."""
 
 
 class ReleaseRefused(RuntimeError):
@@ -1108,7 +1109,8 @@ def _live_survivors(receipt) -> list:
 
 def _session_running(receipt) -> bool:
     """Whether the retained session `receipt` (its path, or the record kept in its place) is not
-    closed and a process with its pid and start time lives (hil_openocd_esp_receipt's `running`)."""
+    closed and a process with its pid and start time lives: hil_openocd_esp_receipt's `running`, but for
+    an unreadable /proc entry, which that counts as running and this does not."""
     rec = _read_session_receipt(receipt)[0] if isinstance(receipt, str) else receipt
     if not isinstance(rec, dict) or rec.get('closed') is not False:
         return False

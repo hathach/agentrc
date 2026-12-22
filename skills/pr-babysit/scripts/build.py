@@ -60,8 +60,8 @@ process below it along, one in a session of its own included (on Linux; on
 other POSIX hosts its process group, on Windows its process tree), and one
 still running after is an error that no later call builds over while it runs. DIR
 holds one request: other arguments, or another HEAD, are an error; a finished
-build whose HEAD or sources have changed since, or that was abandoned, is set
-aside and built again.
+build whose sources have changed since, or that was abandoned, is set aside and
+built again.
 """
 
 import argparse
