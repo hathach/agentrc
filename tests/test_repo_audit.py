@@ -2012,6 +2012,33 @@ class Coverage(unittest.TestCase):
         self.assertIn('tests/test_m.py::test_two', (self.out / 'tests.txt').read_text())
         self.assertTrue(json.loads((self.out / 'overlap.json').read_text())['tests_inventory'])
 
+    def test_inherited_pytest_addopts_do_not_narrow_the_measured_suite(self):
+        code, _, err = self.coverage('--tests', 'tests', env={'PYTEST_ADDOPTS': '-k test_one'})
+        self.assertEqual(code, 0, err)
+        self.assertIn('tests/test_m.py::test_two', (self.out / 'tests.txt').read_text())
+        self.assertEqual(json.loads((self.out / 'overlap.json').read_text())['modules']['test_m']['measured'], 2)
+
+    def test_an_untracked_test_hidden_from_status_is_refused(self):
+        self.repo.git('config', 'status.showUntrackedFiles', 'no')
+        (self.repo.path / 'tests' / 'test_extra.py').write_text('def test_extra():\n    pass\n')
+        code, _, err = self.coverage('--tests', 'tests')
+        self.assertEqual((code, 'uncommitted paths (first: tests/test_extra.py)' in err), (2, True), err)
+        self.assertFalse((self.out / 'tests.txt').exists())
+
+    def test_an_interrupted_run_records_incomplete_provenance(self):
+        real = subprocess.run
+
+        def interrupted(argv, **kw):
+            if 'coverage' in argv and 'run' in argv:
+                raise KeyboardInterrupt
+            return real(argv, **kw)
+        with mock.patch.object(audit.subprocess, 'run', interrupted), self.assertRaises(KeyboardInterrupt):
+            audit.main(['coverage', '--run', str(self.out), '--repo', str(self.repo.path), '--tests', 'tests'])
+        prov = self.provenance()
+        self.assertEqual((prov['complete'], prov['problems'], prov['pytest_exit'], prov['revision']),
+                         (False, ['interrupted'], None, self.head))
+        self.assertFalse((self.out / 'overlap.json').exists())
+
     def test_a_collection_without_node_ids_is_refused(self):
         real = subprocess.run
 

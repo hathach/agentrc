@@ -62,15 +62,16 @@ to its top level. It collects `pytest --collect-only PATH`, refused unless it li
 DIR/tests.txt, writes DIR/coverage.rc (dynamic_context = test_function, branch = True, data in DIR/.coverage) and runs
 `coverage run -m pytest PATH` there, serially and in-process: subprocesses are not measured, and a suite whose
 configuration passes -n fails collection. Both pytest runs take -p no:cacheprovider -p no:xdist --verbosity=-1, which,
-last, overrides any -q or -v in addopts or PYTEST_ADDOPTS, and an environment without COVERAGE_* variables, so none
-redirects the data or the configuration or starts subprocess measurement. Then it writes DIR/provenance.json
-{complete, problems, revision, tests, command, scope, pytest_exit, coverage, pytest, python} and, when complete, runs
-coverage_overlap.py into DIR/overlap.json, printing its table. A pytest run that exits non-zero, writes no data, or
-whose checkout left start_head or changed a tracked path meanwhile keeps DIR/.coverage but records complete false
-with those problems, runs no overlap and exits 1. It refuses, writing nothing, a DIR without run.json or already
-holding an output (a dangling link included), a checkout that is not the run's at start_head or is dirty, coverage or
-pytest not installed for this Python, and a collection that fails. Exit 0 done, 1 incomplete, 2 refused
-(coverage_overlap's refusal included).
+last, overrides any -q or -v in addopts, and an environment without COVERAGE_* variables or PYTEST_ADDOPTS, so none
+redirects the data or the configuration, starts subprocess measurement or narrows the suite. Then it writes
+DIR/provenance.json {complete, problems, revision, tests, command, scope, pytest_exit, coverage, pytest, python} and,
+when complete, runs coverage_overlap.py into DIR/overlap.json, printing its table. A pytest run that exits non-zero,
+writes no data, or whose checkout left start_head or changed a tracked path meanwhile keeps DIR/.coverage but records
+complete false with those problems, runs no overlap and exits 1; an interrupt of that run records complete false with
+the problem interrupted and pytest_exit null, then ends the command. It refuses, writing nothing, a DIR without
+run.json or already holding an output (a dangling link included), a checkout that is not the run's at start_head or is
+dirty, coverage or pytest not installed for this Python, and a collection that fails. Exit 0 done, 1 incomplete, 2
+refused (coverage_overlap's refusal included).
 
 FILE is one JSON object; a field the schema does not name is refused at any depth:
   range       "<base>..<R>" in full SHAs: the run's range, so a review written before R moved refuses
@@ -1390,8 +1391,8 @@ def measured_checkout(repo, head, untracked=True):
     now = git(repo, 'rev-parse', 'HEAD').stdout.strip()
     if now != head:
         problems.append(f'HEAD of {repo} is {now[:12]}, not the run\'s start head {head[:12]}')
-    dirty = [s[3:] for s in git(repo, '--no-optional-locks', 'status', '--porcelain').stdout.splitlines()
-             if untracked or not s.startswith('??')]
+    dirty = [s[3:] for s in git(repo, '--no-optional-locks', 'status', '--porcelain', '--untracked-files=all')
+             .stdout.splitlines() if untracked or not s.startswith('??')]
     if dirty:
         problems.append(f'{repo} has {len(dirty)} uncommitted paths (first: {dirty[0]})')
     return problems
@@ -1411,7 +1412,7 @@ def coverage(args):
     if problems:
         raise Refused('\n'.join(problems))
     versions = {name: installed(name) for name in ('coverage', 'pytest')}
-    env = {k: v for k, v in os.environ.items() if not k.startswith('COVERAGE_')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('COVERAGE_') and k != 'PYTEST_ADDOPTS'}
     listed = subprocess.run([sys.executable, '-m', 'pytest', '--collect-only', *PYTEST_OPTS, args.tests], cwd=repo,
                             env=env, capture_output=True, text=True, encoding='utf-8', errors='replace')
     if listed.returncode:
@@ -1426,15 +1427,22 @@ def coverage(args):
     create(rc, f'[run]\ndynamic_context = test_function\nbranch = True\ndata_file = {out / ".coverage"}\n')
     command = [sys.executable, '-m', 'coverage', 'run', f'--rcfile={rc}', '-m', 'pytest', *PYTEST_OPTS, args.tests]
     sys.stdout.flush()
-    measured = subprocess.run(command, cwd=repo, env=env)
+
+    def record(problems, exit_code):
+        prov = {'complete': not problems, 'problems': problems, 'revision': head, 'tests': args.tests,
+                'command': command, 'scope': 'serial, in-process only: subprocesses and xdist workers are not measured',
+                'pytest_exit': exit_code, **versions, 'python': platform.python_version()}
+        create(out / 'provenance.json', json.dumps(prov, indent=1) + '\n')
+    try:
+        measured = subprocess.run(command, cwd=repo, env=env)
+    except KeyboardInterrupt:
+        record(['interrupted'], None)
+        raise
     problems = [f'pytest exited {measured.returncode}'] if measured.returncode else []
     if not (out / '.coverage').is_file():
         problems.append('coverage wrote no data')
     problems += measured_checkout(repo, head, untracked=False)
-    prov = {'complete': not problems, 'problems': problems, 'revision': head, 'tests': args.tests,
-            'command': command, 'scope': 'serial, in-process only: subprocesses and xdist workers are not measured',
-            'pytest_exit': measured.returncode, **versions, 'python': platform.python_version()}
-    create(out / 'provenance.json', json.dumps(prov, indent=1) + '\n')
+    record(problems, measured.returncode)
     if problems:
         for problem in problems:
             print(f'incomplete: {problem}', file=sys.stderr)
