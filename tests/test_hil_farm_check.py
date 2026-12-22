@@ -564,7 +564,7 @@ class Engine(unittest.TestCase):
         self.addCleanup(signal.signal, signal.SIGINT, prev)
         lines, first = inspect.getsourcelines(eng.check_board)
         after = first + next(i for i, line in enumerate(lines) if line.strip() == '_reset(profile, ctx, board, row)')
-        end = first + next(i for i, line in enumerate(lines) if line.strip().startswith('except hil_lock.BoardBusy'))
+        end = first + next(i for i, line in enumerate(lines) if line.strip().startswith('except hil_lock.RecoveryBlocked'))
         codes, seen, fired = (eng.check_board.__code__, eng._verdict.__code__), [], []
 
         def local(frame, event, arg):

@@ -291,7 +291,7 @@ def usb_absent(vid_pid=None, serial=None, vid=None, timeout=SYSFS_READ_GRACE) ->
     if serial is None:
         return not usb_devices(vid_pid, vid)
     for _, sn in _with_serials(vid_pid, vid, timeout):
-        if sn is None or serial is None or sn.lower() == serial.lower():
+        if sn is None or sn.lower() == serial.lower():
             return False
     return True
 
