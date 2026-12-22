@@ -65,6 +65,7 @@ CHIEF_DENY = ('Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)',
               'Bash(gh pr review *--approve*)', 'Bash(gh pr review -a*)', 'Bash(gh pr review * -a*)',
               'Bash(gh api *reviews/*/dismissals*)', 'Bash(gh api *event=APPROVE*)')
 MARKER = 'chief: '
+TICKED = re.compile(f'^`({MARKER}[^`\n]*)`?', re.M)   # chief sometimes puts the line, or its event, in a code span
 TASK_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/#-]{0,159}')
 RELAUNCH = [sys.executable, *sys.orig_argv[1:], '--_detached']   # this command again, as the launcher
 HELD = []   # the run.lock this launcher holds until it exits
@@ -715,7 +716,7 @@ def launch(a, task):
                                 progress.line('note: ' + ' '.join(note.splitlines()))
                             if block.get('type') != 'text':
                                 continue
-                            text = block['text'].lstrip('\n')
+                            text = TICKED.sub(r'\1', block['text'].lstrip('\n'))
                             if msg.get('id') not in seen:   # the message's first text: where a status line goes
                                 seen.add(msg.get('id'))
                                 first, _, text = text.partition('\n')
