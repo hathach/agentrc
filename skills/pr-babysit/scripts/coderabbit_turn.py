@@ -36,7 +36,7 @@ from datetime import timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from facts import Unusable, read_record, utc  # noqa: E402
+from facts import Unusable, fsync_dir, read_record, utc  # noqa: E402
 from harvest import stamp  # noqa: E402
 
 VERSION = 1
@@ -90,10 +90,13 @@ def valid(record):
 
 
 def load(path):
-    """The record at PATH, an empty one when there is none yet."""
+    """The record at PATH, an empty one when there is none yet, the directories locked() made for it then durable, so a
+    first claim survives a host crash; on every such call, as an earlier one may have stopped before its sync."""
     record = read_record(path)
     # A file holding JSON null reads as None too, and is no empty record.
     if record is None and not path.exists():
+        for parent in path.parents[1:4]:  # pr-babysit/, agentrc/ and the state home; write_record syncs coderabbit/
+            fsync_dir(parent)
         return {'version': VERSION, 'asked': None, 'entries': {}}
     if not valid(record):
         raise Unusable(f'{path} does not read as a CodeRabbit turn record: nothing is asked until it is repaired or moved aside')

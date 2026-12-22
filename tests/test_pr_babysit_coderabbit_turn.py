@@ -61,6 +61,24 @@ class Load(unittest.TestCase):
         facts.write_record(self.path, record)
         self.assertEqual(turn.load(self.path), record)
 
+    @unittest.skipIf(os.name == 'nt', 'Windows has no directory fsync')
+    def test_the_directories_made_for_a_first_record_reach_the_disk_before_it_is_written(self):
+        state, synced, real = tmpdir(self), [], os.fsync
+        with mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(state)}):
+            path = turn.record_path('o/r')
+
+        def loads():
+            synced.clear()
+            with mock.patch.object(os, 'fsync', lambda fd: (synced.append(os.fstat(fd).st_ino), real(fd))), facts.locked(path):
+                turn.load(path)
+            return list(synced)
+        first = loads()
+        holders = [d.stat().st_ino for d in (state / 'agentrc/pr-babysit', state / 'agentrc', state)]
+        self.assertEqual(first, holders, 'each new directory in its parent')
+        self.assertEqual(loads(), holders, 'again while there is no record: an earlier call may have stopped before its sync')
+        facts.write_record(path, empty())
+        self.assertEqual(loads(), [])
+
     def test_a_record_of_another_shape_is_refused_never_emptied(self):
         entry = {'head': HEAD, 'joined': turn.iso(at(0)), 'seen': turn.iso(at(0)), 'due': turn.iso(at(1)), 'again': turn.iso(at(1))}
         good = {'version': 1, 'asked': {'at': turn.iso(at(0)), 'key': A, 'head': HEAD, 'commentId': None}, 'entries': {A: entry}}
