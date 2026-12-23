@@ -37,9 +37,10 @@ beside this skill), a core.hooksPath that is empty, holds `..`, or is relative a
 untracked or ignored under it, with no link or special file on its way or under it, and the same names, bytes and
 executability in every group's rebuilt tree as in the checkout (a layout the script cannot prove is left to the user;
 what a hook reads outside that folder is not compared), a temporary worktree that would run another hooks folder than
-the checkout (a conditional include), a hooks path, the name of a remote or of a ref the fold reads, a
-fetch refspec, or a commit's author or message once git re-encodes it, that is not UTF-8, a given message UTF-8 cannot
-encode (a lone surrogate), and git's location variables set (GIT_DIR, GIT_INDEX_FILE, ...: a hook's environment).
+the checkout for any group's commit (a conditional include, a hook that sets core.hooksPath), a hooks path, the name of
+a remote or of a ref the fold reads, a fetch refspec, or a commit's author or message once git re-encodes it, that is
+not UTF-8, a given message UTF-8 cannot encode (a lone surrogate), and git's location variables set (GIT_DIR,
+GIT_INDEX_FILE, ...: a hook's environment).
 
 stdout ends with one JSON line. plan: {"outcome": "planned" | "nothing", "branch", "base", "head", "onto", "commits":
 [{"sha", "subject", "author", "date", "paths"}], "remotes", "alsoOn"}, onto the parent the range would be rebuilt on,
@@ -433,10 +434,6 @@ def fold(path):
     try:
         # Locked till forget: another session's prune could drop the entry while a hook runs in it.
         git(*no_hooks, 'worktree', 'add', '--lock', '--detach', '--quiet', tree, found['onto'])
-        # Not pinned with -c: git hands it to every process a hook starts (GIT_CONFIG_PARAMETERS), so a hook's own git
-        # runs in another repository would run these hooks too.
-        if not same_folder(there := hooks_folder(tree), os.path.join(tree, rel) if rel else hooks):
-            raise Refused(f'the temporary worktree would run the hooks in {there}, not {hooks}')
         for n, (g, message) in enumerate(zip(groups, messages), 1):
             for sha in g['commits']:
                 picked = tried(*no_hooks, 'cherry-pick', '--no-commit', sha, cwd=tree)
@@ -453,6 +450,11 @@ def fold(path):
             first = by[g['commits'][0]]
             # verbatim: a commit.cleanup of strip would drop a kept message's # lines
             cleanup = () if 'message' in g else ('--cleanup=verbatim',)
+            # Compared for every group: an earlier group's hook can set core.hooksPath, a pick can repoint a link on it.
+            # Not pinned with -c: git hands it to every process a hook starts (GIT_CONFIG_PARAMETERS), so a hook's own
+            # git runs in another repository would run these hooks too.
+            if not same_folder(there := hooks_folder(tree), os.path.join(tree, rel) if rel else hooks):
+                raise Refused(f'group {n}: the temporary worktree would run the hooks in {there}, not {hooks}')
             # commitEncoding: the message file and the author are UTF-8, whatever the config would label them
             committed = tried('-c', 'i18n.commitEncoding=UTF-8', 'commit', '--quiet',
                               *cleanup, '-F', os.path.join(tmp, 'message'), f"--author={first['author']}",

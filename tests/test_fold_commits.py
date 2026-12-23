@@ -566,6 +566,36 @@ class FoldTest(unittest.TestCase):
         self.git('config', 'includeIf.onbranch:task.path', str(include))
         self.refused(self.apply(commits), 'the temporary worktree would run the hooks in')
 
+    def test_a_hook_that_switches_the_hooks_path_refuses_the_next_group(self):
+        reader, parser, fix_reader, fix_parser = self.series()
+        first, second = tmpdir(self) / 'first', tmpdir(self) / 'second'
+        for folder, body in ((first, f'git config core.hooksPath "{second.as_posix()}"'), (second, 'exit 0')):
+            folder.mkdir()
+            (folder / 'pre-commit').write_text(f'#!/bin/sh\n{body}\n')
+            (folder / 'pre-commit').chmod(0o755)
+        self.git('config', 'core.hooksPath', first.as_posix())
+        self.refused(self.apply([reader, fix_reader], [parser, fix_parser]),
+                     'group 2: the temporary worktree would run the hooks in', 'second')
+
+    def test_a_group_that_repoints_the_hooks_alias_refuses(self):
+        self.tracked_hooks(body='exit 0')
+        self.link('h', '.hooks')
+        if not os.path.islink(self.repo / 'h'):
+            self.skipTest('core.symlinks=false: no link to follow')
+        self.base = self.commit('alias the hooks')
+        self.git('push', '-q', 'origin', 'task:main')
+        commits = [self.commit('one', b='1\n'), self.commit('fix one', b='1\n2\n')]
+        self.link('h', 'none')
+        self.git('commit', '-q', '-m', 'repoint the alias')
+        commits.append(self.head())
+        include = tmpdir(self) / 'hooks.inc'
+        include.write_text('[core]\n\thooksPath = .hooks\n', encoding='utf-8')
+        # the checkout's branch reads .hooks, the detached temporary worktree h
+        self.git('config', 'core.hooksPath', 'h')
+        self.git('config', 'includeIf.onbranch:task.path', str(include))
+        self.refused(self.apply(commits[:2], commits[2:]),
+                     'group 2: the temporary worktree would run the hooks in')
+
     def test_a_linked_checkout_runs_the_shared_hooks(self):
         lane = tmpdir(self) / 'lane'
         self.git('worktree', 'add', '-q', '-b', 'lane', str(lane), self.base)
