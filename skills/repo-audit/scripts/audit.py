@@ -6,6 +6,7 @@
                  [--out DIR]
   audit.py finish --run DIR --head REF --review FILE [--repo PATH]
   audit.py report --repo PATH --head E --results FILE
+  audit.py coverage --run DIR --tests PATH [--repo PATH]
 
 The record is `.claude/audit.json`, committed by the audit PR as its last commit P (parent R, the reviewed head).
 check verifies it at --head: schema and identity (the root commits of --head); E, the last commit on head's
@@ -55,6 +56,23 @@ setup-git sets one), never from a GIT_ASKPASS or core.askPass program; it refuse
 the helpers it started (git-remote-https, ssh) with it then and on an interrupt. A fetch reporting
 progress runs on until FETCH_TIMEOUT; one that reports none for TIMEOUT seconds, on any transport, is refused.
 
+coverage measures a pytest suite's per-test Python coverage at the run's start head, in the checkout at --repo
+(default .), which must be the run's repository, at start_head and clean, untracked paths included. PATH is relative
+to its top level. It collects `pytest --collect-only PATH`, refused unless it lists node ids (path::name), into
+DIR/tests.txt, writes DIR/coverage.rc (dynamic_context = test_function, branch = True, data in DIR/.coverage) and runs
+`coverage run -m pytest PATH` there, serially and in-process: subprocesses are not measured, and a suite whose
+configuration passes -n fails collection. Both pytest runs take -p no:cacheprovider -p no:xdist --verbosity=-1, which,
+last, overrides any -q or -v in addopts, and an environment without COVERAGE_* variables or PYTEST_ADDOPTS, so none
+redirects the data or the configuration, starts subprocess measurement or narrows the suite. Then it writes
+DIR/provenance.json {complete, problems, revision, tests, command, scope, pytest_exit, coverage, pytest, python} and,
+when complete, runs coverage_overlap.py into DIR/overlap.json, printing its table. A pytest run that exits non-zero,
+writes no data, or whose checkout left start_head or changed a tracked path meanwhile keeps DIR/.coverage but records
+complete false with those problems, runs no overlap and exits 1; an interrupt of that run records complete false with
+the problem interrupted and pytest_exit null, then ends the command. It refuses, writing nothing, a DIR without
+run.json or already holding an output (a dangling link included), a checkout that is not the run's at start_head or is
+dirty, coverage or pytest not installed for this Python, and a collection that fails. Exit 0 done, 1 incomplete, 2
+refused (coverage_overlap's refusal included).
+
 FILE is one JSON object; a field the schema does not name is refused at any depth:
   range       "<base>..<R>" in full SHAs: the run's range, so a review written before R moved refuses
   pr          {repo: "owner/name" of the base repository, number}
@@ -86,8 +104,10 @@ import argparse
 import codecs
 import datetime
 import hashlib
+import importlib.metadata
 import json
 import os
+import platform
 import re
 import secrets
 import signal
@@ -1156,7 +1176,6 @@ def start(args):
     else:
         key = hashlib.sha256('\n'.join(roots).encode()).hexdigest()[:12]
         out = state_dir() / key / f'{time.strftime("%Y%m%dT%H%M%S")}-{secrets.token_hex(3)}'
-    out.mkdir(parents=True, exist_ok=False, mode=0o700)
     status = git(repo, '--no-optional-locks', 'status', '--porcelain').stdout.splitlines()
     tool = Path(__file__).resolve().parent
     tool_rev = git(tool, 'rev-parse', 'HEAD', check=False).stdout.strip() or None
@@ -1164,6 +1183,7 @@ def start(args):
            'start_head': head, 'since': since, 'until': until, 'tool_revision': tool_rev,
            'dirty': sum(not s.startswith('??') for s in status), 'untracked': sum(s.startswith('??') for s in status)}
     inv = inventory(repo, base, head)
+    out.mkdir(parents=True, exist_ok=False, mode=0o700)
     create(out / 'inventory.json', json.dumps(inv, indent=1) + '\n')
     create(out / 'carried.json', json.dumps(carried, indent=1) + '\n')
     # last: a run.json means start wrote the others; unsynced, a crash can still lose them (finish refuses a lost
@@ -1271,12 +1291,18 @@ def checkout_problems(repo, run, record, reviewed):
     return problems
 
 
-def finish(args):
-    out = Path(args.run)
+def read_run(out):
+    if not (out / 'run.json').is_file():
+        raise Refused(f'{out} has no run.json: not a run dir audit.py start completed')
     run = read_json(out / 'run.json')
     if not isinstance(run, dict) or run.get('format') != RUN_FORMAT:
         raise Refused(f'{out} is a run of an older audit.py: start again')
-    require(run, out / 'run.json', RUN_FIELDS)
+    return require(run, out / 'run.json', RUN_FIELDS)
+
+
+def finish(args):
+    out = Path(args.run)
+    run = read_run(out)
     if not (out / 'carried.json').is_file():
         raise Refused(f'{out} has no carried.json: start did not complete; start again')
     prior = require(read_json(out / 'carried.json'), out / 'carried.json', CARRIED_FIELDS)
@@ -1348,6 +1374,89 @@ def finish(args):
     return 0
 
 
+COVERAGE_OUTPUTS = ('coverage.rc', '.coverage', 'tests.txt', 'provenance.json', 'overlap.json')
+PYTEST_OPTS = ('-p', 'no:cacheprovider', '-p', 'no:xdist', '--verbosity=-1')
+
+
+def installed(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        raise Refused(f'{name} is not installed for {sys.executable}') from None
+
+
+def measured_checkout(repo, head, untracked=True):
+    """Why the checkout is not head as committed; untracked paths count unless untracked is False."""
+    problems = []
+    now = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    if now != head:
+        problems.append(f'HEAD of {repo} is {now[:12]}, not the run\'s start head {head[:12]}')
+    dirty = [s[3:] for s in git(repo, '--no-optional-locks', 'status', '--porcelain', '--untracked-files=all')
+             .stdout.splitlines() if untracked or not s.startswith('??')]
+    if dirty:
+        problems.append(f'{repo} has {len(dirty)} uncommitted paths (first: {dirty[0]})')
+    return problems
+
+
+def coverage(args):
+    out = Path(args.run).resolve()
+    run = read_run(out)
+    held = [n for n in COVERAGE_OUTPUTS if os.path.lexists(out / n)]
+    if held:
+        raise Refused(f'{out} already holds {", ".join(held)}: remove them to measure again')
+    repo = toplevel(args.repo)
+    head = run['start_head']
+    if identity(repo, 'HEAD') != run['identity']:
+        raise Refused(f'{repo} is not the repository this run audited')
+    problems = measured_checkout(repo, head)
+    if problems:
+        raise Refused('\n'.join(problems))
+    versions = {name: installed(name) for name in ('coverage', 'pytest')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('COVERAGE_') and k != 'PYTEST_ADDOPTS'}
+    listed = subprocess.run([sys.executable, '-m', 'pytest', '--collect-only', *PYTEST_OPTS, args.tests], cwd=repo,
+                            env=env, capture_output=True, text=True, encoding='utf-8', errors='replace')
+    if listed.returncode:
+        why = '\n'.join((listed.stdout + listed.stderr).strip().splitlines()[-10:])
+        raise Refused(f'pytest --collect-only {args.tests} exited {listed.returncode}:\n{why}')
+    nodes = listed.stdout.lstrip('\n').split('\n\n')[0].splitlines()     # the ids, then a blank line and the count
+    odd = [n for n in nodes if '::' not in n] if nodes else ['(none)']
+    if odd:
+        raise Refused(f'pytest --collect-only {args.tests} printed {odd[0]!r}, not a node id (path::name)')
+    create(out / 'tests.txt', listed.stdout)
+    rc = out / 'coverage.rc'
+    create(rc, f'[run]\ndynamic_context = test_function\nbranch = True\ndata_file = {out / ".coverage"}\n')
+    command = [sys.executable, '-m', 'coverage', 'run', f'--rcfile={rc}', '-m', 'pytest', *PYTEST_OPTS, args.tests]
+    sys.stdout.flush()
+
+    def record(problems, exit_code):
+        prov = {'complete': not problems, 'problems': problems, 'revision': head, 'tests': args.tests,
+                'command': command, 'scope': 'serial, in-process only: subprocesses and xdist workers are not measured',
+                'pytest_exit': exit_code, **versions, 'python': platform.python_version()}
+        create(out / 'provenance.json', json.dumps(prov, indent=1) + '\n')
+    try:
+        measured = subprocess.run(command, cwd=repo, env=env)
+    except KeyboardInterrupt:
+        record(['interrupted'], None)
+        raise
+    problems = [f'pytest exited {measured.returncode}'] if measured.returncode else []
+    if not (out / '.coverage').is_file():
+        problems.append('coverage wrote no data')
+    problems += measured_checkout(repo, head, untracked=False)
+    record(problems, measured.returncode)
+    if problems:
+        for problem in problems:
+            print(f'incomplete: {problem}', file=sys.stderr)
+        print(f'kept {out / ".coverage"}; {out / "provenance.json"} records it incomplete', file=sys.stderr)
+        return 1
+    overlap = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / 'coverage_overlap.py'),
+                              '--repo', str(repo), '--data', str(out / '.coverage'), '--tests', str(out / 'tests.txt'),
+                              '--out', str(out / 'overlap.json')],
+                             env=env, capture_output=True, text=True, encoding='utf-8', errors='replace')
+    print(overlap.stdout, end='')
+    print(overlap.stderr, end='', file=sys.stderr)
+    return 0 if overlap.returncode == 0 else 2
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -1371,12 +1480,17 @@ def main(argv=None):
     r.add_argument('--repo', required=True)
     r.add_argument('--head', required=True)
     r.add_argument('--results', required=True)
+    v = sub.add_parser('coverage')
+    v.add_argument('--run', required=True)
+    v.add_argument('--tests', required=True)
+    v.add_argument('--repo', default='.')
     args = p.parse_args(argv)
     if hasattr(sys.stdout, 'reconfigure'):
         # the record is UTF-8 whatever the console code page; no \r\n added past the comment limit on Windows
         sys.stdout.reconfigure(encoding='utf-8', newline='\n')
     try:
-        return {'check': check, 'start': start, 'finish': finish, 'report': report}[args.cmd](args)
+        return {'check': check, 'start': start, 'finish': finish, 'report': report,
+                'coverage': coverage}[args.cmd](args)
     except (Refused, FileExistsError, FileNotFoundError) as e:
         print(f'refused: {e}', file=sys.stderr)
         return 2

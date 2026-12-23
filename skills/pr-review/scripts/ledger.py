@@ -532,7 +532,7 @@ def anchor(draft, merge_base, head):
             inline.append(c)
         else:
             moved.append({**c, 'renderedLine': f"- `{c['path']}:{c['line']}` {c['body'].split(chr(10))[0]}"})
-    body = '\n\n'.join(x for x in (draft['body'], moved_section(moved)) if x) if moved else draft['body']
+    body = '\n\n'.join(x for x in (draft['body'], moved_section(moved)) if x)
     return {**draft, 'body': body, 'comments': inline, 'moved': moved}
 
 

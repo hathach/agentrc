@@ -20,9 +20,6 @@ reply = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reply)
 
 REPO, PR, ME = 'o/r', 7, 'hathach'
-# A gh stand-in that echoes stdin and appends UTF-8 text: a real process, so the pipe decoding is the script's own.
-ECHO = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read() + ' ✓ 修复'.encode())"
-STRAY = "import sys; sys.stdout.buffer.write(b'ok \\xff'); sys.stderr.buffer.write(b'err \\xfe'); sys.exit(1)"
 GH = reply.gh  # the real one: ReplyCase patches it
 
 
@@ -1362,15 +1359,9 @@ class EncodingTest(ReplyCase):
         path = self.json_file({'replies': [{'commentId': 1, 'body': body, 'digest': reply.fnv1a(body)}]})
         self.assertEqual(reply.load_entries(path, 'replies', 'manifest', reply.check_reply)[0]['body'], body)
 
-    def test_gh_output_is_read_as_utf8(self):
-        real = subprocess.run
-        with mock.patch.object(reply.subprocess, 'run', lambda argv, **kw: real([sys.executable, '-c', ECHO], **kw)):
-            self.assertEqual(GH(['api'], '{"body": "é"}'), (0, '{"body": "é"} ✓ 修复', ''))
-
-    def test_a_byte_gh_prints_that_is_not_utf8_is_replaced_not_raised(self):
-        real = subprocess.run
-        with mock.patch.object(reply.subprocess, 'run', lambda argv, **kw: real([sys.executable, '-c', STRAY], **kw)):
-            self.assertEqual(GH(['api']), (1, 'ok �', 'err �'))
+    def test_gh_is_lib_gh_cli(self):
+        # its UTF-8 reading is tests/test_gh_cli.py's
+        self.assertEqual(GH.__module__, 'gh_cli')
 
     def test_a_refusal_prints_utf8_whatever_the_console(self):
         path = self.json_file({'replies': [{'commentId': 1, 'body': '修复 🙂'}]})

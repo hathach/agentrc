@@ -6,7 +6,6 @@ The rig gets binaries only: the library's contract files, the roster, the build 
 agentrc closure the harness loads, each pinned by digest in manifest.json, in a create-only attempt dir
 <P.REMOTE_BASE>/<run-id> (agentrc hil_remote_core). Local records and collections live under P.REMOTE_RUNS.
 The inner agentrc/manifest.json is agentrc_source's frozen identity, itself pinned in the outer manifest's files.
-The outer agentrc {commit, dirty} remains readable by older consumer bootstraps.
 
 A library's `hil_remote.py` calls run(profile, argv) with its HIL profile (arduino_hil.py), which adds:
 
@@ -151,8 +150,7 @@ def seal(into, digests, head, checkout):
     drift = core.checkout_drift(P.ROOT, checkout) + B.submodule_problems({'submodules': B.submodules()})
     if drift:
         core.fail(f'the checkout moved while it was copied: {"; ".join(drift)}')
-    core.write_json(into / MANIFEST, {'head': head, 'files': digests, 'agentrc': {
-        'commit': B.P.AGENTRC['commit'], 'dirty': B.P.AGENTRC['dirty']}})
+    core.write_json(into / MANIFEST, {'head': head, 'files': digests})
 
 
 def pack(into, roster, records, head, bundle=None):

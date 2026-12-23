@@ -97,8 +97,9 @@ class RecoveryBlocked(BoardLocked):
 
 class FenceHeld(RecoveryBlocked):
     """A hil_reserve keeper's host fence is in the lock dir: its command, or a descendant of it, may still
-    change the rig, so no lock is taken or created, never waited on. It goes with that keeper's checked end;
-    one whose keeper is gone before proving its command's subtree ended stays until the host reboots."""
+    change the rig, so no lock is taken, never waited on, though a missing lock file may be created first.
+    It goes with that keeper's checked end; one whose keeper is gone before proving its command's subtree
+    ended stays until the host reboots."""
 
 
 class ReleaseRefused(RuntimeError):
@@ -262,14 +263,18 @@ def flock_nb(board: str):
     dfd = _open_dir(create=True)
     try:
         fh = os.fdopen(_open_lock_file(dfd, board), 'r+')
+    except BaseException:
+        os.close(dfd)
+        raise
+    try:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             _refuse_fenced(dfd)      # after the flock: a keeper that held it until it died had armed its fence first
-        except (OSError, FenceHeld):
-            fh.close()
-            raise
-    finally:
-        os.close(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:            # an interrupt included: a caller keeping it must not keep the flock (agentrc#663)
+        fh.close()
+        raise
     return fh
 
 
@@ -343,6 +348,9 @@ def close_admission(wait=None):
     except OSError as e:
         fh.close()
         raise _unavailable(e) from e
+    except BaseException:            # an interrupt once held: a caller keeping it must not keep ADMISSION
+        fh.close()
+        raise
     if not held:
         fh.close()
         raise LockUnavailable(f'board lock unavailable: {ADMISSION} still shared after {wait:g} s')
@@ -1101,7 +1109,8 @@ def _live_survivors(receipt) -> list:
 
 def _session_running(receipt) -> bool:
     """Whether the retained session `receipt` (its path, or the record kept in its place) is not
-    closed and a process with its pid and start time lives (hil_openocd_esp_receipt's `running`)."""
+    closed and a process with its pid and start time lives: hil_openocd_esp_receipt's `running`, but for
+    an unreadable /proc entry, which that counts as running and this does not."""
     rec = _read_session_receipt(receipt)[0] if isinstance(receipt, str) else receipt
     if not isinstance(rec, dict) or rec.get('closed') is not False:
         return False

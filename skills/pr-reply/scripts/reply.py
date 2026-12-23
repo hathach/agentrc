@@ -118,7 +118,6 @@ of a model's copy.
 import argparse
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -127,6 +126,7 @@ import comment_digest  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
 import attribution  # noqa: E402
 import gh_repo  # noqa: E402
+from gh_cli import gh  # noqa: E402
 from gh_reads import reads_as_sent  # noqa: E402
 from seal import RATE_LIMITED, emit, fnv1a, sealed  # noqa: E402
 
@@ -140,12 +140,6 @@ TRUSTED = ('OWNER', 'MEMBER', 'COLLABORATOR')  # harvest.py's: who a run must no
 
 class ApiError(Exception):
     pass
-
-
-def gh(args, stdin=None):
-    # replace: a stray byte must reach the error and read-back paths, not raise past them
-    r = subprocess.run(['gh', *args], input=stdin, capture_output=True, encoding='utf-8', errors='replace')
-    return r.returncode, r.stdout, r.stderr
 
 
 def failure(out, err):

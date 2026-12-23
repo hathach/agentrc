@@ -38,9 +38,9 @@ class AgentFiles(unittest.TestCase):
     def test_a_role_with_a_shell_names_the_windows_one_unless_a_guard_reads_only_bash(self):
         """On Windows a subagent's shell tool is named PowerShell, and a `tools` line filters out names the
         harness does not offer: a role listing only Bash gets no shell there (#526). Other platforms ignore the
-        unknown name. A role whose hook guards its shell (captain, coworker, headless chief) keeps Bash alone:
+        unknown name. A role whose hook guards its shell (coworker, headless chief) keeps Bash alone:
         its guard parses Bash commands only, so a PowerShell tool would run past it."""
-        guarded = {'captain', 'chief', 'coworker'}
+        guarded = {'chief', 'coworker'}
         for path in sorted(AGENTS.glob('*.md')):
             front = yaml.safe_load(path.read_text().split('---')[1])
             tools = [t.strip() for t in str(front.get('tools', '')).split(',')]

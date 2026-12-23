@@ -52,9 +52,7 @@ every session's instructions:
 - `--workflow`: into `~/.claude/workflows`.
 - `--bin`: each `bin/` command into `~/.local/bin`, which must be on `PATH`.
   `lsusbt` is `lsusb -t` with device names, serials and the HIL board each
-  serial belongs to; its header lists the options. `claude-start` opens an
-  interactive Claude Code session on a checkout in a new hc terminal
-  (below).
+  serial belongs to; its header lists the options.
 - `--claude-md`: `instructions/user.md` as `~/.claude/CLAUDE.md`, and
   `~/.codex/AGENTS.md` to it, with the attribution guard (below) that
   enforces its authorship rule, registered as a skill's hook is.
@@ -405,23 +403,9 @@ launching session before the launch (`skills/pr-review/SKILL.md` §1), never in 
 path of its receipts, when they exist, and the step's error or `held: []`, when it ended so, for the report.
 Leave the checkout to chief until it exits.
 
-## Starting a session
+## Removed captain agent
 
-`bin/claude-start` opens an interactive Claude Code session on a checkout, in a new
-hc terminal shown as a tab of the Herdr space whose folder is that checkout:
-
-```sh
-claude-start ~/code/tinyusb                        # main account
-claude-start ~/code/tinyusb ada --task 'fix issue 12'
-```
-
-`ada` runs the `claude-ada` wrapper, main runs `claude` with
-`CLAUDE_CONFIG_DIR` unset. `--space`, `--tab` and `--name` place and name it,
-and `--task` is its first prompt. Every check refuses before anything starts,
-and it waits up to 20 s to verify a Claude Code session came up in that
-checkout; its docstring lists the exit codes. `instructions/user.md` has a
-session run it on "start a session at <checkout>". It replaces the captain
-agent; an install with `--skill` unregisters captain's old Stop and
+An install with `--skill` unregisters the removed captain agent's old Stop and
 SessionStart hook from `~/.claude/settings.json` only. Another config dir that
 was given them (`~/.claude-ada` here) keeps both `captain_hook.py` entries,
 whose script is gone: delete the Stop and SessionStart entries that run
@@ -437,6 +421,5 @@ Needs PyYAML, pytest and pytest-xdist; `BUILD.md` is the full contract. The pre-
 (`pre-commit install`) runs the same command with `-n 8`, well inside pr-babysit's 540 s hook
 deadline; CI shards it across jobs (`.github/workflows/tests.yml`), and `--shard I/K`
 (`tests/conftest.py`) runs one part of it.
-Where Git for Windows has `core.fsmonitor=true` (an installer option), each
-temporary test repository leaves a `git fsmonitor--daemon` behind; run the suite
-with `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false`.
+The suite turns `core.fsmonitor` off for every git it runs (`tests/helpers.py`), so
+Git for Windows' installer option leaves no `git fsmonitor--daemon` behind.

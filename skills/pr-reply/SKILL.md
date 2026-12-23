@@ -22,7 +22,8 @@ neither posted nor its thread resolved while a trusted person's comment (owner,
 member or collaborator, no bot, neither ours nor the PR author's) waits in the
 thread with no later reply by the PR author (the target itself may be answered,
 never resolved over); our own comments answer no one, nor do the author's when we
-are the author, so only the author or a resolve by hand settles it. The
+are the author, so only the author's reply or a resolve by hand settles it, and
+only the resolve when we are the author. The
 receipt's error names it. Its
 receipts are the evidence; a `201` from GitHub is not.
 

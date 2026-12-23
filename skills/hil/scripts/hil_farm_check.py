@@ -282,8 +282,6 @@ def check_board(profile, board: dict, args, state_dir) -> dict:
             entered = True
             _previous_failure(row, task.cleanup_failures)
             _reset(profile, ctx, board, row)
-    except hil_lock.BoardBusy as e:
-        return _refused(row, task, 'locked', str(e))
     except hil_lock.RecoveryBlocked as e:
         return _refused(row, task, 'blocked', str(e))
     except hil_lock.BoardLocked as e:

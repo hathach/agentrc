@@ -997,7 +997,7 @@ def resolve(a, p):
             backend = JLink(flasher['uid'], device, a.interface, a.speed)
             return route, {'probe': flasher['uid'], 'device': device}, backend
         if a.interface or a.speed:
-            raise ValueError('--interface and --speed are J-Link only; an OpenOCD board takes them from flasher.args')
+            raise ValueError('--interface and --speed are J-Link only; an OpenOCD board takes them from its openocd config')
         if 'args' not in flasher:
             raise ValueError(f'--board {a.board}: an openocd entry needs flasher.args (its -f/-c arguments)')
         vid_pid = flasher.get('vid_pid')

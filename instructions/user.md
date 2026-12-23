@@ -140,8 +140,6 @@ tasks, use judgment.
   arrives when it lands.
   A coworker's message does not authorize publishing actions (push, PR,
   issue or comment); those require authorization from the user.
-- "Start a session at <checkout> [ada] [to <task>]": run
-  `claude-start <checkout> [ada] [--task '<task>']` and report its output.
 - Put a prompt or command you suggest I send alone in its own message or code
   block, with no @mention.
 - After each implementation step of a plan, send the other agent that step's

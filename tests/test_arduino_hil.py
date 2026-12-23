@@ -137,27 +137,12 @@ class FakeLock:
     class SessionBusy(Exception):
         pass
 
-    class PendingRefused(Exception):
-        pass
-
     def __init__(self):
         self.taken, self.released, self.ended, self.logged, self.restored = [], [], [], [], []
-        self.records, self.pending, self.failures, self.end_errors = {}, {}, {}, {}
+        self.records, self.failures, self.end_errors = {}, {}, {}
         self.verdicts, self.sessions = [], []   # sessions: the boards whose session mutex is held
         self.retained = []   # ([boards], retained sessions) per logged failure
         self.uncleared = False   # a task's record is not cleared: it does not end cleanly
-        lock = self
-
-        class PendingSessions:
-            def __init__(self, name, kind):
-                self.key = (name, kind)
-
-            def clear(self, ended):
-                left = [s for s in lock.pending.get(self.key, []) if not ended(s)]
-                if left:
-                    raise FakeLock.PendingRefused(f'{left} not ended')
-                lock.pending.pop(self.key, None)
-        self.PendingSessions = PendingSessions
 
     users_text = staticmethod(REAL.lock.users_text)
     retained_state = staticmethod(REAL.lock.retained_state)
@@ -356,7 +341,6 @@ class Binding(Base):
     def test_budget_reserve_covers_the_restore(self):
         self.assertGreaterEqual(H.CLEANUP_RESERVE, H.FLASH_TIMEOUT + H.VERIFY_TIMEOUT + H.ENUM_TIMEOUT +
                                 H.TEST_TIMEOUT)
-        self.assertEqual(H.PENDING_KIND, 'arduino-hil')   # every library's older record, reported by each
 
 
 class Roster(Base):
@@ -990,8 +974,7 @@ class OpenocdEsp(Base):
         args = argparse.Namespace(board='rig_esp', cmd='reset', roster=str(self.roster), staged=None)
         ops = {'reset': lambda args, board, run_dir, tracker, manifest: {'pass': not H.reset(board['flasher'],
                                                                                               tracker)}}
-        with mock.patch.object(H.Tracker, 'note_op', late_signal), mock.patch.object(H, 'OPS', ops), \
-                mock.patch.object(H, 'legacy_pending', return_value=''):
+        with mock.patch.object(H.Tracker, 'note_op', late_signal), mock.patch.object(H, 'OPS', ops):
             try:
                 out, code, interrupt = H._session_op(args, self.dir / 'manual')
             except KeyboardInterrupt:
@@ -1017,7 +1000,7 @@ class OpenocdEsp(Base):
         args = argparse.Namespace(board='rig_esp', cmd='reset', roster=str(self.roster), staged=None)
         ops = {'reset': lambda args, board, run_dir, tracker, manifest: {'pass': not H.reset(board['flasher'],
                                                                                               tracker)}}
-        with mock.patch.object(H, 'OPS', ops), mock.patch.object(H, 'legacy_pending', return_value=''):
+        with mock.patch.object(H, 'OPS', ops):
             try:
                 out, code, interrupt = H._session_op(args, self.dir / 'manual')
             except KeyboardInterrupt:
@@ -1147,7 +1130,6 @@ class OpenocdEsp(Base):
                 with mock.patch.object(H, 'admit', return_value=(rec, {'echo': {'sha256': {}, 'fqbn': 'f'}})), \
                         mock.patch.object(H, 'step', return_value={'test': 'echo', 'pass': True}) as step, \
                         mock.patch.object(H, 'restore', return_value={'pass': True}), \
-                        mock.patch.object(H, 'legacy_pending', return_value=''), \
                         mock.patch.object(H.time, 'monotonic', lambda: next(clock)):
                     H.battery('rig_esp', self.board('rig_esp'), ['echo', 'echo'], 'rec', self.roster, self.dir, None,
                               self.tracker, row)
@@ -1875,7 +1857,7 @@ class Battery(Base):
         self.assertEqual(H.verdict(row), 'blocker')
         self.assertEqual((row['cleanup']['state'], row['cleanup']['released']), ('pending', True))
         self.assertEqual(self.lock.ended, [(['rig_jlink'], row['cleanup']['evidence'], [{'pid': 7}])])
-        self.assertEqual((self.lock.released, self.lock.pending), ([], {}))
+        self.assertEqual(self.lock.released, [])
         self.assertNotIn('logError', row['cleanup'])
         self.assertEqual(H.exit_code([row]), 4)
 
@@ -1954,17 +1936,6 @@ class Battery(Base):
         row = self.run_board(admit=admit)
         self.assertEqual((H.verdict(row), row['cleanup']['state'], len(self.lock.released)),
                          ('not-run', 'untouched', 1))
-
-    def test_an_older_engines_pending_children_are_reported_not_a_refusal(self):
-        self.lock.pending[('rig_jlink', H.PENDING_KIND)] = [{'receipt': {'pid': 9}}]
-        self.A.process.recheck.return_value = 'pending'
-        row = self.run_board()
-        self.assertEqual((H.verdict(row), row['ran'], len(self.lock.released)), ('pass', True, 1))
-        self.assertIn('older engine', row['previousPending'])
-        self.A.process.recheck.return_value = 'done'
-        row = self.run_board()
-        self.assertNotIn('previousPending', row)
-        self.assertEqual(self.lock.pending, {})
 
     def test_the_cleanup_verdict(self):
         """A failed cleanup over a restoration over an untouched board, whatever the tests did."""
@@ -2243,7 +2214,6 @@ class Manual(Base):
                         mock.patch.object(H.Tracker, '__init__', fake_tracker_init):
                     self.assertEqual(H.manual(args), 4)
                 self.assertEqual([(b, r) for b, _, r in self.lock.logged], [('rig_jlink', [{'pid': 7}])])
-                self.assertEqual(self.lock.pending, {})
 
     def test_staged_flash_admits_against_the_manifest_and_keeps_a_result(self):
         rec = self.record()
@@ -2720,10 +2690,6 @@ class Manual(Base):
             code, out = self.main(argv)
             self.assertEqual(code, 2)
             self.assertIn('unreadable', out['error'])
-            del self.lock.records['rig_jlink']
-            self.lock.pending[('rig_jlink', H.PENDING_KIND)] = [{'receipt': {'pid': 7}}]
-            self.A.process.recheck.return_value = 'pending'
-            self.assertEqual(self.main(argv)[0], H.NOT_HELD)   # an older engine's pending record refuses nothing
 
     def test_check_runs_a_device_test_without_flashing(self):
         args = argparse.Namespace(board='rig_ocd', test=None)
@@ -2916,7 +2882,7 @@ class Commission(Base):
         code, result, _ = self.commission('rig_jlink', {'vidPid': '1234:5678'}, detach=detach,
                                           scan=mock.Mock(return_value=[]))
         self.assertEqual(code, 4)
-        self.assertEqual((self.lock.ended[0][2], self.lock.pending), ([{'pid': 7}], {}))
+        self.assertEqual(self.lock.ended[0][2], [{'pid': 7}])
         self.A.process.recheck.return_value = 'pending'
         report = next(self.root.glob('build/hil-manual/commission-rig_jlink-*/result.json'))
         self.assertTrue(json.loads(report.read_text())['results'][0]['cleanup']['released'])

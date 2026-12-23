@@ -22,7 +22,7 @@ skills. Locks and the board's cleanup log are agentrc's `hil_lock.py`, the same 
 on one physical board exclude each other. A run or commission is one hil_lock.board_task, whose busy check is
 hil_flash.probe_users on the board's probe: its lock ends with it, on its cleanup verdict, a failed cleanup logged
 (agentrc#464). A session command under the caller's hold takes the hold's session mutex and runs the same busy check
-itself. PENDING_KIND names the pending-session record an older engine kept: reported, never a refusal.
+itself.
 
 The core battery (an Arduino core's shared host side, agentrc#488) talks to a HIL sketch over the DUT's USB CDC, one
 command line out and one reply line back carrying the command's nonce:
@@ -98,7 +98,6 @@ STEP_MAX = VERIFY_TIMEOUT + DETACH_WAIT + FLASH_TIMEOUT + VERIFY_TIMEOUT + ENUM_
     4 * (REAP + SETTLE)
 CLEANUP_RESERVE = STEP_MAX   # the restore is one more such step
 BASE_MAX = 2 * VERIFY_TIMEOUT   # a base image's check and rewrite before a flash (ensure_base), added per step
-PENDING_KIND = 'arduino-hil'   # an older engine's pending-session record, every Arduino library's
 # The FQBN menu whose option picks a roster `uids` identity: an ESP32 core's USB stack, TinyUSB on the OTG or the
 # USB-Serial/JTAG, which share the S3's one internal PHY (ESP32-S3 TRM 33.3.1, 33.4.1) and report different serials
 IDENTITY_MENU = 'USBMode'
@@ -1224,16 +1223,6 @@ def proven_ended(receipt):
     return 'unrecheckable' not in receipt and A.process.recheck(receipt) == 'done'
 
 
-def legacy_pending(name):
-    """'' unless an older engine's pending-session record lists children not proven ended (agentrc PendingSessions):
-    reported, never a refusal; cleared once they are."""
-    try:
-        A.lock.PendingSessions(name, PENDING_KIND).clear(lambda s: proven_ended(s['receipt']))
-    except (A.lock.PendingRefused, OSError) as e:
-        return f'children an older engine recorded pending: {e}'
-    return ''
-
-
 def note_restored(name, failures, evidence):
     """The board was restored: agentrc hil_lock marks restored each open failure this task found whose own evidence is
     resolved and keeps every other open. '' or why some were not marked."""
@@ -1330,8 +1319,6 @@ def battery(name, board, tests, record_path, roster_path, run_dir, manifest, tra
     """The body of a run's board task: the tests, then the restore, its row the ledger give_verdict reads."""
     started = time.monotonic()
     try:
-        if why := legacy_pending(name):
-            row['previousPending'] = why
         try:
             rec, images = admit(record_path, name, roster_path, run_dir, manifest=manifest)
         except Refused as e:
@@ -1672,8 +1659,6 @@ def _session_op(args, run_dir):
         roster, manifest = _session_inputs(args)
         run_dir.mkdir(parents=True, exist_ok=True)
         tracker = Tracker(run_dir)
-        if why := legacy_pending(args.board):
-            extra['previousPending'] = why
         refuse_busy(args.board, roster[args.board])
         row = OPS[args.cmd](args, roster[args.board], run_dir, tracker, manifest)
         out, code = {'pass': row['pass'], 'board': args.board, **row, 'survivors': [], 'log': str(tracker.log),
@@ -2079,8 +2064,6 @@ def commission(args, board, run_dir, tracker, out, ledger):
                 f'several {vid_pid} devices carry the serials {shared}: commission with one device per serial')
         return {d['serial']: d['ino'] for d in found}
     try:
-        if why := legacy_pending(args.board):
-            out['previousPending'] = why
         _, images = admit(Path(args.record_dir) / f'{args.board}.build.json', args.board, args.roster, run_dir)
         image = images[restore_sketch(args.board)]
         board = imaged(board, image)

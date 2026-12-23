@@ -15,8 +15,6 @@ SCANNED = ('agents', 'skills', 'workflows', 'instructions', 'hooks', 'README.md'
 # A literal user-wide path to agentrc content misses a project install. Claude state (~/.claude/projects,
 # settings.json, transcripts) is no agentrc content and is not matched.
 USER_WIDE = re.compile(r'(?<!:-)(?:~|\$HOME)/\.(?:claude|codex)/(?:skills|agents|workflows|hooks)/[^\s`\'")]*')
-# allowed path -> the file prefixes it is allowed in ('' is every file)
-ALLOWED = {}
 
 BASE = r'\$\{AGENTRC_DIR:-\$HOME/\.(?:claude|codex)\}'
 REST = r'([^\s`\'")\]\\]+)'  # a TOML basic string escapes the closing quote
@@ -53,9 +51,8 @@ def line_of(text, at):
 class AgentrcPaths(unittest.TestCase):
     def test_content_is_named_through_agentrc_dir(self):
         bad = [f'{name}:{line_of(text, m.start())}: {m[0]}'
-               for name, text in scanned() for m in USER_WIDE.finditer(text)
-               if not any(allowed in m[0] and name.startswith(files) for allowed, files in ALLOWED.items())]
-        self.assertEqual(bad, [], 'name agentrc content as "${AGENTRC_DIR:-$HOME/.claude}/..." or allow it here')
+               for name, text in scanned() for m in USER_WIDE.finditer(text)]
+        self.assertEqual(bad, [], 'name agentrc content as "${AGENTRC_DIR:-$HOME/.claude}/..."')
 
     def test_every_expansion_is_quoted(self):
         """Prose too: a model copies a path into a command as written. In a Markdown recipe, a variable holding

@@ -8,7 +8,7 @@
 Nothing is sent to a repository outside --allow-repo, with a title or body that
 credits an agent or links a Claude or ChatGPT session, or with a label the
 repository lacks; the allowlist guards the caller's grant, it grants nothing. The
-attribution patterns are pr-babysit's (scripts/facts.py), installed beside it.
+attribution patterns are lib/attribution.py's.
 A --title-file holds one line, for a caller that cannot quote one.
 create first lists the open issues: ours with the same title and body is the
 earlier run's issue, another with the same title is a collision for the caller
@@ -33,13 +33,13 @@ receipt.
 
 import argparse
 import json
-import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'pr-babysit' / 'scripts'))
-from facts import attribution_in  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
+from attribution import attribution_in  # noqa: E402
+from gh_cli import gh  # noqa: E402
 
 
 class ApiError(Exception):
@@ -48,12 +48,6 @@ class ApiError(Exception):
 
 class Refused(Exception):
     pass
-
-
-def gh(args, stdin=None):
-    # replace: a stray byte must reach the error and read-back paths, not raise past them
-    r = subprocess.run(['gh', *args], input=stdin, capture_output=True, encoding='utf-8', errors='replace')
-    return r.returncode, r.stdout, r.stderr
 
 
 def usable(x, need):

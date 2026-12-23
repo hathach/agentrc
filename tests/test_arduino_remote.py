@@ -87,7 +87,7 @@ class Run(Checkout):
         self.assertEqual(self.created, ('r1', 'ci.lan', '~/hil-remote/fake-usb'))
         manifest = json.loads(self.staged[R.MANIFEST])
         self.assertEqual(manifest['head'], self.head)
-        self.assertEqual(manifest['agentrc'], {'commit': 'a' * 40, 'dirty': False})
+        self.assertNotIn('agentrc', manifest)
         pinned = [*self.BP.CONTRACT_FILES, ROSTER, f'build/hil/{BOARD}.build.json',
                   f'build/hil/{BOARD}/echo/echo.ino.elf', *(f'agentrc/{f}' for f in self.agentrc['files']),
                   'agentrc/manifest.json']

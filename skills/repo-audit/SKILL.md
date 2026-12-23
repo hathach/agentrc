@@ -39,20 +39,11 @@ Everything below that says "the build contract" or "the HIL contract" means thos
    `usage.json`, each summed across the hosts, with the host count.
    With no transcripts anywhere, record `"hosts": 0, "totals": {}` and the run's window: unmeasured, never zero use.
 3. Python per-test coverage, only for a pytest suite (agentrc's `tests`, tinyusb's `test/hil/test`), beside, never
-   instead of, the build contract's run: serial and in-process (pytest-xdist workers and subprocesses measure
-   nothing), with arcs (`branch = True`), and its provenance in `$RUN/provenance.json`. agentrc's:
-
-   ```bash
-   printf '[run]\ndynamic_context = test_function\nbranch = True\ndata_file = %s/.coverage\n' "$RUN" \
-     > "$RUN/coverage.rc"
-   python -m coverage run --rcfile="$RUN/coverage.rc" -m pytest -p no:cacheprovider -q tests
-   python -m pytest --collect-only -q tests > "$RUN/tests.txt"
-   printf '{"coverage": "%s", "revision": "%s", "command": "pytest tests, serial, in-process only"}\n' \
-     "$(python -m coverage --version | head -1)" "$(git rev-parse HEAD)" > "$RUN/provenance.json"
-   python3 "$A/coverage_overlap.py" --repo . --data "$RUN/.coverage" --tests "$RUN/tests.txt" \
-     --out "$RUN/overlap.json"
-   ```
-
+   instead of, the build contract's run: `python3 "$A/audit.py" coverage --run $RUN --tests <suite> --repo .` from the
+   checkout clean at the run's start head. It runs the suite serially and in-process with arcs (pytest-xdist workers
+   and subprocesses measure nothing; agentrc's takes about 25 minutes), records `$RUN/provenance.json` and writes the
+   overlap to `$RUN/overlap.json`. Exit 1 keeps a failing or disturbed run's data with its provenance marked
+   incomplete and no overlap: it measures no head.
    C unit tests are read, not measured; missing coverage is unknown, not zero.
 4. Re-check each carried item in `$RUN/carried.json`: start carries the live items of the record at head whatever
    the base, an override's included. Its policy is history, the owner's current words override it.

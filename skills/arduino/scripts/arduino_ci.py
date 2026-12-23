@@ -74,7 +74,7 @@ MAX_SKETCH = 128 << 20   # and of one sketch's images
 MAX_FLASH_ARGS = 4 << 10   # and of its flash_args, parsed before the deadline applies
 RUN_NAME = re.compile(r'[0-9]+-[0-9]+')   # a state dir's <run id>-<attempt>
 FINISHED = ('pass', 'fail', 'not-run')   # verdicts that leave nothing for recovery
-EARLIER = ('previousCleanupFailure', 'openCleanupFailures', 'previousPending')   # a row's report of an earlier task
+EARLIER = ('previousCleanupFailure', 'openCleanupFailures')   # a row's report of an earlier task
 
 
 def _hil_load():
@@ -425,8 +425,6 @@ def run_board(board, tree, out, roster, clock, lock_wait, stop):
         log(f'{board}: {a["verdict"]} {a["detail"]}')
         if f := a.get('previousCleanupFailure'):
             log(f'{board}: an earlier task\'s cleanup failed: {H.A.lock.failure_text(f)}'[:300])
-        if a.get('previousPending'):
-            log(f'{board}: {a["previousPending"]}'[:300])
         if a.get('locked'):
             lock_since = t if lock_since is None else lock_since
             nap = min(lock_wait - waited - (time.monotonic() - lock_since), clock.left())

@@ -112,8 +112,7 @@ retries, recovery) apply unchanged; these scripts load its `hil_*` scripts throu
   restore failed (released), 5 not released; `session close` counts 6 closed, and on a closed session prints its
   recorded exits without the rig (exit 0). After a failed close (`restoreExit` 6, hold released), recovery takes a new
   hold, first stops or reports every child the session left unproven, then restores with the session's record
-  (`restoreRecord`), never with the session's `result.json` as `--report`. An older engine's pending record
-  (kind `arduino-hil`) is reported (`previousPending`), never a refusal.
+  (`restoreRecord`), never with the session's `result.json` as `--report`.
 - **Busy check**: a run or commission is one `hil_lock.board_task` whose busy check, under its lock and before any tool,
   is agentrc `hil_flash.probe_users` on the board's probe; its docstring has what it covers (the probe's serial on a
   command line, holders of its usbfs node or esptool tty) and misses (GDB clients, DUT-side tools, anything started
@@ -193,7 +192,7 @@ changes from a library:
 
 `arduino_ci.py` (a library's `hil_ci.py` wraps it) splits a run between hosted builds and the farm's binary-only
 battery. Its docstring defines setup, packing, admission, lock waits, retries, deadlines and pruning. Packed trees
-pin the inner `agentrc/manifest.json` in the outer manifest; old bootstraps retain the outer commit/dirty identity.
+pin the inner `agentrc/manifest.json` in the outer manifest.
 Admission checks consistency, not trust: a tree's code, harness included, runs as the rig runner's user. A fork's
 pull request therefore goes through `run --firmware-only` from a default-branch checkout (`hil`, Fork pull requests):
 the tree is made from that checkout, and only the fork's images enter it.

@@ -143,7 +143,8 @@ STALLED = {
                       'from the stateRef once it is gone',
     'human-review-pending': "a trusted person's review comment waits for an answer (`humanWaiting`, each listed below): it is the "
                             "human's to settle, never a bot finding to judge, fix, reply to or resolve here; report each, and "
-                            'relaunch from the stateRef once the PR\'s author answered it or its thread is resolved',
+                            'relaunch from the stateRef once the PR\'s author answered it or its thread is resolved (an inline one '
+                            'only by the resolve when the run posts as the author)',
     'harvest-failed': "harvest.py failed twice in a row (`detail`): fix what its error names, such as a module the "
                       "launch's interpreter lacks, or relaunch once a passing cause (a head still moving, a GitHub outage) cleared",
     'ci-collect-failed': "collect.py failed the same way on two cycles running (`detail`): fix what its error names, such as an "

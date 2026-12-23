@@ -31,14 +31,14 @@ resolve(entry) is a roster entry with its board's `flasher` (its `uid` the probe
 An entry with `probe` that also carries a flasher is refused as a duplicate; one without `probe` (a bench
 board, or a rig one project owns) keeps its own, unless its probe is a registered board's. Where the
 registry has a board's `debug`, a roster's own `debug` that differs from it (`note` aside) is refused as
-drift and an equal one is warned about on stderr; without one the roster's stands. Where the registry
-has a board's `dev_attached`, a copy its roster still carries (skills/hil/SKILL.md, Board registry) is
-compared with it and warned about on stderr, never refused; resolve(entry, roster=FILE) names the roster
-file in that warning. resolve_roster(roster) resolves `boards` and `boards-skip`.
+drift and an equal one is warned about on stderr; resolve(entry, roster=FILE) names the roster file in that
+warning; without one the roster's stands. Where the registry has a board's `dev_attached`, a roster entry
+carrying its own copy (top-level, `tests.` or `arduino.dev_attached`) is refused: the registry owns it.
+resolve_roster(roster) resolves `boards` and `boards-skip`.
 Both raise ValueError naming every problem. board(file, name, parked=) is the resolved entry a roster file
 names `name`, refusing a name no entry or several carry and, unless `parked`, one in `boards-skip`.
 lock_name(entry) is an entry's board lock.
-A flasher is hil_flash.py's (SKILL.md, Flashers) or tinyusb's `wch_uart_loader` (`args` "" or absent); an
+A flasher is hil_flash.py's (FLASHERS.md) or tinyusb's `wch_uart_loader` (`args` "" or absent); an
 `openocd` one may carry `args_program`, the openocd commands tinyusb runs after program or reset.
 
   hil_boards.py roster FILE         the resolved roster as JSON (exit 1 refused, 2 usage)
@@ -163,12 +163,9 @@ def debug_problem(debug, flasher=None) -> str:
     return ''
 
 
-def _identity(device, legacy=False) -> tuple:
-    """(vid_pid, serial or None) of a device; in a roster's copy, either vid_pid spelling and a "0" serial."""
-    serial = device.get('serial')
-    if legacy:
-        return device['vid_pid'].lower().replace('_', ':'), None if serial == '0' else serial
-    return device['vid_pid'], serial
+def _identity(device) -> tuple:
+    """(vid_pid, serial or None) of a device."""
+    return device['vid_pid'], device.get('serial')
 
 
 def _serial_ok(value) -> bool:
@@ -296,42 +293,21 @@ def _registered(entry, path) -> tuple:
     return (reg, '') if reg else (None, f'{entry.get("name")}: probe {probe!r} is not in agentrc\'s board registry')
 
 
-LEGACY_COPIES = (('dev_attached',), ('tests', 'dev_attached'), ('arduino', 'dev_attached'))
+DEV_ATTACHED_COPIES = (('dev_attached',), ('tests', 'dev_attached'), ('arduino', 'dev_attached'))
 
 
-def _local_copies(entry):
-    """[(path, value)] of the `dev_attached` copies a roster entry carries (LEGACY_COPIES)."""
+def _dev_attached_copies(entry) -> list:
+    """The dotted paths of the `dev_attached` copies a roster entry carries (DEV_ATTACHED_COPIES)."""
     found = []
-    for path in LEGACY_COPIES:
+    for path in DEV_ATTACHED_COPIES:
         obj = entry
         for key in path:
             if not isinstance(obj, dict) or key not in obj:
                 break
             obj = obj[key]
         else:
-            found.append(('.'.join(path), obj))
+            found.append('.'.join(path))
     return found
-
-
-def _copy_problem(local, registered) -> str:
-    """How a roster's own `dev_attached` differs from the registry's, or ''."""
-    if not isinstance(local, list) or not all(isinstance(d, dict) for d in local):
-        return 'not a list of objects'
-    if not all(isinstance(d.get('vid_pid'), str) and isinstance(d.get('serial', ''), str) for d in local):
-        return 'a device without a vid_pid string, or with a serial that is not one'
-    by_id = {_identity(d): d for d in registered}
-    ids = [_identity(d, legacy=True) for d in local]
-    if len(set(ids)) != len(ids):
-        return 'a device is listed twice'
-    if set(ids) != set(by_id):
-        def show(i):
-            return sorted(f'{v} {s!r}' if s is not None else f'{v} (no serial)' for v, s in i)
-        return f'devices {show(ids)}, the registry\'s {show(by_id)}'
-    for i, d in zip(ids, local):
-        differ = sorted(k for k in d if k not in ('vid_pid', 'serial') and (k not in by_id[i] or by_id[i][k] != d[k]))
-        if differ:
-            return f'{i[0]} {i[1]!r}: {", ".join(differ)} differ'
-    return ''
 
 
 _warned: set = set()
@@ -373,14 +349,9 @@ def _resolve(entry, path, roster=None) -> tuple:
                               f'({reg["name"]}), whose route is {_route(reg["debug"])!r}; drop it from the '
                               f'roster, or correct the registry\'s')
             _warn(path, roster, f'{label}: debug duplicates agentrc\'s board registry ({reg["name"]})')
-        if 'dev_attached' in reg:
-            for where, local in _local_copies(entry):
-                why = _copy_problem(local, reg['dev_attached'])
-                kept = ('the registry\'s replaces it' if where == 'dev_attached'
-                        else 'consumers reading it still get the roster\'s')
-                _warn(path, roster,
-                      f'{label}: {where} differs from agentrc\'s board registry ({reg["name"]}): {why}; {kept}'
-                      if why else f'{label}: {where} duplicates agentrc\'s board registry ({reg["name"]})')
+        if 'dev_attached' in reg and (copies := _dev_attached_copies(entry)):
+            return None, (f'{label}: {" and ".join(copies)} copies agentrc\'s board registry ({reg["name"]}) '
+                          f'dev_attached, which the registry owns; drop it from the roster')
         out = copy.deepcopy({**entry, **{k: reg[k] for k in REGISTERED if k in reg}})
         out['flasher']['uid'] = probe
         return out, ''
