@@ -16,15 +16,15 @@ each, in the file's order, a group's commits picked in the order it names them. 
 first commit's; every group keeps its commits' one author and its first commit's author date. The commits are rebuilt by
 cherry-pick on the listed range's parent in a temporary worktree, through the commit hooks a commit in the checkout
 would run: git's own folder when core.hooksPath is unset, an absolute one as it is, and a relative one as each group's
-tree holds it, once that copy is shown to be the checkout's (with a relative one, making the worktree and picking into
-it run no hook). The branch moves only when the new tip's tree is the old tip's and a second plan still reads the same;
-the old tip is kept at refs/fold/<branch>, written in the branch's own ref transaction. The checkout's index and files
-are never written, so anything that goes wrong (a conflict, a failing hook, a hook that rewrites a commit, a group that
-changes nothing, a backup ref that cannot be written) leaves the branch as it was, moved back if git had moved it before
-the backup failed. Only where that cannot be done (another process moved the branch, a hook blocks the move back) is it
-elsewhere, and the refusal then says where. Nothing else may push the branch while apply runs: a push landing after that
-second plan is not seen. A killed run leaves the branch at the old or the new tip, the same content either way, and may
-leave its locked temporary worktree, which `git worktree list` names.
+tree holds it, once that copy is shown to be the checkout's. Making the worktree and picking into it run no hook, so
+what a post-checkout hook would prepare there is missing. The branch moves only when the new tip's tree is the old tip's
+and a second plan still reads the same; the old tip is kept at refs/fold/<branch>, written in the branch's own ref
+transaction. The checkout's index and files are never written, so anything that goes wrong (a conflict, a failing hook,
+a hook that rewrites a commit, a group that changes nothing, a backup ref that cannot be written) leaves the branch as
+it was, moved back if git had moved it before the backup failed. Only where that cannot be done (another process moved
+the branch, a hook blocks the move back) is it elsewhere, and the refusal then says where. Nothing else may push the
+branch while apply runs: a push landing after that second plan is not seen. A killed run leaves the branch at the old or
+the new tip, the same content either way, and may leave its locked temporary worktree, which `git worktree list` names.
 
 Refused, with nothing changed: a detached HEAD, staged or unstaged changes to tracked files outside .idea/, a remote
 that cannot be fetched, or listed where a negative refspec is matched against the ref a named source resolves to, or
@@ -429,8 +429,8 @@ def fold(path):
     except OSError as e:
         raise Refused(f'cannot make a temporary directory: {e}') from None
     tree, made, new = os.path.join(tmp, 'fold'), [], found['onto']
-    # A relative path names the tree's own copy, not compared yet when these run; tmp holds no hook.
-    no_hooks = ('-c', f'core.hooksPath={tmp}') if rel else ()
+    # For what runs before the folder the tree would use is compared; tmp holds no hook.
+    no_hooks = ('-c', f'core.hooksPath={tmp}')
     try:
         # Locked till forget: another session's prune could drop the entry while a hook runs in it.
         git(*no_hooks, 'worktree', 'add', '--lock', '--detach', '--quiet', tree, found['onto'])

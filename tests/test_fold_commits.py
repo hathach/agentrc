@@ -500,23 +500,19 @@ class FoldTest(unittest.TestCase):
         commits = self.series()
         old = self.head()
         log = tmpdir(self) / 'ran.log'
-        list_index = f'echo $(git ls-files) >> "{log}"'
-        # what only the new worktree's index, then only the first pick's, holds
-        before_the_commit = {'a', 'a msc'}
+        prepare = f'echo prepared >> "{log.as_posix()}"'
         self.hook('echo "the hook ran" >&2; exit 1')
-        self.hook(list_index, 'post-index-change')
+        self.hook(prepare, 'post-checkout')
         self.refused(self.apply(commits), 'group 1 was not committed', 'the hook ran')
-        self.assertLessEqual(before_the_commit, set(log.read_text().splitlines()))
-        log.unlink()
         elsewhere = tmpdir(self) / 'hooks'
         elsewhere.mkdir()
         for name, body in (('pre-commit', 'echo "the absolute hook ran" >&2; exit 1'),
-                           ('post-index-change', list_index)):
+                           ('post-checkout', prepare)):
             (elsewhere / name).write_text(f'#!/bin/sh\n{body}\n')
             (elsewhere / name).chmod(0o755)
         self.git('config', 'core.hooksPath', str(elsewhere))
         self.refused(self.apply(commits), 'group 1 was not committed', 'the absolute hook ran')
-        self.assertLessEqual(before_the_commit, set(log.read_text().splitlines()))
+        self.assertFalse(log.exists(), 'making the worktree runs no hook')
         self.assertEqual(self.head(), old)
 
     def test_a_hooks_own_git_runs_elsewhere_do_not_inherit_the_hooks_path(self):
@@ -566,16 +562,29 @@ class FoldTest(unittest.TestCase):
         self.git('config', 'includeIf.onbranch:task.path', str(include))
         self.refused(self.apply(commits), 'the temporary worktree would run the hooks in')
 
-    def test_a_hook_that_switches_the_hooks_path_refuses_the_next_group(self):
+    def test_no_hook_of_another_folder_runs_before_the_refusal(self):
         reader, parser, fix_reader, fix_parser = self.series()
-        first, second = tmpdir(self) / 'first', tmpdir(self) / 'second'
-        for folder, body in ((first, f'git config core.hooksPath "{second.as_posix()}"'), (second, 'exit 0')):
+        groups = [reader, fix_reader], [parser, fix_parser]
+        own, other, log = tmpdir(self) / 'own', tmpdir(self) / 'other', tmpdir(self) / 'ran.log'
+        for folder, name, body in ((own, 'pre-commit', f'git config core.hooksPath "{other.as_posix()}"'),
+                                   (other, 'post-index-change', f'echo $(git ls-files) >> "{log.as_posix()}"')):
             folder.mkdir()
-            (folder / 'pre-commit').write_text(f'#!/bin/sh\n{body}\n')
-            (folder / 'pre-commit').chmod(0o755)
-        self.git('config', 'core.hooksPath', first.as_posix())
-        self.refused(self.apply([reader, fix_reader], [parser, fix_parser]),
-                     'group 2: the temporary worktree would run the hooks in', 'second')
+            (folder / name).write_text(f'#!/bin/sh\n{body}\n')
+            (folder / name).chmod(0o755)
+        include = tmpdir(self) / 'hooks.inc'
+        include.write_text(f'[core]\n\thooksPath = {own.as_posix()}\n', encoding='utf-8')
+        with self.subTest('making the worktree'):
+            # the checkout's branch reads own, the detached temporary worktree other
+            self.git('config', 'core.hooksPath', other.as_posix())
+            self.git('config', 'includeIf.onbranch:task.path', str(include))
+            self.refused(self.apply(*groups), 'group 1: the temporary worktree would run the hooks in')
+            self.assertEqual(log.read_text() if log.exists() else '', '')
+        with self.subTest("picking after an earlier group's hook switched the folder"):
+            self.git('config', '--unset', 'includeIf.onbranch:task.path')
+            self.git('config', 'core.hooksPath', own.as_posix())
+            log.unlink(missing_ok=True)
+            self.refused(self.apply(*groups), 'group 2: the temporary worktree would run the hooks in', 'other')
+            self.assertEqual(log.read_text() if log.exists() else '', '')
 
     def test_a_group_that_repoints_the_hooks_alias_refuses(self):
         self.tracked_hooks(body='exit 0')
