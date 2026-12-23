@@ -1,0 +1,1075 @@
+{
+  "schema": 1,
+  "identity": [
+    "5e7f1d23c27ac5303459a492f95fc295ee4b5c8e"
+  ],
+  "base": "e8d28c8ed693d248b1c45bcc8fe9291ec3855feb",
+  "baseKind": "bootstrap",
+  "prBase": "babb5b557d39793409d5c395d39cd9c470f705ae",
+  "reviewedHead": "9eefd2818bfa40a1f95a3b2cd6d7e4a322b47366",
+  "completed": "2026-12-23T09:17:22+07:00",
+  "pr": {
+    "repo": "hathach/agentrc",
+    "number": 670
+  },
+  "outcome": "No public API was deprecated or retired. agentrc dropped tooling nothing uses: the hc captain leftovers, claude-start and its hc transport, the retired Adafruit_TinyUSB_Arduino bootstrap fixture and the reader of older engines arduino-hil pending records. One consumer-visible change: a roster entry that copies a registered board dev_attached is now refused, so a local roster must drop such copies. The audit scripted its own coverage recipe (audit.py coverage), shared the gh helper, moved the flasher API to FLASHERS.md, fixed the hil_lock interrupt leak (#663), three defects review found in audit.py coverage and its own wrong sentence on which scripts take a board debug route, corrected stale docs and dead branches, and filed 40 agentrc follow-ups and one Adafruit_nRF52_Bootloader issue. The full BUILD.md suite passed on the reviewed head. Hardware validation ran the HIL batteries of tinyusb, tinyuf2, the nRF52 bootloader and four Arduino projects and the rig tools over every flasher and debug route the rosters hold; its failures were pre-existing rig or product faults, recorded per item below, and none was traced to agentrc.",
+  "stages": {
+    "coverage": {
+      "status": "completed",
+      "ref": "audit.py coverage at start head e7930c0c, serial and in-process; overlap ranked the reads"
+    },
+    "phase1": {
+      "status": "completed",
+      "ref": "four fresh reviewers per batch on B1-B14 (56), hardware flags named"
+    },
+    "claims": {
+      "status": "completed",
+      "ref": "read-doc: WCH-Link DAP-mode return (WCH-LinkUserManual-EN V2.7) and J-Link serial padding (UM08001 Rev 9.88), both undocumented"
+    },
+    "correctness": {
+      "status": "completed",
+      "ref": "per batch B1-B14: Claude code-review high and Codex review high on base..R pathspecs, adjudicated in one read-only Codex lane per batch"
+    },
+    "coreview": {
+      "status": "completed",
+      "ref": "fix-diff co-reviews Nothing left, the last in lane fix-greptile-670 round 2 on the target-debug debug-route sentence; cross-batch co-review lane xbatch-audit-1222 round 6 on 9eefd281: Nothing left, coverage 237 paths"
+    },
+    "validation": {
+      "status": "completed",
+      "ref": "BUILD.md suite on 9eefd281 and 17 hardware items run on a5a35177 or 06f101e1, which carry to 9eefd281: their later commits change no exercised hardware path (main added the hil_lock log-failure subcommand, agreed in cross-batch round 4, then #706, #658, #715 and #714, which touch no HIL path, agreed in rounds 5 and 6; the audit.py coverage fix touches only that subcommand and its tests, and the last fix only a sentence of target-debug SKILL.md); blocked boards re-run after the owner replaced hub 13-2"
+    }
+  },
+  "coverage": [
+    {
+      "batch": "B1-policy-install",
+      "paths": [
+        ".gitattributes",
+        ".github/workflows/tests.yml",
+        ".greptile/config.json",
+        "CLAUDE.md",
+        "README.md",
+        "REVIEW.md",
+        "agents/captain.md",
+        "agents/code-verifier.md",
+        "agents/finding-verifier.md",
+        "agents/pr-ci-watcher.md",
+        "agents/pr-review-validator.md",
+        "agents/pvs-studio.md",
+        "install.py",
+        "instructions/user.md",
+        "lib/windows.py",
+        "tests/emit_stub.mjs",
+        "tests/helpers.py",
+        "tests/test_agentrc_paths.py",
+        "tests/test_agents.py",
+        "tests/test_install.py",
+        "tests/test_windows_runtime.py"
+      ]
+    },
+    {
+      "batch": "B2-hil-lifetime",
+      "paths": [
+        "skills/hil/scripts/hil_lock.py",
+        "skills/hil/scripts/hil_process.py",
+        "skills/hil/scripts/hil_reserve.py",
+        "skills/hil/scripts/hil_root.py",
+        "tests/data/hil_reserve/tinyuf2.json",
+        "tests/data/hil_reserve/tinyusb.json",
+        "tests/test_hil_lock.py",
+        "tests/test_hil_process.py",
+        "tests/test_hil_reserve.py",
+        "tests/test_hil_root.py"
+      ]
+    },
+    {
+      "batch": "B3-hil-flashing",
+      "paths": [
+        "skills/hil/scripts/esptool_session.py",
+        "skills/hil/scripts/hil_flash.py",
+        "skills/hil/scripts/hil_openocd_esp.py",
+        "skills/hil/scripts/hil_openocd_esp_receipt.py",
+        "skills/hil/scripts/openocd_esp_route.py",
+        "tests/test_esptool_session.py",
+        "tests/test_hil_flash.py",
+        "tests/test_hil_openocd_esp.py",
+        "tests/test_openocd_esp_route.py"
+      ]
+    },
+    {
+      "batch": "B4-hil-contracts",
+      "paths": [
+        "skills/hil/FLASHERS.md",
+        "skills/hil/SKILL.md",
+        "skills/hil/boards.json",
+        "skills/hil/scripts/agentrc_source.py",
+        "skills/hil/scripts/fork_firmware.py",
+        "skills/hil/scripts/gh_pr_comment.py",
+        "skills/hil/scripts/hil_boards.py",
+        "skills/hil/scripts/hil_farm_check.py",
+        "skills/hil/scripts/hil_remote_core.py",
+        "skills/hil/scripts/hil_tt.py",
+        "skills/hil/scripts/usb_observe.py",
+        "tests/test_agentrc_source.py",
+        "tests/test_fork_firmware.py",
+        "tests/test_gh_pr_comment.py",
+        "tests/test_hil_boards.py",
+        "tests/test_hil_config.py",
+        "tests/test_hil_farm_check.py",
+        "tests/test_hil_load.py",
+        "tests/test_hil_remote_core.py",
+        "tests/test_hil_tt.py",
+        "tests/test_lsusbt.py",
+        "tests/test_usb_observe.py"
+      ]
+    },
+    {
+      "batch": "B5-farm-recover-probe",
+      "paths": [
+        "skills/debug-probe/SKILL.md",
+        "skills/debug-probe/chips/wch.md",
+        "skills/debug-probe/patches/wchisp.patch",
+        "skills/debug-probe/patches/wlink-iap.patch",
+        "skills/debug-probe/probes/wch-linke.md",
+        "skills/debug-probe/scripts/probe.py",
+        "skills/debug-probe/tools.toml",
+        "skills/hil-farm-setup/README.md",
+        "skills/hil-farm-setup/SKILL.md",
+        "skills/hil-farm-setup/scripts/farm.toml",
+        "skills/hil-farm-setup/scripts/job_hook.py",
+        "skills/hil-farm-setup/scripts/setup.sh",
+        "skills/hil-farm-setup/scripts/udev/99-tinyuf2-hil.rules",
+        "skills/hil-farm-setup/scripts/verify.sh",
+        "skills/usb-kernel-recover/SKILL.md",
+        "skills/usb-kernel-recover/scripts/usb_recover.sh",
+        "tests/test_debug_probe.py",
+        "tests/test_hil_farm_setup_job_hook.py",
+        "tests/test_hil_farm_setup_setup.py",
+        "tests/test_usb_recover.py"
+      ]
+    },
+    {
+      "batch": "B6-arduino",
+      "paths": [
+        "skills/arduino/SKILL.md",
+        "skills/arduino/scripts/agentrc_pin.py",
+        "skills/arduino/scripts/arduino_build.py",
+        "skills/arduino/scripts/arduino_ci.py",
+        "skills/arduino/scripts/arduino_hil.py",
+        "skills/arduino/scripts/arduino_remote.py",
+        "skills/arduino/scripts/pin_conformance.py",
+        "tests/fixtures/arduino_lib/fake_profile.py",
+        "tests/test_arduino_build.py",
+        "tests/test_arduino_build_lock.py",
+        "tests/test_arduino_ci.py",
+        "tests/test_arduino_hil.py",
+        "tests/test_arduino_pin.py",
+        "tests/test_arduino_remote.py"
+      ]
+    },
+    {
+      "batch": "B7-debug-measure",
+      "paths": [
+        "agents/hil-operator.md",
+        "agents/hw-debugger.md",
+        "agents/hw-validator.md",
+        "skills/code-size/SKILL.md",
+        "skills/code-size/scripts/code_size.py",
+        "skills/rtt/SKILL.md",
+        "skills/rtt/boards.md",
+        "skills/rtt/scripts/rtt.py",
+        "skills/target-debug/SKILL.md",
+        "skills/target-debug/espressif.md",
+        "skills/target-debug/families.md",
+        "skills/target-debug/gdb.md",
+        "skills/target-debug/projects/tinyusb.md",
+        "skills/target-debug/scripts/esp_session.py",
+        "skills/target-debug/scripts/probe_state.py",
+        "skills/target-debug/swo-boards.md",
+        "skills/target-debug/swo-dwt.md",
+        "skills/usb-kernel-debug/SKILL.md",
+        "skills/usb-sniffer/SKILL.md",
+        "tests/test_esp_session.py",
+        "tests/test_target_debug.py"
+      ]
+    },
+    {
+      "batch": "B8-babysit-ci",
+      "paths": [
+        "lib/check_runs.py",
+        "lib/gh_retry.py",
+        "lib/packing.py",
+        "lib/seal.py",
+        "skills/ci-rerun/scripts/collect.py",
+        "skills/pr-babysit/ARGUMENTS.md",
+        "skills/pr-babysit/SKILL.md",
+        "skills/pr-babysit/scripts/build.py",
+        "skills/pr-babysit/scripts/ci_recover.py",
+        "skills/pr-babysit/scripts/coderabbit_trigger.py",
+        "skills/pr-babysit/scripts/commits.py",
+        "skills/pr-babysit/scripts/facts.py",
+        "skills/pr-babysit/scripts/greptile_trigger.py",
+        "skills/pr-babysit/scripts/harvest.py",
+        "skills/pr-babysit/scripts/hook_runner.py",
+        "skills/pr-babysit/scripts/hooks.py",
+        "skills/pr-babysit/scripts/launch_result.py",
+        "skills/pr-babysit/scripts/merge.py",
+        "skills/pr-babysit/scripts/sonar.py",
+        "skills/pr-babysit/scripts/state_transfer.py",
+        "tests/pr_babysit_harness.mjs",
+        "tests/test_check_runs.py",
+        "tests/test_ci_collect.py",
+        "tests/test_gh_retry.py",
+        "tests/test_pr_babysit_build.py",
+        "tests/test_pr_babysit_ci_recover.py",
+        "tests/test_pr_babysit_coderabbit_trigger.py",
+        "tests/test_pr_babysit_commits.py",
+        "tests/test_pr_babysit_greptile_trigger.py",
+        "tests/test_pr_babysit_harvest.py",
+        "tests/test_pr_babysit_hooks.py",
+        "tests/test_pr_babysit_launch_result.py",
+        "tests/test_pr_babysit_merge.py",
+        "tests/test_pr_babysit_sonar.py",
+        "tests/test_pr_babysit_state_transfer.py",
+        "workflows/pr-babysit.js"
+      ]
+    },
+    {
+      "batch": "B9-review-publish-audit",
+      "paths": [
+        "lib/gh_cli.py",
+        "lib/gh_reads.py",
+        "skills/followup-issue/SKILL.md",
+        "skills/followup-issue/scripts/publish.py",
+        "skills/pr-reply/SKILL.md",
+        "skills/pr-reply/scripts/comment_digest.py",
+        "skills/pr-reply/scripts/reply.py",
+        "skills/pr-review/SKILL.md",
+        "skills/pr-review/scripts/ledger.py",
+        "skills/pr-review/scripts/post.py",
+        "skills/pr-review/scripts/prepare.py",
+        "skills/pr-review/scripts/result.py",
+        "skills/pr-review/scripts/threads.py",
+        "skills/repo-audit/SKILL.md",
+        "skills/repo-audit/scripts/audit.py",
+        "skills/repo-audit/scripts/usage.py",
+        "tests/code_audit_harness.mjs",
+        "tests/data/comment_digest/4612691321.json",
+        "tests/data/comment_digest/6976119728-142234.json",
+        "tests/data/comment_digest/6976119728-142632.json",
+        "tests/pr_review_harness.mjs",
+        "tests/test_followup_issue.py",
+        "tests/test_gh_cli.py",
+        "tests/test_pr_reply.py",
+        "tests/test_pr_review.py",
+        "tests/test_repo_audit.py",
+        "workflows/code-audit.js",
+        "workflows/pr-review.js"
+      ]
+    },
+    {
+      "batch": "B10-guards-chief-local",
+      "paths": [
+        "agents/chief.md",
+        "agents/relay.md",
+        "hooks/attribution-guard/attribution_guard.py",
+        "hooks/attribution-guard/hooks.json",
+        "hooks/captain/captain_hook.py",
+        "hooks/captain/hooks.json",
+        "hooks/credit-guard/credit_guard.py",
+        "hooks/credit-guard/hooks.json",
+        "hooks/headless-chief/hooks.json",
+        "hooks/simplify-gate/hooks.json",
+        "hooks/simplify-gate/simplify_gate.py",
+        "lib/attribution.py",
+        "lib/hc.py",
+        "skills/captain/SKILL.md",
+        "skills/captain/scripts/captain.py",
+        "skills/captain/scripts/captain_guard.py",
+        "skills/captain/scripts/captain_read.py",
+        "skills/cowork/REFERENCE.md",
+        "skills/cowork/scripts/cowork.py",
+        "skills/download-doc/scripts/doclib.py",
+        "skills/download-doc/scripts/sync.py",
+        "skills/download-doc/scripts/titles.py",
+        "skills/headless-chief/HARDWARE.md",
+        "skills/headless-chief/SKILL.md",
+        "skills/headless-chief/auto-profile.json",
+        "skills/headless-chief/scripts/chief_run.py",
+        "skills/headless-chief/scripts/run_cost.py",
+        "skills/headless-chief/scripts/run_ledger.py",
+        "skills/headless-chief/scripts/task_cost.py",
+        "tests/data/chief_run/denials.json*",
+        "tests/test_attribution.py",
+        "tests/test_attribution_guard.py",
+        "tests/test_captain.py",
+        "tests/test_captain_guard.py",
+        "tests/test_captain_read.py",
+        "tests/test_chief_guard.py",
+        "tests/test_chief_run.py",
+        "tests/test_cowork.py",
+        "tests/test_credit_guard.py",
+        "tests/test_download_doc.py",
+        "tests/test_hc.py",
+        "tests/test_run_cost.py",
+        "tests/test_simplify_gate.py",
+        "tests/test_task_cost.py"
+      ]
+    },
+    {
+      "batch": "B11-main-after-rebase",
+      "paths": [
+        "agents/coworker.md",
+        "skills/ci-rerun/SKILL.md",
+        "skills/cowork/SKILL.md",
+        "skills/headless-chief/scripts/run_cost.py",
+        "skills/hil/SKILL.md",
+        "skills/rtt/SKILL.md",
+        "skills/target-debug/espressif.md",
+        "skills/target-debug/etm-boards.md",
+        "skills/usb-kernel-recover/SKILL.md",
+        "tests/test_run_cost.py"
+      ]
+    },
+    {
+      "batch": "B12-main-after-rebase-2",
+      "paths": [
+        "README.md",
+        "agents/chief.md",
+        "skills/hil-farm-setup/README.md",
+        "skills/hil/SKILL.md",
+        "skills/hil/scripts/hil_lock.py",
+        "skills/pr-babysit/ARGUMENTS.md",
+        "skills/pr-babysit/SKILL.md",
+        "skills/pr-babysit/scripts/coderabbit_trigger.py",
+        "skills/pr-babysit/scripts/coderabbit_turn.py",
+        "skills/pr-babysit/scripts/facts.py",
+        "skills/pr-babysit/scripts/launch_result.py",
+        "skills/pr-babysit/scripts/merge.py",
+        "skills/pr-review/SKILL.md",
+        "skills/pr-review/scripts/ci_approval.py",
+        "skills/pr-review/scripts/prepare.py",
+        "skills/target-debug/SKILL.md",
+        "skills/usb-kernel-recover/SKILL.md",
+        "tests/pr_babysit_harness.mjs",
+        "tests/test_hil_farm_check.py",
+        "tests/test_hil_lock.py",
+        "tests/test_pr_babysit_coderabbit_trigger.py",
+        "tests/test_pr_babysit_coderabbit_turn.py",
+        "tests/test_pr_babysit_launch_result.py",
+        "tests/test_pr_babysit_merge.py",
+        "tests/test_pr_review.py",
+        "workflows/pr-babysit.js"
+      ]
+    },
+    {
+      "batch": "B13-main-after-rebase-3",
+      "paths": [
+        "README.md",
+        "agents/chief.md",
+        "agents/coworker.md",
+        "instructions/user.md",
+        "skills/cowork/REFERENCE.md",
+        "skills/cowork/scripts/cowork.py",
+        "skills/cowork/scripts/coworker_guard.py",
+        "skills/fold-commits/SKILL.md",
+        "skills/fold-commits/scripts/fold.py",
+        "skills/headless-chief/SKILL.md",
+        "skills/headless-chief/scripts/chief_run.py",
+        "skills/pr-babysit/scripts/facts.py",
+        "skills/pr-babysit/scripts/launch_result.py",
+        "tests/test_agents.py",
+        "tests/test_chief_run.py",
+        "tests/test_cowork.py",
+        "tests/test_coworker_guard.py",
+        "tests/test_fold_commits.py"
+      ]
+    },
+    {
+      "batch": "B14-main-after-rebase-4",
+      "paths": [
+        "skills/pr-babysit/ARGUMENTS.md",
+        "skills/pr-babysit/SKILL.md",
+        "skills/pr-babysit/scripts/coderabbit_trigger.py",
+        "skills/pr-babysit/scripts/coderabbit_turn.py",
+        "skills/pr-babysit/scripts/launch_result.py",
+        "tests/pr_babysit_harness.mjs",
+        "tests/test_pr_babysit_coderabbit_trigger.py",
+        "tests/test_pr_babysit_coderabbit_turn.py",
+        "tests/test_pr_babysit_launch_result.py",
+        "workflows/pr-babysit.js"
+      ]
+    }
+  ],
+  "claims": [
+    {
+      "claim": "A WCH-LinkE switched to DAP mode returns in DAP mode after a firmware update",
+      "document": "WCH-LinkUserManual-EN",
+      "revision": "V2.7",
+      "section": "6, p17; 1.2, p2",
+      "variants": [
+        "WCH-LinkE"
+      ],
+      "status": "pending"
+    },
+    {
+      "claim": "A J-Link reports its USB serial zero-padded to 12 digits in both sysfs walks",
+      "document": "UM08001 J-Link User Guide",
+      "revision": "Rev 9.88",
+      "section": "USB serial number",
+      "variants": [
+        "J-Link"
+      ],
+      "status": "pending"
+    }
+  ],
+  "decisions": [
+    {
+      "id": "cut-captain",
+      "text": "Cut the hc captain leftovers",
+      "status": "new",
+      "ref": "13492e2c"
+    },
+    {
+      "id": "cut-claude-start",
+      "text": "Cut claude-start and the hc transport only it used",
+      "status": "new",
+      "ref": "8e72d623"
+    },
+    {
+      "id": "cut-arduino-bootstrap-fixture",
+      "text": "Drop the retired Adafruit_TinyUSB_Arduino bootstrap fixture (old esp32 bootstrap branches retired too)",
+      "status": "new",
+      "ref": "c345d318"
+    },
+    {
+      "id": "cut-arduino-legacy-pending",
+      "text": "Drop the reader of older engines arduino-hil pending records",
+      "status": "new",
+      "ref": "53f211ff"
+    },
+    {
+      "id": "refuse-roster-dev-attached",
+      "text": "A roster copy of a registered board dev_attached is an error, not a silent override",
+      "status": "new",
+      "ref": "8586d9a8"
+    },
+    {
+      "id": "script-coverage",
+      "text": "Script the per-test coverage recipe as audit.py coverage",
+      "status": "new",
+      "ref": "70318180"
+    },
+    {
+      "id": "merge-gh-helper",
+      "text": "Share pr-reply and followup-issue gh() through lib/gh_cli.py",
+      "status": "new",
+      "ref": "e6007e77"
+    },
+    {
+      "id": "move-flasher-api",
+      "text": "Move the flasher API prose from the hil SKILL.md to FLASHERS.md",
+      "status": "new",
+      "ref": "40787045"
+    },
+    {
+      "id": "fix-663",
+      "text": "hil_lock drops the flock on an interrupt in flock_nb and close_admission",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/663"
+    },
+    {
+      "id": "defer-659",
+      "text": "The pr-babysit relay cap (#659) is not fixed in the audit: the fix needs a detached commit step, recorded on the issue",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/659"
+    },
+    {
+      "id": "fix-coverage-review",
+      "text": "Fix the three audit.py coverage defects Greptile raised on the PR (inherited PYTEST_ADDOPTS, hidden untracked tests, an interrupt leaving no provenance) in the audit PR",
+      "status": "new",
+      "ref": "74283664"
+    },
+    {
+      "id": "fix-debug-route-doc",
+      "text": "Fix in the audit PR the target-debug SKILL.md sentence the audit's 0918db50 got wrong (Greptile): only the probe_state.resolve readers start openocd with a board's debug.openocd, for an openocd entry; rtt.py and swo_capture.py keep flasher.args",
+      "status": "new",
+      "ref": "9eefd281"
+    }
+  ],
+  "open": [
+    {
+      "id": "agentrc-671",
+      "text": "hil_openocd_esp: settle interrupts by write-ahead listing and reconciliation",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/671"
+    },
+    {
+      "id": "agentrc-672",
+      "text": "pr-babysit: split runLanes into per-lane stages",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/672"
+    },
+    {
+      "id": "agentrc-673",
+      "text": "pr-babysit, pr-reply: one predicate for a person waiting for an answer",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/673"
+    },
+    {
+      "id": "agentrc-674",
+      "text": "repo-audit: a record for an audit that lands as several PRs",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/674"
+    },
+    {
+      "id": "agentrc-675",
+      "text": "hil_flash: deprecate the stlink flasher and the STM32CubeProgrammer pin",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/675"
+    },
+    {
+      "id": "agentrc-677",
+      "text": "pr-babysit, pr-review: retention for launch states and review ledgers",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/677"
+    },
+    {
+      "id": "agentrc-678",
+      "text": "attribution guard: not registered in the headless chief config",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/678"
+    },
+    {
+      "id": "agentrc-679",
+      "text": "headless-chief: script the evidence recovery for the auto-mode pilot",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/679"
+    },
+    {
+      "id": "agentrc-680",
+      "text": "protect the attribution and coworker-guard tests in the protected regex",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/680"
+    },
+    {
+      "id": "agentrc-681",
+      "text": "headless-chief: extend CHIEF_DENY to PowerShell",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/681"
+    },
+    {
+      "id": "agentrc-682",
+      "text": "install.py: retire a hook link whose directory has no hooks.json",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/682"
+    },
+    {
+      "id": "agentrc-683",
+      "text": "gh_pr_comment.py: read back a posted comment; fail on an unknown run attempt",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/683"
+    },
+    {
+      "id": "agentrc-684",
+      "text": "debug-probe probe.py: bound the post-kill wait, keep a listing when one probe fails",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/684"
+    },
+    {
+      "id": "agentrc-685",
+      "text": "hil_flash probe_users: unreadable serial inconclusive; ST-LINK alternate serial",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/685"
+    },
+    {
+      "id": "agentrc-686",
+      "text": "arduino_ci: firmware-only image directory from the build key",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/686"
+    },
+    {
+      "id": "agentrc-687",
+      "text": "pr-babysit facts.py stage: the 400-transcript bound",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/687"
+    },
+    {
+      "id": "agentrc-688",
+      "text": "pr-babysit build.py --job: recover a job with no receipt; clean up a failed start",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/688"
+    },
+    {
+      "id": "agentrc-689",
+      "text": "pr-babysit ci_recover.py: carry a rate limit out",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/689"
+    },
+    {
+      "id": "agentrc-690",
+      "text": "hil_reserve: survivors as pid and start; reap_until budget",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/690"
+    },
+    {
+      "id": "agentrc-691",
+      "text": "credit-guard: whether usage-lock contention during a plan-limit wait ends the session (owner policy)",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/691"
+    },
+    {
+      "id": "agentrc-692",
+      "text": "tests: test_esp_session TclKept replies wait for the command",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/692"
+    },
+    {
+      "id": "agentrc-693",
+      "text": "tests: two load-dependent failures in test_survivor_guard and test_hil_farm_check",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/693"
+    },
+    {
+      "id": "agentrc-702",
+      "text": "usb-kernel-recover: chain the J-Link rung-1 recipe behind its shield",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/702"
+    },
+    {
+      "id": "agentrc-703",
+      "text": "usb_recover root-cycle off time; hil_reserve check accepts a target run refuses",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/703"
+    },
+    {
+      "id": "agentrc-704",
+      "text": "hil_report_core: a targeted retry turns a board with skipped tests into a pass",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/704"
+    },
+    {
+      "id": "agentrc-659",
+      "text": "pr-babysit hook relay: the commit step re-runs pre-commit past the relay cap; the fix needs a detached run, commented with the evidence",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/659#issuecomment-7936826469"
+    },
+    {
+      "id": "nrf52-438",
+      "text": "Adafruit_nRF52_Bootloader HIL: interrupted re-enters before the update drive has left",
+      "status": "new",
+      "ref": "https://github.com/adafruit/Adafruit_nRF52_Bootloader/issues/438"
+    },
+    {
+      "id": "wch-dap-return",
+      "text": "probe.py fw-update on a WCH-LinkE in DAP mode may return in DAP mode, which wait_back does not accept: undocumented in WCH-LinkUserManual-EN V2.7; a hypothesis pending a hardware run, not a confirmed defect",
+      "status": "new"
+    },
+    {
+      "id": "agentrc-708",
+      "text": "pr-babysit: bound the CodeRabbit request relay so a shell timeout cannot strand the owner claim",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/708"
+    },
+    {
+      "id": "agentrc-709",
+      "text": "pr-babysit: a lost CodeRabbit registration answer counts as a request and delays the head an hour",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/709"
+    },
+    {
+      "id": "agentrc-710",
+      "text": "pr-babysit coderabbit_trigger: a refused request POST keeps the owner-wide claim for 66 minutes",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/710"
+    },
+    {
+      "id": "agentrc-711",
+      "text": "pr-review ledger: a ci-awaiting-approval stop skips publish-answers and ends blocked",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/711"
+    },
+    {
+      "id": "agentrc-712",
+      "text": "hil_lock log-failure: admit only a hold whose flock is proven",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/712"
+    },
+    {
+      "id": "agentrc-716",
+      "text": "usb_recover.sh: a signal taken just after wait returns makes the next wait report a stale 143",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/716"
+    },
+    {
+      "id": "agentrc-717",
+      "text": "fold-commits: an interrupted apply leaves a locked temporary worktree and no receipt, with no recovery step for the caller",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/717"
+    },
+    {
+      "id": "agentrc-718",
+      "text": "fold-commits: with a separate push URL and fetch.prune, plan lists published commits as foldable",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/718"
+    },
+    {
+      "id": "agentrc-719",
+      "text": "fold-commits: a human Co-authored-by line refuses the fold as crediting an agent",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/719"
+    },
+    {
+      "id": "agentrc-720",
+      "text": "pr-babysit: a CodeRabbit ask waiting for its turn reruns the review harvest and validator on every nap",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/720"
+    },
+    {
+      "id": "agentrc-721",
+      "text": "pr-babysit: finished PRs' CodeRabbit turn entries keep delaying other PRs' asks",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/721"
+    },
+    {
+      "id": "agentrc-722",
+      "text": "pr-babysit: a CodeRabbit tick GitHub refuses outright still spends the owner's turn",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/722"
+    },
+    {
+      "id": "agentrc-723",
+      "text": "pr-babysit: a CodeRabbit ask that never reached CodeRabbit is counted as the head's ask",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/723"
+    },
+    {
+      "id": "agentrc-724",
+      "text": "pr-babysit: a deferred CodeRabbit ask stretches the nap while another reviewer is pending",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/724"
+    },
+    {
+      "id": "agentrc-725",
+      "text": "pr-babysit docs: CodeRabbit turn records, a tick's read failure, uncharged waits and relaunch deadlines",
+      "status": "new",
+      "ref": "https://github.com/hathach/agentrc/issues/725"
+    }
+  ],
+  "policy": [
+    {
+      "question": "Retire the old esp32 Arduino bootstrap branches and the legacy pending reader?",
+      "answer": "Both retired: cut it",
+      "date": "2026-12-22"
+    },
+    {
+      "question": "Hardware items no roster board covers (stlink, pyOCD, hfp rig, openocd_esp fault paths, tinyuf2 Espressif and MAX32666, Arduino esptool, other hil_reserve modes, debug-probe writes, fork-PR CI paths, Windows hosts)",
+      "answer": "Exclude all 10",
+      "date": "2026-12-22"
+    },
+    {
+      "question": "File the five defects the review found in main commits merged during the audit (#694, #700, #648)?",
+      "answer": "File all 5",
+      "date": "2026-12-22"
+    },
+    {
+      "question": "Fix the three audit.py coverage findings in the audit PR or file a follow-up?",
+      "answer": "fix them here",
+      "date": "2026-12-22"
+    },
+    {
+      "question": "Main moved past the record (#706, #658, #715): refresh the record before the CI rerun, the CodeRabbit review and chief, or after?",
+      "answer": "Refresh first",
+      "date": "2026-12-23"
+    },
+    {
+      "question": "Bring the audit branch up to date by rebase and force-push, or by reverting the record and merging main?",
+      "answer": "Rebase + force-push",
+      "date": "2026-12-23"
+    },
+    {
+      "question": "File the usb_recover.sh stale wait status found while placing the red CI job?",
+      "answer": "file the usb_recover issue",
+      "date": "2026-12-23"
+    },
+    {
+      "question": "Fix in the PR or file a follow-up for Greptile's finding that target-debug SKILL.md overstates which scripts take a board's debug route?",
+      "answer": "Fix here",
+      "date": "2026-12-23"
+    },
+    {
+      "question": "Reply on Greptile's thread for that finding?",
+      "answer": "Reply",
+      "date": "2026-12-23"
+    },
+    {
+      "question": "Main moved past the record again (#714) before the squash merge: bring the branch up to date by rebase and force-push, or by merging main?",
+      "answer": "Rebase + force-push",
+      "date": "2026-12-23"
+    },
+    {
+      "question": "Merge the audit PR, and how?",
+      "answer": "squash merge 670 and continue",
+      "date": "2026-12-23"
+    }
+  ],
+  "usage": {
+    "totals": {
+      "toolCalls": 185727,
+      "scriptInvocations": 28524,
+      "unattributedInvocations": 574,
+      "skillLoads": 1519,
+      "agentLaunches": 2238,
+      "workflowRuns": 906,
+      "docReads": 4734
+    },
+    "hosts": 1,
+    "window": {
+      "since": "2026-11-07T08:38:32+07:00",
+      "until": "2026-12-22T01:13:34+07:00"
+    }
+  },
+  "validation": {
+    "expected": [
+      {
+        "id": "sw-build-suite",
+        "check": "the full BUILD.md suite",
+        "kind": "software",
+        "source": "BUILD.md build contract",
+        "status": "covered",
+        "ref": "9eefd281: 5934 passed, 141 skipped, exit 0"
+      },
+      {
+        "id": "hw-farm-check",
+        "check": "Farm check: every tinyusb.json probe on the bus and reset under board_task",
+        "kind": "hardware",
+        "source": "tinyusb HIL contract, Farm check",
+        "status": "covered",
+        "ref": "ci.lan 2026-12-22 11:20 on 06f101e1 (hardware inputs equal to a5a35177; carry-forward agreed in the cross-batch co-review round 3): 34 ok, frdm_k64f and ek_tm4c123gxl probes off the bus (rig), metro_esp32p4 locked by a CI session; after the owner replaced hub 13-2, 15:26 on a5a35177: frdm_k64f and lpcxpresso55s69 ok, ek_tm4c123gxl lm4flash unsupported as designed"
+      },
+      {
+        "id": "hw-reserve-check",
+        "check": "hil_reserve check, read-only, on the J-Link and FTDI root ports",
+        "kind": "hardware",
+        "source": "tinyusb HIL contract, Reservation",
+        "status": "covered",
+        "ref": "ci.lan 2026-12-22 12:55: ports 17-2 and 21-2 exit 0, every board named, lock dir unchanged; run on 06f101e1, whose hardware inputs equal a5a35177 (06f101e1..a5a35177 changes only docs and run_cost.py; carry-forward agreed in the cross-batch co-review round 3)"
+      },
+      {
+        "id": "hw-reserve-root-cycle",
+        "check": "hil_reserve run root-cycle: keeper, host fence, all-lock hold, admission close, release",
+        "kind": "hardware",
+        "source": "tinyusb HIL contract, Reservation",
+        "status": "covered",
+        "ref": "ci.lan 2026-12-22 14:36 on a5a35177: root port 17-2 via 17-2.1, exit 0, 40 locks held 6.7 s and released, 5 nodes back, no cleanup event; leads filed as agentrc#703"
+      },
+      {
+        "id": "hw-tinyusb-battery",
+        "check": "tinyusb battery over J-Link, openocd CMSIS-DAP, ST-LINK, WCH-LinkE, wch_uart_loader, esptool and openocd_esp USJ and FTDI boards",
+        "kind": "hardware",
+        "source": "tinyusb HIL contract and build contract selector",
+        "status": "covered",
+        "ref": "remote runs hil-1797915100 plus retry hil-1797919000 on 06f101e1 (hardware inputs equal to a5a35177), 34 boards: 556 passed, 21 failed, 30 skipped; the failures pre-existing (lpcxpresso55s69 dead DUT port, ea4088 CH340 fixture, pico usbtmc, rt1064 host echo; the same cells fail in Build runs 50860494693 and 50858411240 off R), none traced to agentrc; on a5a35177: adafruit_metro_esp32p4 run hil-1797926805 passed 6 cells, and after the hub change run hil-1797927998 passed all 34 cells that ran on frdm_k64f, ek_tm4c123gxl and lpcxpresso55s69 (2 not built for KINETIS_K)"
+      },
+      {
+        "id": "hw-lm4flash",
+        "check": "tinyusb battery on the lm4flash board ek_tm4c123gxl, and the farm check reporting lm4flash unsupported",
+        "kind": "hardware",
+        "source": "tinyusb HIL contract and build contract selector",
+        "status": "covered",
+        "ref": "after the owner replaced hub 13-2, on a5a35177: farm check unsupported as designed; run hil-1797927998 passed all 16 cells (usbtest 30/30)"
+      },
+      {
+        "id": "hw-tinyuf2-battery",
+        "check": "tinyuf2 bootloader battery on the reentry boards",
+        "kind": "hardware",
+        "source": "tinyuf2 HIL contract, Execution Remote",
+        "status": "covered",
+        "ref": "remote run audit-r-a5a35177-1 on a5a35177: stm32f407disco, imxrt1064_evk, metro_m4_express, stm32h743nucleo, ch32v407_r0 pass; lpcxpresso55s69, refused then by a stale CI marker of 2026-12-16, passed in run audit-r-a5a35177-lpc55 after the owner replaced hub 13-2 and the contract Recovery cleared the marker (restored image not independently verified)"
+      },
+      {
+        "id": "hw-nrf52-battery",
+        "check": "Adafruit_nRF52_Bootloader battery on pca10056, profiles default, dualbank, signed",
+        "kind": "hardware",
+        "source": "Adafruit_nRF52_Bootloader HIL contract, rig route",
+        "status": "covered",
+        "ref": "record built with a5a35177 and run on ci.lan from a clean clone at 9f86eed: all three profiles pass; default flaky once consistent with the suspected harness race filed as adafruit/Adafruit_nRF52_Bootloader#438"
+      },
+      {
+        "id": "hw-arduino-battery",
+        "check": "Adafruit_TinyUSB_Arduino battery on the ci.lan roster",
+        "kind": "hardware",
+        "source": "Adafruit_TinyUSB_Arduino HIL contract",
+        "status": "covered",
+        "ref": "remote runs audit-a5a35177-1 and -2 on a5a35177: all 7 boards pass (cdc_echo, hid_inout, msc_ramdisk, host_device_info)"
+      },
+      {
+        "id": "hw-arduino-sessions",
+        "check": "Arduino manual session: gdb, console, check, close over the registry debug routes",
+        "kind": "hardware",
+        "source": "Adafruit_TinyUSB_Arduino HIL contract, manual session",
+        "status": "covered",
+        "ref": "sessions audit-a5a35177-s-p4, -s-s3, -s-m4, -s-pico on a5a35177: gdb backtrace, check and close exit 0 on all 4; console as the contract routes it"
+      },
+      {
+        "id": "hw-spiflash-battery",
+        "check": "Adafruit_SPIFlash battery, plain-library profile",
+        "kind": "hardware",
+        "source": "Adafruit_SPIFlash HIL contract",
+        "status": "covered",
+        "ref": "remote run spif-audit-a5a3517-1 on a5a35177: metro_m4_express and raspberry_pi_pico pass spiflash_region and the restore check"
+      },
+      {
+        "id": "hw-esp32-core-battery",
+        "check": "arduino-esp32 core battery and gdb on adafruit_metro_esp32s3",
+        "kind": "hardware",
+        "source": "arduino-esp32 (hathach/agent-master) HIL contract",
+        "status": "covered",
+        "ref": "remote run audit-a5a35177-metro-1 and session audit-a5a35177-metro-gdb-1 on a5a35177: cdc and timing pass, gdb backtrace, close exit 0"
+      },
+      {
+        "id": "hw-samd-core-battery",
+        "check": "ArduinoCore-samd core battery on metro_m4_express",
+        "kind": "hardware",
+        "source": "ArduinoCore-samd HIL contract",
+        "status": "covered",
+        "ref": "remote run audit-a5a35177-r1 on a5a35177: cdc_arduino, cdc_tinyusb, timing pass"
+      },
+      {
+        "id": "hw-probe-state-rtt",
+        "check": "target-debug probe_state.py and standalone rtt.py",
+        "kind": "hardware",
+        "source": "tinyusb HIL contract, Reservation manual session",
+        "status": "covered",
+        "ref": "ci.lan 2026-12-22 13:38 on a5a35177: raspberry_pi_pico and stm32f407disco read running with PC samples; ea4088_quickstart RTT streamed"
+      },
+      {
+        "id": "hw-esp-session",
+        "check": "target-debug esp_session.py inspect and leave on the FTDI and USJ routes",
+        "kind": "hardware",
+        "source": "tinyusb HIL contract, manual session",
+        "status": "covered",
+        "ref": "ci.lan 2026-12-22 13:42 on a5a35177: both boards inspected (8 threads, backtrace, both cores running after), pending records clear; leave refused the closed receipt as documented; the live-server leave path was not exercised"
+      },
+      {
+        "id": "hw-probe-versions",
+        "check": "debug-probe probe.py probes --version, read-only",
+        "kind": "hardware",
+        "source": "debug-probe SKILL, Farm probes",
+        "status": "covered",
+        "ref": "ci.lan 2026-12-22 13:49 on a5a35177: all 8 WCH probes read without attaching targets; finding added to agentrc#684"
+      },
+      {
+        "id": "hw-rung1-recipes",
+        "check": "usb-kernel-recover rung-1 recipes on healthy boards",
+        "kind": "hardware",
+        "source": "tinyusb HIL contract, Recovery",
+        "status": "covered",
+        "ref": "ci.lan 2026-12-22 13:53 on a5a35177: ST-LINK and RP2350 recipes pass as worded; J-Link block partial: the shield on the parked DUT port was refused, the parent hub 11-1 was shielded instead and its record cleared; no DUT re-enumeration exercised (boards parked); recipe gaps filed as agentrc#702"
+      },
+      {
+        "id": "hw-farm-setup",
+        "check": "hil-farm-setup install check and the job-start hooks",
+        "kind": "hardware",
+        "source": "hil-farm-setup README, Proof",
+        "status": "covered",
+        "ref": "ci.lan 2026-12-22 14:45: deployed source e298b1bf equals 9eefd281 under the setup scripts, hosts and farm.toml (only SKILL.md and README.md prose differ), so an update would install nothing; verify.sh in service exit 0; every runner completed jobs on that install with its hooks set"
+      },
+      {
+        "id": "hw-stlink-provider",
+        "check": "the stlink (STM32CubeProgrammer) provider: no roster board uses it since a80b141",
+        "kind": "hardware",
+        "source": "hardware validation list, Uncovered",
+        "status": "excluded",
+        "owner": "Exclude all 10 (Recommended)"
+      },
+      {
+        "id": "hw-pyocd-backend",
+        "check": "the pyOCD backend: no roster board",
+        "kind": "hardware",
+        "source": "hardware validation list, Uncovered",
+        "status": "excluded",
+        "owner": "Exclude all 10 (Recommended)"
+      },
+      {
+        "id": "hw-hfp-rig",
+        "check": "the tusb (HiFiPhile) rig, hfp.json boards: its owner runs it",
+        "kind": "hardware",
+        "source": "hardware validation list, Uncovered",
+        "status": "excluded",
+        "owner": "Exclude all 10 (Recommended)"
+      },
+      {
+        "id": "hw-openocd-esp-faults",
+        "check": "openocd_esp fault paths: a flash cut mid-image, an unplugged FTDI adapter, an orphaned or interrupted session, a CI SIGTERM mid-flash",
+        "kind": "hardware",
+        "source": "hardware validation list, Uncovered",
+        "status": "excluded",
+        "owner": "Exclude all 10 (Recommended)"
+      },
+      {
+        "id": "hw-tinyuf2-esp-max",
+        "check": "tinyuf2 Espressif and MAX32666 batteries: boards pending commissioning; the Update battery is bench-only",
+        "kind": "hardware",
+        "source": "hardware validation list, Uncovered",
+        "status": "excluded",
+        "owner": "Exclude all 10 (Recommended)"
+      },
+      {
+        "id": "hw-arduino-esptool",
+        "check": "the Arduino esptool flasher path: no Arduino roster board uses esptool",
+        "kind": "hardware",
+        "source": "hardware validation list, Uncovered",
+        "status": "excluded",
+        "owner": "Exclude all 10 (Recommended)"
+      },
+      {
+        "id": "hw-reserve-other-modes",
+        "check": "hil_reserve hub-cycle, hub-authorize on a stuck hub, pci-rebind and pci-bind, and root-cycle against a real wedge",
+        "kind": "hardware",
+        "source": "hardware validation list, Uncovered",
+        "status": "excluded",
+        "owner": "Exclude all 10 (Recommended)"
+      },
+      {
+        "id": "hw-debug-probe-writes",
+        "check": "debug-probe fw-update, fw-recover and config reads and writes",
+        "kind": "hardware",
+        "source": "hardware validation list, Uncovered",
+        "status": "excluded",
+        "owner": "Exclude all 10 (Recommended)"
+      },
+      {
+        "id": "hw-fork-pr-paths",
+        "check": "fork pull-request CI paths (fork_firmware, firmware-only runs, hil-fork, hil_comment fork jobs): CI only",
+        "kind": "hardware",
+        "source": "hardware validation list, Uncovered",
+        "status": "excluded",
+        "owner": "Exclude all 10 (Recommended)"
+      },
+      {
+        "id": "hw-windows-hosts",
+        "check": "Windows hosts: Arduino shared build locks, tinyusb hil_remote and the tinyuf2 client",
+        "kind": "hardware",
+        "source": "hardware validation list, Uncovered",
+        "status": "excluded",
+        "owner": "Exclude all 10 (Recommended)"
+      },
+      {
+        "id": "hw-doc-only",
+        "check": "documentation-only HIL paths (FLASHERS.md, SKILL.md and reference pages of hil, rtt, target-debug, usb-sniffer, usb-kernel-debug, hil-farm-setup, debug-probe)",
+        "kind": "hardware",
+        "source": "hardware validation list, Uncovered",
+        "status": "inapplicable",
+        "reason": "no runtime behaviour; their hardware facts go to read-doc"
+      },
+      {
+        "id": "hw-lock-log-failure",
+        "check": "hil_lock log-failure under a manual hold (main #700)",
+        "kind": "hardware",
+        "source": "hil SKILL, Locks",
+        "status": "inapplicable",
+        "reason": "host-side record read, flock check and cleanup-log append with no board, probe or USB operation; on the farm it would log a false failure on a live board; its tests run a real hold and log lifecycle"
+      }
+    ]
+  }
+}
