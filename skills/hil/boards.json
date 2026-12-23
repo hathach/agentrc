@@ -214,7 +214,11 @@
     "1051856258": {
       "name": "nrf54lm20dk",
       "flasher": {"name": "jlink", "args": "-device NRF54LM20A_M33"},
-      "flasher_recover": {"name": "openocd", "args": "-f interface/jlink.cfg -c \"transport select swd\" -f target/nordic/nrf54l.cfg -c \"adapter speed 4000\"", "note": "reset only, demonstrated on ci.lan 2026-08-17..2026-09-22 (hathach/tinyusb#3953)"}
+      "flasher_recover": {"name": "openocd", "args": "-f interface/jlink.cfg -c \"transport select swd\" -f target/nordic/nrf54l.cfg -c \"adapter speed 4000\"", "note": "reset only, demonstrated on ci.lan 2026-08-17..2026-09-22 (hathach/tinyusb#3953)"},
+      "dev_attached": [
+        {"vid_pid": "1a86:7523", "is_cdc": true, "note": "CH340 USB-serial, TX-RX shorted, behind the powered hub"},
+        {"vid_pid": "1609:3a04", "serial": "9983284366E3157921914", "is_msc": true, "block_size": 512, "block_count": 3891200, "msc_inquiry": "Flash USB Disk 5.20", "note": "behind the same hub"}
+      ]
     },
     "1050076405": {
       "name": "nrf5340dk",
