@@ -493,6 +493,13 @@ class LaunchResultTest(unittest.TestCase):
                 ({'relaunchAsks': 'request', 'asked': [], 'nextAt': '2026-10-23T09:08:00Z', 'pastWait': True},
                  "the run's coderabbitWaitHours ran out before it could ask again (its turn: 2026-10-23T09:08:00Z): a relaunch stops "
                  'coderabbit-rate-limited'),
+                ({'relaunchAsks': 'tick', 'asked': [], 'deferred': True, 'nextAt': '2026-10-23T02:08:00Z'},
+                 "the tick of its Trigger review box waits for its turn among this host's launches, behind a PR waiting out CodeRabbit's "
+                 'rate limit: a relaunch with coderabbitTrigger makes it once, after 2026-10-23T02:08:00Z'),
+                ({'relaunchAsks': 'request', 'asked': [{'ask': 'tick', 'at': None}], 'deferred': True, 'nextAt': '2026-10-23T09:08:00Z', 'pastWait': True},
+                 "the one request for its review waited for its turn among this host's launches, behind a PR waiting out CodeRabbit's rate "
+                 "limit, and the run's coderabbitWaitHours ran out first (its turn: 2026-10-23T09:08:00Z): a relaunch stops "
+                 'coderabbit-rate-limited'),
                 ({'relaunchAsks': 'request', 'asked': [], 'nextAt': None}, 'it is rate-limited, and a launch with coderabbitTrigger waits it out, '
                  'commenting `@coderabbitai review` once per reset window, next once a launch dates the limit'),
                 ({'relaunchAsks': 'request', 'asked': [{'ask': 'tick', 'at': None}], 'retryAt': None},

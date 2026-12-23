@@ -708,7 +708,7 @@ async function run(opts = {}) {
     if (label.startsWith('crtrigger#')) {
       // coderabbit_trigger.py's line: the box ticked unless opts.crTrigger(label) answers otherwise, finished when the
       // validator last observed unless it says when; null is a dead relay.
-      const answer = typeof opts.crTrigger === 'function' ? opts.crTrigger(label) : 'crTrigger' in opts ? opts.crTrigger : { outcome: 'ticked', detail: 'comment 5', commentId: 5 }
+      const answer = typeof opts.crTrigger === 'function' ? opts.crTrigger(label, observed) : 'crTrigger' in opts ? opts.crTrigger : { outcome: 'ticked', detail: 'comment 5', commentId: 5 }
       return answer === null ? null : conforms(options.schema, { at: answer.error ? '' : observed, ...structuredClone(answer) }, label)
     }
     if (label.startsWith('greptile#')) {
@@ -9310,6 +9310,153 @@ test('a relaunch stops again without asking until the caller raises coderabbitWa
   assert.deepEqual([busy.result.reason, busy.result.coderabbitAsk.pastWait], ['yielded', true])
   const d = await run({ args: { ...args, yieldAfterCycle: true, state: c.result.state }, reviews: quiet([bot('coderabbit')]) })
   assert.equal(d.result.state.coderabbitWaitHours, 3, 'a launch that names none keeps the state\'s')
+})
+
+// A tick or once-per-head request deferred while another PR waits out a limit: no retryAt, as its own head is not limited.
+const waits = (again) => ({ outcome: 'notDue', detail: 'stub turn', again: atSeconds(again) })
+const failedCr = () => bot('coderabbit', { state: 'settled', kind: 'failed', evidence: ['check run completed/neutral'], reason: 'check run: Review failed' })
+
+test('a tick deferred to its turn is not the head\'s one ask: it naps there uncharged, with no relay on the way, then ticks', async () => {
+  let n = 0
+  const answers = [waits(87), { outcome: 'ticked', detail: 'comment 5', commentId: 5 }]
+  const { result, labels, napMs, logs } = await run({
+    args: { coderabbitTrigger: true, maxCycles: 2 }, napClock: true,
+    crTrigger: () => answers.shift(),
+    reviewsPerCycle: () => quiet([++n < 4 ? skippedCr() : bot('coderabbit')]),
+  })
+  assert.equal(result.pass, true, result.reason)
+  assert.deepEqual([triggers(labels), requests(labels), queues(labels)], [['crtrigger#1', 'crtrigger#3'], [], []])
+  assert.deepEqual(napMs.slice(0, 2), [60, 27].map(m => m * 60000), 'a nap is an hour at most, and the next cycle relays nothing')
+  assert.equal(headLine(logs)[0], `cycle 1 summary — CI green, reviews: coderabbit settled (skipped: ${MANUAL}; asking in its turn among this host's launches, after ${atSeconds(87)})`)
+  assert.equal(result.state.cyclesUsed, 2, 'the two waiting cycles are not charged')
+  assert.deepEqual(result.state.reviewClock, { sha: HEAD, eventAt: null, since: at(0), waitSince: at(0), triggeredAt: at(87) })
+})
+
+test('a once-per-head request deferred to its turn is no attempt, and is asked once when the turn comes', async () => {
+  let n = 0
+  const answers = [waits(40), { outcome: 'requested', detail: 'comment 99', commentId: 99, retryAt: null }]
+  const { result, labels, napMs } = await run({
+    args: { coderabbitTrigger: true, maxCycles: 2 }, napClock: true,
+    crRequest: () => answers.shift(),
+    reviewsPerCycle: () => quiet([++n < 3 ? failedCr() : bot('coderabbit')]),
+  })
+  assert.equal(result.pass, true, result.reason)
+  assert.deepEqual([requests(labels), napMs[0]], [['crrequest#1', 'crrequest#2'], 40 * 60000])
+  assert.deepEqual(result.state.reviewClock, { sha: HEAD, eventAt: null, since: at(0), waitSince: at(0), requests: 1,
+    request: { at: at(40), retryAt: null, tried: at(40) } })
+  assert.equal(result.state.cyclesUsed, 2)
+})
+
+test('a request deferred after the tick\'s review cap ran out is still waited for, across a relaunch, and made at its turn', async () => {
+  // The tick went through at 0 and CodeRabbit's review then failed: the one request is deferred to 87.
+  const ticked = await run({ args: { coderabbitTrigger: true, maxCycles: 3, yieldAfterCycle: true }, reviews: quiet([skippedCr()]) })
+  const deferredAt = (offset) => run({
+    args: { coderabbitTrigger: true, maxCycles: 3, yieldAfterCycle: true, state: (offset === 20 ? ticked : first).result.state }, clockOffset: offset,
+    crRequest: () => waits(87), reviews: quiet([failedCr()]),
+  })
+  const first = await deferredAt(20)
+  assert.deepEqual([first.result.reason, requests(first.labels).length, first.result.state.reviewClock.askAt], ['yielded', 1, atSeconds(87)])
+  const before = await deferredAt(50)
+  assert.deepEqual([before.result.reason, requests(before.labels)], ['yielded', []], 'a relaunch before the turn relays nothing and does not stop unreviewed')
+  let n = 0
+  const due = await run({
+    args: { coderabbitTrigger: true, maxCycles: 3, state: before.result.state }, clockOffset: 50, napClock: true,
+    reviewsPerCycle: () => quiet([++n < 3 ? failedCr() : bot('coderabbit')]),
+  })
+  assert.equal(due.result.pass, true, due.result.reason)
+  assert.deepEqual([requests(due.labels).length, due.napMs[0], due.result.state.reviewClock.request.at], [1, 37 * 60000, at(87)])
+})
+
+test('a request still to make outlives the spent cap of the tick before it: its retry is made, and its exhausted wait stops as one', async () => {
+  const ticked = await run({ args: { coderabbitTrigger: true, maxCycles: 3, yieldAfterCycle: true }, reviews: quiet([skippedCr()]) })
+  const args = { coderabbitTrigger: true, maxCycles: 3, state: ticked.result.state }
+  // #276's one retry after a read that failed before the POST.
+  let n = 0
+  const answers = [{ outcome: 'failed', detail: 'gh api: timed out', phase: 'read' }, { outcome: 'requested', detail: 'comment 99', commentId: 99, retryAt: null }]
+  const retried = await run({ args: { ...args, maxCycles: 6 }, clockOffset: 20, napClock: true, crRequest: () => answers.shift(),
+    reviewsPerCycle: () => quiet([++n < 3 ? failedCr() : bot('coderabbit')]) })
+  assert.equal(retried.result.pass, true, retried.result.reason)
+  assert.equal(requests(retried.labels).length, 2)
+  // A turn past the wait is the rate limit's stop, uncharged, not an unreviewed head.
+  const over = await run({ args: { ...args, coderabbitWaitHours: 1 }, clockOffset: 20, napClock: true, crRequest: () => waits(87), reviews: quiet([failedCr()]) })
+  assert.deepEqual([over.result.reason, over.result.waitingSince, over.result.state.cyclesUsed], ['coderabbit-rate-limited', at(20), ticked.result.state.cyclesUsed])
+  assert.deepEqual(over.result.coderabbitAsk, { relaunchAsks: 'request', asked: [{ ask: 'tick', at: at(0) }], deferred: true, nextAt: atSeconds(87), pastWait: true })
+})
+
+test('a deferred ask stops coderabbit-rate-limited once its turn is past coderabbitWaitHours, and a relaunch asks nothing until given more', async () => {
+  const args = { coderabbitTrigger: true, maxCycles: 1, coderabbitWaitHours: 2 }
+  const later = (label, time) => waits((Date.parse(time) - T0) / 60000 + 61)
+  const a = await run({ args, napClock: true, crTrigger: later, reviews: quiet([skippedCr()]) })
+  assert.deepEqual([a.result.reason, a.result.pass, a.result.waitingSince, a.result.limitedSince], ['coderabbit-rate-limited', false, at(0), null])
+  assert.deepEqual([triggers(a.labels), a.napMs], [['crtrigger#1', 'crtrigger#3'], [60, 1].map(m => m * 60000)], 'no nap is begun for a turn past the wait')
+  assert.deepEqual(a.result.coderabbitAsk, { relaunchAsks: 'tick', asked: [], deferred: true, nextAt: atSeconds(122), pastWait: true })
+  assert.deepEqual([a.result.state.cyclesUsed, a.result.state.reviewClock.triggeredAt], [0, undefined], 'nothing asked, no cycle charged')
+  assert.ok(a.logs.some(l => l.includes(`waiting for CodeRabbit's allowance since ${at(0)}`) && l.includes('is past the 2h wait — stopping')), a.logs.join('\n'))
+  // The turn is behind a late relaunch, and so is the wait: it stops without a relay.
+  const b = await run({ args: { ...args, state: a.result.state }, clockOffset: 130, napClock: true, reviews: quiet([skippedCr()]) })
+  assert.deepEqual([b.result.reason, triggers(b.labels), b.napMs, b.result.coderabbitAsk.pastWait], ['coderabbit-rate-limited', [], [], true])
+  let n = 0
+  const c = await run({
+    args: { ...args, state: b.result.state, coderabbitWaitHours: 4, maxCycles: 2 }, clockOffset: 130, napClock: true,
+    reviewsPerCycle: () => quiet([++n < 2 ? skippedCr() : bot('coderabbit')]),
+  })
+  assert.equal(c.result.pass, true, c.result.reason)
+  assert.deepEqual([triggers(c.labels).length, c.result.state.reviewClock.waitSince], [1, at(0)], 'the wait is still counted from its first deferral')
+  await assert.rejects(run({ args: { maxCycles: 1, state: seal({ ...a.result.state, reviewClock: { ...a.result.state.reviewClock, askAt: 'soon' } }) } }), /not a pr-babysit state/)
+})
+
+test('a request that got to its POST ends an earlier deferral: a later manual skip is ticked, not stopped for that turn', async () => {
+  const args = { coderabbitTrigger: true, maxCycles: 9, coderabbitWaitHours: 1, yieldAfterCycle: true }
+  const failure = (phase) => ({ outcome: 'failed', detail: `${phase} failed`, phase })
+  const reset = { outcome: 'requested', detail: 'comment 99', commentId: 99, retryAt: at(20) }
+  for (const [name, first, second, crRequest, ended] of [
+    ['asked after a limit', skippedCr(), limitedCr(at(20)), undefined, true],
+    ['may have been posted after a limit', skippedCr(), limitedCr(at(20)), failure('post'), true],
+    ['asked with a reset only the script read', failedCr(), failedCr(), reset, true],
+    ['never posted', skippedCr(), limitedCr(at(20)), failure('read'), false],
+    ['never posted on a failed review', failedCr(), failedCr(), failure('read'), false],
+    ['lost', skippedCr(), limitedCr(at(20)), null, false],
+  ]) {
+    const a = await run({ args, crTrigger: () => waits(30), crRequest: () => waits(30), reviews: quiet([first]) })
+    assert.equal(a.result.state.reviewClock.askAt, atSeconds(30), name)
+    let { state } = a.result
+    // A failure before the POST has one retry: the second is the attempt on record.
+    for (const offset of name.startsWith('never posted') ? [31, 32] : [31]) {
+      const b = await run({ args: { ...args, state }, clockOffset: offset, ...(crRequest === undefined ? {} : { crRequest }), reviews: quiet([second]) })
+      assert.equal(requests(b.labels).length, 1, name)
+      state = b.result.state
+    }
+    assert.deepEqual([state.reviewClock.requests, state.reviewClock.askAt], [1, ended ? undefined : atSeconds(30)], name)
+    const c = await run({ args: { ...args, state }, clockOffset: 90, reviews: quiet([skippedCr()]) })
+    assert.deepEqual([c.result.reason, triggers(c.labels).length, c.result.coderabbitAsk.deferred],
+      ended ? ['yielded', 1, undefined] : ['coderabbit-rate-limited', 0, true], name)
+  }
+})
+
+test('a head reviewed while its deferred tick waits is passed without another ask', async () => {
+  let n = 0
+  const { result, labels } = await run({
+    args: { coderabbitTrigger: true, maxCycles: 1 }, napClock: true, crTrigger: () => waits(87),
+    reviewsPerCycle: () => quiet([++n < 2 ? skippedCr() : bot('coderabbit')]),
+  })
+  assert.equal(result.pass, true, result.reason)
+  assert.deepEqual(triggers(labels), ['crtrigger#1'])
+})
+
+test('a head CodeRabbit limits after its tick or its one request registers that wait at once', async () => {
+  // Both asks went through with no turn to keep, so the limited head calls ahead of its deadline for one.
+  for (const [what, first] of [['after a deferred tick', skippedCr()], ['after a request', failedCr()]]) {
+    let n = 0
+    const { result, labels } = await run({
+      args: { coderabbitTrigger: true, maxCycles: 2, yieldAfterCycle: true }, crTrigger: () => waits(87),
+      reviewsPerCycle: () => quiet([++n < 2 ? first : limitedCr(null)]),
+    })
+    const again = await run({ args: { coderabbitTrigger: true, maxCycles: 2, yieldAfterCycle: true, state: result.state }, clockOffset: 10,
+      reviews: quiet([limitedCr(null)]) })
+    assert.deepEqual([queues(again.labels).length, triggers(again.labels), requests(again.labels)], [1, [], []], what)
+    assert.equal(again.result.state.reviewClock.registered, true, what)
+    assert.deepEqual(requests(labels), what === 'after a request' ? ['crrequest#1'] : [], what)
+  }
 })
 
 test('the reviews lane stops coderabbit-rate-limited too, and another reviewer still waited on is waited for first', async () => {

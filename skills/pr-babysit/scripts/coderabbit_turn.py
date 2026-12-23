@@ -1,29 +1,34 @@
 #!/usr/bin/env python3
 """The turn order of this host's pr-babysit launches waiting out CodeRabbit's rate limit (#664), which
-coderabbit_trigger.py --request takes its turn from.
+coderabbit_trigger.py takes each ask's turn from.
 
-CodeRabbit's included reviews come one about every hour for all of an account's repositories, so launches that each ask
-at the reset race for it. Launches on one host share a record per repository owner,
+Once an account is rate-limited, CodeRabbit's included reviews come one about every hour for all of its repositories, so
+launches that each ask at the reset race for it. Launches on one host share a record per repository owner,
 
   ${XDG_STATE_HOME:-~/.local/state}/agentrc/pr-babysit/coderabbit/<owner>.json
 
   {"version": 1,
    "asked": {"at", "key", "head", "commentId"} | null,
-   "entries": {"<owner>/<repo>#<pr>": {"head", "joined", "seen", "due", "again"}}}
+   "entries": {"<owner>/<repo>#<pr>": {"head", "joined", "seen", "due", "again", "limited"?}}}
 
 which the caller reads and writes under facts.locked, held from this read to its POST's receipt. The owner is the
 coordination scope, not a reading of CodeRabbit's account mapping: owners that share one allowance still race, and so do
-asks typed by hand, launches on another host, and the tick and once-per-head requests, which take no turn here.
+asks typed by hand and launches on another host.
 
 An entry is a PR's wait for a review of `head`: `joined` when its launch first called for that head, which orders the
 entries (a call for another head joins again, at the back), `seen` its last call, `due` the earliest time its own clock
 lets it ask, `again` the time it was last told to call. `asked` is the last ask a launch here made or found standing.
 The front may ask once it is due, each later entry GRACE after the one ahead, and none within an hour and MARGIN of
 `asked`. So a front that does not ask (a launch that ended, or is late) costs the rest GRACE: it keeps its place and is
-dropped STALE after the later of its last call and `again`, the entry `asked` names GRACE after it, as a refused one
-calls again by then and a reviewed one never does. An entry that returns after it was due to be dropped joins again, at
+dropped STALE after the later of its last call and `again`, the entry `asked` names GRACE after the later of those and
+the end of the window it spent, as a refused one calls again by then and a reviewed one never does. An entry that returns after it was due to be dropped joins again, at
 the back. `asked` is written before the POST with no comment id, so a lost answer is not asked over; such a claim blocks
 GRACE longer, for a POST that lands after its script died.
+
+`limited` false marks the entry of a head CodeRabbit has not limited: its Trigger-review tick, or the one request of a
+skipped head or a failed review. The order binds such an ask only while another entry waits out a limit; with none, it
+asks when due, as an account that is not limited reviews several PRs an hour. Its ask is `asked` all the same, so its
+entry is kept to the end of that window and keeps its place if CodeRabbit answers with a limit.
 
 Times are UTC as GitHub writes them. A record that does not read in this shape is Unusable: it is never replaced by an
 empty one, which would let every launch ask at once.
@@ -80,7 +85,7 @@ def valid(record):
                     not (asked['commentId'] is None or isinstance(asked['commentId'], int)):
                 return False
         for e in entries.values():
-            if not isinstance(e['head'], str):
+            if not isinstance(e['head'], str) or not isinstance(e.get('limited', True), bool):
                 return False
             for member in ('joined', 'seen', 'due', 'again'):
                 parsed(e[member])
@@ -109,20 +114,30 @@ def spent_until(asked):
     return parsed(asked['at']) + HOUR + MARGIN + (GRACE if asked['commentId'] is None else timedelta(0))
 
 
-def take(record, key, head, due, now):
-    """The time KEY may ask for HEAD, its entry refreshed in RECORD at NOW with DUE and the stale entries dropped."""
+def take(record, key, head, due, now, limited=True):
+    """The time KEY may ask for HEAD, its entry refreshed in RECORD at NOW with DUE and the stale entries dropped. A head
+    CodeRabbit has not LIMITED asks at DUE unless another entry waits out a limit."""
     entries, asked = record['entries'], record['asked']
     asker = asked and (asked['key'], asked['head'])
-    for k in [k for k, e in entries.items()
-              if max(parsed(e['seen']), parsed(e['again'])) + (GRACE if (k, e['head']) == asker else STALE) <= now]:
+    floor = spent_until(asked)
+
+    def kept_until(k, e):
+        last = max(parsed(e['seen']), parsed(e['again']))
+        return max(last, floor) + GRACE if (k, e['head']) == asker else last + STALE
+    for k in [k for k, e in entries.items() if kept_until(k, e) <= now]:
         del entries[k]
     mine = entries.get(key)
     if not mine or mine['head'] != head:
         mine = entries[key] = {'head': head, 'joined': iso(now)}
     mine.update(seen=iso(now), due=iso(due))
-    floor = spent_until(asked)
-    at = None
-    for k, e in sorted(entries.items(), key=lambda item: (item[1]['joined'], item[0])):
+    if limited:
+        mine.pop('limited', None)
+    else:
+        mine['limited'] = False
+    # The order binds only while a limit is in evidence: unlimited, the account reviews several PRs an hour.
+    queue = sorted(entries.items(), key=lambda item: (item[1]['joined'], item[0])) if any(e.get('limited', True) for e in entries.values()) else ()
+    at = None if queue else due
+    for k, e in queue:
         own = max(t for t in (parsed(e['due']), floor) if t)
         at = own if at is None else max(own, at + GRACE)
         if k == key:

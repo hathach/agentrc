@@ -108,7 +108,8 @@ class Load(unittest.TestCase):
                     {**good, 'asked': {k: v for k, v in asked.items() if k != 'commentId'}}, {**good, 'asked': {**asked, 'commentId': '9'}},
                     {**good, 'asked': {**asked, 'head': None}},
                     {**good, 'entries': {A: {**entry, 'again': '2026-13-01T00:00:00Z'}}}, {**good, 'entries': {A: {**entry, 'head': None}}},
-                    {**good, 'entries': {A: {k: v for k, v in entry.items() if k != 'due'}}}, {**good, 'entries': {A: None}}):
+                    {**good, 'entries': {A: {k: v for k, v in entry.items() if k != 'due'}}}, {**good, 'entries': {A: None}},
+                    {**good, 'entries': {A: {**entry, 'limited': 0}}}):
             self.path.write_text(json.dumps(bad))
             with self.assertRaisesRegex(facts.Unusable, 'does not read as a CodeRabbit turn record', msg=bad):
                 turn.load(self.path)
@@ -193,6 +194,42 @@ class Take(unittest.TestCase):
         self.assertEqual(sorted(record['entries']), [A, B])
         self.assertEqual(turn.take(record, B, HEAD, at(0), at(151)), at(61), 'dropped ninety minutes after 61')
         self.assertEqual(sorted(record['entries']), [B])
+
+    def test_a_head_that_is_not_limited_asks_when_due_unless_another_waits_out_a_limit(self):
+        record = empty()
+        turn.claim(record, C, HEAD, at(0), 99)
+        self.assertEqual(turn.take(record, A, HEAD, at(1), at(1), limited=False), at(1), 'the window C spent holds nobody back')
+        self.assertIs(record['entries'][A]['limited'], False)
+        self.assertEqual(turn.take(record, B, HEAD, at(2), at(2), limited=False), at(2), "nor does A's entry")
+        # D is limited: the order binds everyone, by when each joined.
+        self.assertEqual(turn.take(record, D, HEAD, at(30), at(3)), at(71), 'behind A and B, each a grace apart')
+        self.assertNotIn('limited', record['entries'][D])
+        self.assertEqual(turn.take(record, A, HEAD, at(4), at(4), limited=False), at(61))
+        self.assertEqual(turn.take(record, B, HEAD, at(4), at(4), limited=False), at(66))
+
+    def test_an_entry_written_before_the_member_reads_limited(self):
+        record = empty()
+        turn.take(record, A, HEAD, at(30), at(0))
+        self.assertEqual(turn.take(record, B, HEAD, at(1), at(1), limited=False), at(35))
+
+    def test_a_head_keeps_its_place_when_coderabbit_limits_it_after_its_ask(self):
+        record = empty()
+        turn.take(record, A, HEAD, at(0), at(0), limited=False)
+        turn.claim(record, A, HEAD, at(0), 5)
+        # coderabbit_trigger.turned(): the asker's entry advanced to its next turn, still not limited.
+        self.assertEqual(turn.take(record, A, HEAD, turn.spent_until(record['asked']), at(0), limited=False), at(61))
+        self.assertEqual(turn.take(record, A, HEAD, at(2), at(2), limited=False), at(2), 'free to ask again, as after a failed review')
+        self.assertEqual(record['entries'][A]['again'], turn.iso(at(2)))
+        self.assertEqual(turn.take(record, B, HEAD, at(20), at(20), limited=False), at(20), 'another free ask is not held')
+        turn.claim(record, B, HEAD, at(20), 6)
+        turn.take(record, B, HEAD, turn.spent_until(record['asked']), at(20), limited=False)
+        turn.take(record, C, HEAD, at(50), at(25))
+        self.assertIn(A, record['entries'], 'kept to the end of the window it spent, not a grace past its last call')
+        # Past the 30-minute review cap A reads limited, with a reset at 50: ahead of C, which joined after it.
+        self.assertEqual(turn.take(record, A, HEAD, at(50), at(40)), at(81), "an hour and the margin after B's ask")
+        self.assertEqual(record['entries'][A]['joined'], turn.iso(at(0)))
+        self.assertNotIn('limited', record['entries'][A])
+        self.assertEqual(turn.take(record, C, HEAD, at(50), at(41)), at(91), 'behind A and B')
 
     def test_a_new_head_joins_at_the_back(self):
         record = empty()

@@ -66,9 +66,9 @@ A key not listed here throws before anything runs.
   (a `No files to review` check run, such as on an adopted merge of the base
   whose net diff it reviewed on an earlier head; an incremental `review` would
   answer the same skip), each unless such a comment follows the head event.
-  That skip is never read as a review. A rate limit leaves no box: the
-  account's repositories share one included review about every hour, so the
-  launch waits the limit out, up to `coderabbitWaitHours`, commenting
+  That skip is never read as a review. A rate limit leaves no box: once
+  limited, the account's repositories share one included review about every
+  hour, so the launch waits the limit out, up to `coderabbitWaitHours`, commenting
   `@coderabbitai review` when its turn comes, no earlier than a minute past
   the later of the reset (an hour after it first saw the limit when no reset
   reads) and an hour after its last attempt, then waiting for the review up to
@@ -78,10 +78,15 @@ A key not listed here throws before anything runs.
   joins it when its limit is first seen, and one request is posted in a
   window, by the head that has waited longest; a head that does not call
   within five minutes of its turn is passed, and a record that does not read
-  blocks every request until it is repaired or moved aside. The order holds
-  only there: another host or user, a request typed by hand on another PR,
-  the Trigger review tick and the once-per-head requests above spend the same
-  quota outside it, and no request is timed to a fresh reset. A request that
+  blocks every ask, the tick included, until it is repaired or moved aside.
+  The tick and the once-per-head requests above go by the record too: each is
+  recorded as the window's ask, and while another PR waits out a limit there
+  it is deferred to its turn, which is no ask of the head and is waited for
+  like a limit, up to `coderabbitWaitHours`; with no limit waited out it is
+  made at once, as an account that is not limited reviews several PRs an hour.
+  The order holds only there: another host or user and a request typed by hand
+  on another PR spend the same quota outside it, and no request is timed to a
+  fresh reset. A request that
   failed before its post, so posted nothing, is tried once more; one that may
   have posted waits for the next window. A tick that failed before this
   fallback existed, recorded in a state, still gets its one comment from a
@@ -93,18 +98,21 @@ A key not listed here throws before anything runs.
   and any other with CodeRabbit's last reading of the head no review, returns
   `coderabbitAsk`: the asks made on the head, the one a relaunch would still
   make, if any, for a limit `nextAt`, when the next request is due, with
-  `pastWait: true` when that is past `coderabbitWaitHours`, and
+  `pastWait: true` when that is past `coderabbitWaitHours`, the same two with
+  `deferred: true` for a tick or request still waiting for its turn, and
   `nothingToReview: true` when the reading is a no-files skip.
   Needs `autoPush` and `coderabbit` in `autoRun`; the switch itself is never
   restored from a state.
 - `coderabbitWaitHours` (integer >= 1, default 6; a resumed launch defaults
   to its state's): how long a head may wait out CodeRabbit's rate limit under
   `coderabbitTrigger`, counted from the run's first sight of the limit on that
-  head. When the head's next turn to ask falls later, nothing more is asked
+  head, or from the first deferral of its tick or request when that came
+  first. When the head's next turn to ask falls later, nothing more is asked
   and no wait begun, though the review a request already made may have started
   is still waited for up to the cap: once no other reviewer is waited on, the
-  launch stops `coderabbit-rate-limited`, never a pass, with `limitedSince`
-  and `waitHours`, that turn in `coderabbitAsk.nextAt`. A relaunch from its
+  launch stops `coderabbit-rate-limited`, never a pass, with `waitingSince`,
+  `limitedSince` (null on a head never limited itself) and `waitHours`, that
+  turn in `coderabbitAsk.nextAt`. A relaunch from its
   state stops the same way; only a larger value, the user's to grant, waits
   on.
 - `greptileTrigger` (boolean, default false): set in the repository's

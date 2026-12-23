@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import io
 import json
@@ -43,22 +44,29 @@ def setUpModule():
 
 class Rig:
     """A fake `gh api`: the PR, the head's statuses and check runs and the PR's comments as GET pages (run), recording each
-    PATCH (attempt)."""
+    PATCH (attempt), which answers PATCHED when given. LATER is the PR's (state, head) on the read just before the PATCH,
+    FRESH the box comment as it reads then."""
 
-    def __init__(self, statuses=(SKIP,), comments=None, head=HEAD, readback=None, checks=()):
+    def __init__(self, statuses=(SKIP,), comments=None, head=HEAD, readback=None, checks=(), pr=7, later=None, fresh=None, patched=None):
         self.head, self.statuses, self.checks, self.patches, self.readback = head, list(statuses), list(checks), [], readback
         self.comments = comments if comments is not None else [{'id': 5, 'user': {'login': BOT}, 'body': f'summary\n{BOX}\nend'}]
+        self.pr, self.later, self.fresh, self.patched, self.pulls, self.gets = pr, later, fresh, patched, 0, 0
 
     def attempt(self, *argv, input=None):
         assert argv[2:4] == ('-X', 'PATCH') and argv[-2:] == ('--input', '-'), argv
         body = json.loads(input)['body']
         self.patches.append(body)
-        return 0, json.dumps({'body': self.readback if self.readback is not None else body}), ''
+        return self.patched or (0, json.dumps({'body': self.readback if self.readback is not None else body}), '')
 
     def run(self, *argv, ok=(0,)):
         path = argv[-1]
-        if path.endswith('/pulls/7'):
-            return 0, json.dumps({'head': {'sha': self.head}})
+        if path.endswith(f'/pulls/{self.pr}'):
+            self.pulls += 1
+            state, head = self.later if self.later and self.pulls > 1 else ('open', self.head)
+            return 0, json.dumps({'state': state, 'head': {'sha': head}})
+        if '/issues/comments/' in path:
+            self.gets += 1
+            return 0, json.dumps(self.fresh or next(c for c in self.comments if str(c['id']) == path.rsplit('/', 1)[1]))
         if '/statuses?' in path:
             return 0, json.dumps([self.statuses])
         if '/check-runs?' in path:
@@ -68,12 +76,25 @@ class Rig:
         raise trigger.Unusable(f'unexpected {path}')
 
 
+def ran(rig, argv, turns=None, clock=None):
+    """(exit status, the line) of the script with ARGV against RIG, by the turn record under TURNS, else a new empty one, at
+    CLOCK when given."""
+    out = io.StringIO()
+    with tempfile.TemporaryDirectory() as fresh, mock.patch.dict(os.environ, {'XDG_STATE_HOME': turns or fresh}), \
+            mock.patch.object(trigger, 'clock', (lambda: harvest.stamp(clock)) if clock else trigger.clock), \
+            mock.patch.object(trigger, 'attempt', rig.attempt), mock.patch.object(harvest, 'run', rig.run), \
+            mock.patch.object(trigger, 'observe', getattr(rig, 'observe', trigger.observe)), redirect_stdout(out):
+        code = trigger.report(trigger.collect, list(argv), seal=True)
+    return code, json.loads(out.getvalue())
+
+
+def ticked(rig, argv=None, turns=None, clock=None):
+    """(exit status, the line) of a tick on RIG's PR."""
+    return ran(rig, argv or ('--pr', str(rig.pr), '--head', HEAD, '--repo', 'o/r'), turns, clock)
+
+
 class Trigger(unittest.TestCase):
-    def run_with(self, rig, argv=('--pr', '7', '--head', HEAD, '--repo', 'o/r')):
-        out = io.StringIO()
-        with mock.patch.object(trigger, 'attempt', rig.attempt), mock.patch.object(harvest, 'run', rig.run), redirect_stdout(out):
-            code = trigger.report(trigger.collect, list(argv), seal=True)
-        return code, json.loads(out.getvalue())
+    run_with = staticmethod(ticked)
 
     def test_an_unticked_box_on_a_skipped_head_is_ticked_and_read_back(self):
         rig = Rig()
@@ -157,6 +178,8 @@ class Trigger(unittest.TestCase):
 
 LIMITED = {'bot': 'coderabbit', 'state': 'settled', 'kind': 'limited', 'sha': HEAD, 'reason': 'Review rate limited',
            'evidence': ["status success 'Review rate limited' at 2026-10-13T10:04:18Z", 'comment 5'], 'retryAt': '2026-10-13T10:55:19Z'}
+SKIPPED = dict(LIMITED, kind='skipped', reason=SKIP['description'], retryAt=None)
+TICKED = BOX.replace('[ ]', '[x]', 1)
 NOW = '2026-10-13T11:00:00Z'
 
 
@@ -199,13 +222,7 @@ class RequestRig:
 
 def requested(rig, *extra):
     """(exit status, the line) of --request on RIG's PR."""
-    out = io.StringIO()
-    with tempfile.TemporaryDirectory() as fresh, mock.patch.dict(os.environ, {'XDG_STATE_HOME': rig.turns or fresh}), \
-            mock.patch.object(trigger, 'clock', lambda: harvest.stamp(rig.sent or rig.observed)), \
-            mock.patch.object(trigger, 'attempt', rig.attempt), mock.patch.object(harvest, 'run', rig.run), \
-            mock.patch.object(trigger, 'observe', rig.observe), redirect_stdout(out):
-        code = trigger.report(trigger.collect, ['--pr', str(rig.pr), '--head', HEAD, '--repo', 'o/r', '--request', *extra], seal=True)
-    return code, json.loads(out.getvalue())
+    return ran(rig, ['--pr', str(rig.pr), '--head', HEAD, '--repo', 'o/r', '--request', *extra], rig.turns, rig.sent or rig.observed)
 
 
 class Request(unittest.TestCase):
@@ -459,8 +476,18 @@ class Turns(unittest.TestCase):
         self.assertEqual(code, 0, out)
         return out, rig
 
+    def tick(self, clock, pr=7, **rig):
+        """(the line, the rig) of PR's tick at CLOCK on 2026-10-13."""
+        rig = Rig(pr=pr, **rig)
+        code, out = ticked(rig, turns=self.turns, clock=f'2026-10-13T{clock}Z')
+        self.assertEqual(code, 0, out)
+        return out, rig
+
     def asked(self):
         return json.loads(self.record.read_text())['asked']
+
+    def entry(self, pr=7):
+        return json.loads(self.record.read_text())['entries'][f'o/r#{pr}']
 
     def test_a_call_before_the_reset_registers_the_wait_and_reads_no_comment(self):
         out, rig = self.at('10:10:00')
@@ -630,12 +657,166 @@ class Turns(unittest.TestCase):
         self.assertIsNone(trigger.facts.DEADLINE, 'cleared once the lock is released')
         self.assertLess(trigger.LOCK_WAIT + trigger.BUDGET, trigger.turn.GRACE.total_seconds())
 
-    def test_a_skip_or_a_failed_review_takes_no_turn(self):
-        skip = dict(LIMITED, kind='skipped', reason=SKIP['description'], retryAt=None)
-        out, rig = self.at('10:56:30', cr=skip)
-        self.assertEqual((out['outcome'], len(rig.posts)), ('requested', 1))
+    def test_an_ask_of_a_head_that_is_not_limited_goes_at_once_and_spends_the_window(self):
+        out, rig = self.tick('10:00:00')
+        self.assertEqual((out['outcome'], out['commentId'], len(rig.patches), rig.gets), ('ticked', 5, 1, 1))
+        self.assertNotIn('again', out, 'a head that is not limited is free to ask again')
+        self.assertEqual(self.asked(), {'at': '2026-10-13T10:00:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': 5})
+        self.assertEqual(self.entry(), {'head': HEAD, 'joined': '2026-10-13T10:00:00Z', 'seen': '2026-10-13T10:00:00Z', 'limited': False,
+                                        'due': '2026-10-13T11:01:00Z', 'again': '2026-10-13T11:01:00Z'})
+        # No limit is in evidence: the account reviews several PRs an hour, so neither ask waits for the other's window.
+        self.assertEqual(self.tick('10:05:00', pr=8)[0]['outcome'], 'ticked')
+        out, rig = self.at('10:06:00', pr=9, cr=SKIPPED)
+        self.assertEqual((out['outcome'], out['commentId'], len(rig.posts)), ('requested', 99, 1))
         self.assertNotIn('again', out)
-        self.assertFalse(self.record.exists())
+        self.assertEqual(self.asked(), {'at': '2026-10-13T10:06:00Z', 'key': 'o/r#9', 'head': HEAD, 'commentId': 99})
+
+    def test_a_tick_behind_a_head_waiting_out_a_limit_takes_its_turn(self):
+        self.at('10:10:00', pr=7)
+        waits, rig = self.tick('10:20:00', pr=8)
+        self.assertEqual((waits['outcome'], waits['again'], rig.patches, rig.gets), ('notDue', '2026-10-13T11:01:19Z', [], 0))
+        self.assertEqual(waits['detail'], "this host's launches ask in turn, this one after 2026-10-13T11:01:19Z")
+        self.assertNotIn('commentId', waits)
+        self.assertEqual(self.entry(8)['joined'], '2026-10-13T10:20:00Z')
+        first, _ = self.at('10:56:30', pr=7)
+        self.assertEqual(first['outcome'], 'requested')
+        waits, rig = self.tick('11:01:19', pr=8)
+        self.assertEqual((waits['outcome'], waits['again'], rig.patches), ('notDue', '2026-10-13T12:02:30Z', []), "PR 7's window")
+        out, rig = self.tick('12:02:30', pr=8)
+        self.assertEqual((out['outcome'], len(rig.patches)), ('ticked', 1))
+        self.assertEqual(self.asked(), {'at': '2026-10-13T12:02:30Z', 'key': 'o/r#8', 'head': HEAD, 'commentId': 5})
+        self.assertEqual(self.entry(8)['joined'], '2026-10-13T10:20:00Z')
+
+    def test_a_once_per_head_request_behind_a_head_waiting_out_a_limit_takes_its_turn(self):
+        failed = dict(LIMITED, kind='failed', reason='Review failed', retryAt=None)
+        self.at('10:10:00', pr=7)
+        waits, rig = self.at('10:20:00', pr=8, cr=failed)
+        self.assertEqual((waits['outcome'], waits['again'], waits['retryAt'], rig.posts, rig.lists), ('notDue', '2026-10-13T11:01:19Z', None, [], 0))
+        # PR 7 stays silent: a grace past its time the request is posted, and PR 7 finds the window spent.
+        out, rig = self.at('11:01:19', pr=8, cr=failed)
+        self.assertEqual((out['outcome'], len(rig.posts)), ('requested', 1))
+        self.assertEqual(self.at('11:02:00', pr=7)[0]['again'], '2026-10-13T12:02:19Z')
+
+    def test_a_head_limited_after_its_tick_keeps_the_place_it_ticked_from(self):
+        self.tick('10:00:00', pr=7)
+        self.assertEqual(self.at('10:30:00', pr=8)[0]['again'], '2026-10-13T11:06:00Z', 'behind PR 7, which may yet be refused')
+        # Past the review cap PR 7 reads limited: its entry is still there, and it asks first.
+        out, _ = self.at('10:40:00', pr=7)
+        self.assertEqual((out['outcome'], out['again']), ('notDue', '2026-10-13T11:01:00Z'))
+        self.assertEqual({k: v for k, v in self.entry(7).items() if k in ('joined', 'limited')}, {'joined': '2026-10-13T10:00:00Z'})
+
+    def test_a_tick_found_standing_by_its_fallback_request_keeps_the_place_it_ticked_from(self):
+        ticked_box = {'id': 5, 'user': {'login': BOT}, 'body': TICKED, 'updated_at': '2026-10-13T10:00:02Z'}
+        self.assertEqual(self.tick('10:00:00', patched=(124, '', ''))[0]['outcome'], 'failed', 'timed out: it may have landed')
+        out, rig = self.at('10:01:00', cr=SKIPPED, comments=[ticked_box])
+        self.assertEqual((out['outcome'], out['commentId'], rig.posts), ('already', 5, []))
+        self.assertEqual(self.asked(), {'at': '2026-10-13T10:00:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': None}, 'not redated')
+        self.at('10:10:00', pr=8)
+        # Past the review cap PR 7 reads limited: still ahead of PR 8, which joined after its tick.
+        self.assertEqual(self.at('10:40:00', pr=7)[0]['again'], '2026-10-13T11:06:00Z')
+        self.assertEqual(self.entry()['joined'], '2026-10-13T10:00:00Z')
+        self.assertEqual(self.at('10:41:00', pr=8)[0]['again'], '2026-10-13T11:11:00Z')
+
+    def test_a_standing_ask_of_a_head_that_is_not_limited_spends_the_window_too(self):
+        typed = {'id': 50, 'body': trigger.REQUEST, 'created_at': '2026-10-13T10:57:00Z'}
+        out, rig = self.at('10:58:00', cr=SKIPPED, comments=[typed])
+        self.assertEqual((out['outcome'], out['commentId'], rig.posts), ('already', 50, []))
+        self.assertEqual(self.asked(), {'at': '2026-10-13T10:57:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': 50})
+        self.assertEqual(self.at('10:59:00', pr=8)[0]['again'], '2026-10-13T12:03:00Z', 'an hour, the margin and a grace behind PR 7')
+
+    def test_a_tick_that_never_started_spends_no_window_and_one_that_may_have_landed_keeps_its_claim(self):
+        self.at('10:10:00', pr=8)
+        out, rig = self.tick('11:10:00', patched=trigger.NOT_STARTED)
+        self.assertEqual((out['outcome'], len(rig.patches)), ('failed', 1))
+        self.assertIsNone(self.asked())
+        self.assertEqual(self.entry()['again'], '2026-10-13T11:10:00Z', 'its wait stays registered, due as it was')
+        for what, rig in (('patch failed', {'patched': (1, '', 'boom')}), ('timed out', {'patched': (124, '', '')}), ('read back unticked', {'readback': BOX})):
+            with self.subTest(what):
+                self.assertEqual(self.tick('11:10:00', **rig)[0]['outcome'], 'failed')
+                self.assertEqual(self.asked(), {'at': '2026-10-13T11:10:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': None})
+                self.record.write_text(json.dumps({**json.loads(self.record.read_text()), 'asked': None}))
+
+    def test_a_write_whose_process_never_started_gives_its_claim_back_and_an_unclear_error_keeps_it(self):
+        def refused(e):
+            def attempt(*argv, input=None):
+                raise e
+            return attempt
+        never = {'EMFILE': OSError(errno.EMFILE, 'Too many open files'), 'ENFILE': OSError(errno.ENFILE, 'Too many open files in system'),
+                 'EAGAIN': OSError(errno.EAGAIN, 'Resource temporarily unavailable'), 'ETXTBSY': OSError(errno.ETXTBSY, 'Text file busy'),
+                 'no gh': trigger.Unusable('gh is not installed')}
+        unclear = {'ENOMEM': OSError(errno.ENOMEM, 'Cannot allocate memory'), 'EIO': OSError(errno.EIO, 'Input/output error'),
+                   'EACCES': OSError(errno.EACCES, 'Permission denied')}
+        for what, e in {**never, **unclear}.items():
+            for ask in ('tick', 'request'):
+                with self.subTest(what, ask=ask):
+                    self.record.unlink(missing_ok=True)
+                    self.at('10:56:30', pr=8)
+                    before = self.asked()
+                    if ask == 'tick':
+                        rig = Rig()
+                        rig.attempt = refused(e)
+                        code, out = ticked(rig, turns=self.turns, clock='2026-10-13T12:20:00Z')
+                    else:
+                        rig = RequestRig(observed='2026-10-13T12:20:00Z', turns=self.turns)
+                        rig.attempt = refused(e)
+                        code, out = requested(rig)
+                        self.assertEqual(out['phase'], 'read' if what in never else 'post')
+                    self.assertEqual((code, out['outcome']), (0, 'failed'))
+                    self.assertIn(str(e), out['detail'])
+                    claim = {'at': '2026-10-13T12:20:00Z', 'key': 'o/r#7', 'head': HEAD, 'commentId': None}
+                    self.assertEqual(self.asked(), before if what in never else claim)
+
+    def test_the_box_is_read_again_under_the_lock_and_nothing_is_claimed_unless_it_is_still_to_tick(self):
+        box = {'id': 5, 'user': {'login': BOT}, 'body': f'summary\n{BOX}\nend'}
+        cases = {'ticked meanwhile': (Rig(fresh=dict(box, body=TICKED)), 'already'),
+                 'no box left': (Rig(fresh=dict(box, body='Review in progress')), 'failed'),
+                 'pushed meanwhile': (Rig(later=('open', 'b' * 40)), 'notSkipped'),
+                 'closed meanwhile': (Rig(later=('closed', HEAD)), 'notSkipped')}
+        for what, (rig, outcome) in cases.items():
+            with self.subTest(what):
+                code, out = ticked(rig, turns=self.turns, clock='2026-10-13T10:00:00Z')
+                self.assertEqual((code, out['outcome'], rig.patches), (0, outcome, []))
+                self.assertIsNone(self.asked())
+        edited = Rig(fresh=dict(box, body=f'edited since\n{BOX}'))
+        self.assertEqual(ticked(edited, turns=self.turns, clock='2026-10-13T10:00:00Z')[1]['outcome'], 'ticked')
+        self.assertEqual(edited.patches, [f'edited since\n{BOX.replace("[ ]", "[x]", 1)}'], 'the body as it read under the lock')
+
+    def test_a_head_with_nothing_to_tick_leaves_the_record_alone(self):
+        for what, rig in (('not skipped', Rig(head='b' * 40)), ('already ticked', Rig(comments=[{'id': 5, 'user': {'login': BOT}, 'body': TICKED}])),
+                          ('no box', Rig(comments=[]))):
+            with self.subTest(what):
+                ticked(rig, turns=self.turns, clock='2026-10-13T10:00:00Z')
+                self.assertEqual((rig.patches, rig.gets, self.record.exists()), ([], 0, False))
+
+    def test_a_record_that_does_not_read_or_stays_held_blocks_a_tick(self):
+        self.record.parent.mkdir(parents=True)
+        self.record.write_text('null')
+        out, rig = self.tick('10:00:00')
+        self.assertEqual((out['outcome'], rig.patches, rig.gets), ('failed', [], 0))
+        self.assertIn('does not read as a CodeRabbit turn record', out['detail'])
+        self.record.unlink()
+        with trigger.locked(self.record), mock.patch.object(trigger, 'LOCK_WAIT', 0):
+            out, rig = self.tick('10:00:00')
+        self.assertEqual((out['outcome'], rig.patches), ('failed', []))
+        self.assertIn('stayed held by another process', out['detail'])
+
+    def test_a_tick_whose_record_is_not_written_fails_by_whether_the_box_was_ticked(self):
+        full = OSError(28, 'No space left on device')
+        with mock.patch.object(trigger, 'write_record', side_effect=full):
+            out, rig = self.tick('10:00:00')
+        self.assertEqual((out['outcome'], rig.patches), ('failed', []))
+        real, writes = trigger.write_record, []
+
+        def third_fails(path, record):
+            writes.append(record['asked'])
+            if len(writes) == 3:
+                raise full
+            real(path, record)
+        with mock.patch.object(trigger, 'write_record', third_fails):
+            out, rig = self.tick('10:00:00')
+        self.assertEqual((out['outcome'], len(rig.patches)), ('failed', 1))
+        self.assertIn('comment 5 is ticked, the turn record not written', out['detail'])
+        self.assertIsNone(self.asked()['commentId'], 'the claim made before the PATCH stands')
 
 
 class LimitDatedByItsEditHistory(unittest.TestCase):
