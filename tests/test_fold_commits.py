@@ -567,8 +567,6 @@ class FoldTest(unittest.TestCase):
         parent = tmpdir(self)
         own, blocked = parent / 'hooks', f'{parent.as_posix()}/blocker/../hooks'
         own.mkdir()
-        (own / 'pre-commit').write_text('#!/bin/sh\nexit 1\n')
-        (own / 'pre-commit').chmod(0o755)
         (parent / 'blocker').write_text('')
         if os.path.isdir(blocked):
             self.skipTest('.. is collapsed as text here (Windows): the path reaches the folder')
@@ -595,13 +593,13 @@ class FoldTest(unittest.TestCase):
             self.git('config', 'core.hooksPath', other.as_posix())
             self.git('config', 'includeIf.onbranch:task.path', str(include))
             self.refused(self.apply(*groups), 'group 1: the temporary worktree would run the hooks in')
-            self.assertEqual(log.read_text() if log.exists() else '', '')
+            self.assertFalse(log.exists())
         with self.subTest("picking after an earlier group's hook switched the folder"):
             self.git('config', '--unset', 'includeIf.onbranch:task.path')
             self.git('config', 'core.hooksPath', own.as_posix())
             log.unlink(missing_ok=True)
             self.refused(self.apply(*groups), 'group 2: the temporary worktree would run the hooks in', 'other')
-            self.assertEqual(log.read_text() if log.exists() else '', '')
+            self.assertFalse(log.exists())
 
     def test_a_group_that_repoints_the_hooks_alias_refuses(self):
         self.tracked_hooks(body='exit 0')

@@ -433,7 +433,7 @@ def fold(path):
     except OSError as e:
         raise Refused(f'cannot make a temporary directory: {e}') from None
     tree, made, new = os.path.join(tmp, 'fold'), [], found['onto']
-    # For what runs before the folder the tree would use is compared; tmp holds no hook.
+    # worktree add and the picks run before the tree's hooks folder is checked; tmp holds no hook.
     no_hooks = ('-c', f'core.hooksPath={tmp}')
     try:
         # Locked till forget: another session's prune could drop the entry while a hook runs in it.
