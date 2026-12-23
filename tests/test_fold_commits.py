@@ -470,11 +470,11 @@ class FoldTest(unittest.TestCase):
                          'not moved back: ')
             self.assertEqual({**self.state(), 'head': before['head']}, before, 'only the branch moved')
 
-    def tracked_hooks(self, folder='.hooks', log=None, event='pre-commit'):
+    def tracked_hooks(self, folder='.hooks', log=None, event='pre-commit', body=None):
         """A tracked hooks folder whose event hook sources a helper beside it, pushed with base: it is in every tree.
-        With log, the helper records where each hook ran; without, the hook rejects every commit. core.hooksPath is
-        left unset for the commits a test makes next."""
-        body = f'echo "$PWD" >> "{log}"' if log else 'echo "the hook ran" >&2; exit 1'
+        With log, the helper records where each hook ran; with body, it runs that; without either, the hook rejects
+        every commit. core.hooksPath is left unset for the commits a test makes next."""
+        body = body or (f'echo "$PWD" >> "{log}"' if log else 'echo "the hook ran" >&2; exit 1')
         files = {f'{folder}__{event}': '#!/bin/sh\n. "$(dirname "$0")/lib.sh"\n', f'{folder}__lib.sh': f'{body}\n'}
         for name, text in files.items():
             path = self.repo / name.replace('__', '/')
@@ -518,6 +518,53 @@ class FoldTest(unittest.TestCase):
         self.refused(self.apply(commits), 'group 1 was not committed', 'the absolute hook ran')
         self.assertLessEqual(before_the_commit, set(log.read_text().splitlines()))
         self.assertEqual(self.head(), old)
+
+    def test_a_hooks_own_git_runs_elsewhere_do_not_inherit_the_hooks_path(self):
+        # A hook whose tests commit in a scratch repository (tinyusb's change-impact suite) must not run itself there.
+        log = tmpdir(self) / 'nested.log'
+        scratch = tmpdir(self) / 'scratch'
+        # keeps GIT_CONFIG_PARAMETERS, which ELSEWHERE would drop with the location variables
+        probe = ('unset $(git rev-parse --local-env-vars | grep -v "^GIT_CONFIG"); '
+                 f'git init -q "{scratch}" && '
+                 f'echo "$(git -C "{scratch}" config --get core.hooksPath)" >> "{log}"')
+        self.tracked_hooks(body=probe)
+        elsewhere = tmpdir(self) / 'hooks'
+        elsewhere.mkdir()
+        (elsewhere / 'pre-commit').write_text(f'#!/bin/sh\n{probe}\n')
+        (elsewhere / 'pre-commit').chmod(0o755)
+        self.hook(probe)
+        reader, parser, fix_reader, fix_parser = self.series()
+        old = self.head()
+        for path in (None, str(elsewhere), '.hooks'):
+            with self.subTest(path):
+                self.git('reset', '-q', '--hard', old)
+                if path:
+                    self.git('config', 'core.hooksPath', path)
+                log.unlink(missing_ok=True)
+                code, out = self.apply([reader, fix_reader], [parser, fix_parser])
+                self.assertEqual((code, out['outcome']), (0, 'folded'), out)
+                self.assertEqual(log.read_text().splitlines(), ['', ''], 'each group ran the hook, none leaked')
+
+    def test_a_per_worktree_hooks_path_is_still_the_one_run(self):
+        # git worktree add copies the checkout's config.worktree, so the rebuilt worktree picks the same folder
+        commits = self.series()
+        elsewhere = tmpdir(self) / 'hooks'
+        elsewhere.mkdir()
+        (elsewhere / 'pre-commit').write_text('#!/bin/sh\necho "the per-worktree hook ran" >&2; exit 1\n')
+        (elsewhere / 'pre-commit').chmod(0o755)
+        self.git('config', 'extensions.worktreeConfig', 'true')
+        self.git('config', '--worktree', 'core.hooksPath', str(elsewhere))
+        self.refused(self.apply(commits), 'group 1 was not committed', 'the per-worktree hook ran')
+
+    def test_a_hooks_path_the_temporary_worktree_would_not_pick_refuses(self):
+        commits = self.series()
+        elsewhere = tmpdir(self) / 'hooks'
+        elsewhere.mkdir()
+        include = tmpdir(self) / 'hooks.inc'
+        include.write_text(f'[core]\n\thooksPath = {elsewhere.as_posix()}\n', encoding='utf-8')
+        # matches the checkout's branch, not the detached temporary worktree
+        self.git('config', 'includeIf.onbranch:task.path', str(include))
+        self.refused(self.apply(commits), 'the temporary worktree would run the hooks in')
 
     def test_a_linked_checkout_runs_the_shared_hooks(self):
         lane = tmpdir(self) / 'lane'

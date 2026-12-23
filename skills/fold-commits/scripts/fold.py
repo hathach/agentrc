@@ -36,7 +36,8 @@ session (lib/attribution.py's attribution_in, the check pr-babysit's commits.py 
 beside this skill), a core.hooksPath that is empty, holds `..`, or is relative and not a folder HEAD tracks with nothing
 untracked or ignored under it, with no link or special file on its way or under it, and the same names, bytes and
 executability in every group's rebuilt tree as in the checkout (a layout the script cannot prove is left to the user;
-what a hook reads outside that folder is not compared), a hooks path, the name of a remote or of a ref the fold reads, a
+what a hook reads outside that folder is not compared), a temporary worktree that would run another hooks folder than
+the checkout (a conditional include), a hooks path, the name of a remote or of a ref the fold reads, a
 fetch refspec, or a commit's author or message once git re-encodes it, that is not UTF-8, a given message UTF-8 cannot
 encode (a lone surrogate), and git's location variables set (GIT_DIR, GIT_INDEX_FILE, ...: a hook's environment).
 
@@ -289,6 +290,11 @@ def checked(message, n):
     return message
 
 
+def hooks_folder(cwd=None):
+    """The hooks folder a commit at cwd runs, absolute."""
+    return git('rev-parse', '--path-format=absolute', '--git-path', 'hooks', cwd=cwd, strict=True).removesuffix('\n')
+
+
 def hooks_rule():
     """The core.hooksPath every rebuilt commit runs, the relative folder each group's tree must hold as the
     checkout does and what the checkout holds there, else None for both: git's own folder when unset, an absolute
@@ -297,8 +303,7 @@ def hooks_rule():
     found = tried('config', '--null', '--path', '--get', 'core.hooksPath', strict=True)
     if found.returncode == 1:
         # Absolute: .git/hooks names nothing in a worktree, whose .git is a file, nor a per-worktree config's choice.
-        own = git('rev-parse', '--path-format=absolute', '--git-path', 'hooks', strict=True)
-        return own.removesuffix('\n'), None, None
+        return hooks_folder(), None, None
     if found.returncode:
         raise Refused(f'cannot read core.hooksPath: {said(found)}')
     path = found.stdout.split('\0', 1)[0]
@@ -359,6 +364,10 @@ def materialized(top, rel):
                 raise Refused(f'core.hooksPath {rel} holds {name}, a link or special file')
     walk(here, '')
     return found
+
+
+def same_folder(a, b):
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
 def linked(path):
@@ -424,6 +433,10 @@ def fold(path):
     try:
         # Locked till forget: another session's prune could drop the entry while a hook runs in it.
         git(*no_hooks, 'worktree', 'add', '--lock', '--detach', '--quiet', tree, found['onto'])
+        # Not pinned with -c: git hands it to every process a hook starts (GIT_CONFIG_PARAMETERS), so a hook's own git
+        # runs in another repository would run these hooks too.
+        if not same_folder(there := hooks_folder(tree), os.path.join(tree, rel) if rel else hooks):
+            raise Refused(f'the temporary worktree would run the hooks in {there}, not {hooks}')
         for n, (g, message) in enumerate(zip(groups, messages), 1):
             for sha in g['commits']:
                 picked = tried(*no_hooks, 'cherry-pick', '--no-commit', sha, cwd=tree)
@@ -441,7 +454,7 @@ def fold(path):
             # verbatim: a commit.cleanup of strip would drop a kept message's # lines
             cleanup = () if 'message' in g else ('--cleanup=verbatim',)
             # commitEncoding: the message file and the author are UTF-8, whatever the config would label them
-            committed = tried('-c', f'core.hooksPath={hooks}', '-c', 'i18n.commitEncoding=UTF-8', 'commit', '--quiet',
+            committed = tried('-c', 'i18n.commitEncoding=UTF-8', 'commit', '--quiet',
                               *cleanup, '-F', os.path.join(tmp, 'message'), f"--author={first['author']}",
                               f"--date={first['date']}", cwd=tree)
             if committed.returncode:
