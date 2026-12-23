@@ -34,7 +34,6 @@ spec.loader.exec_module(record)
 FAKE_XVFB = '''
 import os, sys, time
 fd = int(sys.argv[sys.argv.index('-displayfd') + 1])
-open(os.environ['FAKE_STATE'] + '.xvfb', 'w').write(str(os.getpid()))
 if not os.environ.get('FAKE_XVFB_SILENT'):
     os.write(fd, b'77\\n')
 while True:
@@ -55,7 +54,6 @@ def host(path):
         if path.startswith(seen + '/'):
             return src + path[len(seen):]
     raise SystemExit(f'{path} is not in the private /tmp')
-open(state + '.pid', 'w').write(str(os.getpid()))
 json.dump(args, open(state + '.args', 'w'))
 def windows(w=None):
     if w is None:
@@ -130,7 +128,9 @@ steps = [shlex.split(s) for s in script.split('; ')]
 stage = next(s[2] for s in steps if s[:2] == ['mount', '--move'])
 binds = {'/tmp' + s[3][len(stage):]: s[2] for s in steps if s[:2] == ['mount', '--bind'] and s[3].startswith(stage)}
 os.environ['FAKE_NS'] = json.dumps(binds)
-open(os.environ['FAKE_STATE'] + '.ns', 'w').write(os.environ['FAKE_NS'])
+with open(os.environ['FAKE_STATE'] + '.ns.new', 'w') as f:    # replaced whole: fd_links reads it meanwhile
+    f.write(os.environ['FAKE_NS'])
+os.replace(f.name, os.environ['FAKE_STATE'] + '.ns')
 os.execvp(a[i + 3], a[i + 3:])
 '''
 
@@ -182,8 +182,14 @@ class Recorder(unittest.TestCase):
                         link = seen + link[len(src):]
                 out.add(link)
             return out
+        self.started = []
+        real_popen = record.subprocess.Popen
+
+        def popen(*args, **kwargs):
+            self.started.append(real_popen(*args, **kwargs))
+            return self.started[-1]
         for target, name, value in ((record.tempfile, 'tempdir', str(self.tmp)), (record, 'USB_SYSFS', self.sysfs),
-                                    (record, 'fd_links', fd_links)):
+                                    (record, 'fd_links', fd_links), (record.subprocess, 'Popen', popen)):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -207,10 +213,7 @@ class Recorder(unittest.TestCase):
         return Path(str(self.state) + '.log').read_text().split('\n')[:-1]
 
     def assert_nothing_left(self):
-        for suffix in ('.pid', '.xvfb'):
-            path = Path(str(self.state) + suffix)
-            if path.exists():
-                self.assertFalse(pid_alive(int(path.read_text())), suffix)
+        self.assertEqual([p.args for p in self.started if p.poll() is None], [])
         self.assertEqual(os.listdir(self.tmp), [])    # the temporary HOME is gone
 
     def loads(self):
