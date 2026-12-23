@@ -562,6 +562,23 @@ class FoldTest(unittest.TestCase):
         self.git('config', 'includeIf.onbranch:task.path', str(include))
         self.refused(self.apply(commits), 'the temporary worktree would run the hooks in')
 
+    def test_a_hooks_path_the_temporary_worktree_cannot_reach_refuses(self):
+        commits = self.series()
+        parent = tmpdir(self)
+        own, blocked = parent / 'hooks', f'{parent.as_posix()}/blocker/../hooks'
+        own.mkdir()
+        (own / 'pre-commit').write_text('#!/bin/sh\nexit 1\n')
+        (own / 'pre-commit').chmod(0o755)
+        (parent / 'blocker').write_text('')
+        if os.path.isdir(blocked):
+            self.skipTest('.. is collapsed as text here (Windows): the path reaches the folder')
+        include = tmpdir(self) / 'hooks.inc'
+        include.write_text(f'[core]\n\thooksPath = {own.as_posix()}\n', encoding='utf-8')
+        # the checkout's branch reads own, the detached temporary worktree a path to it through a file
+        self.git('config', 'core.hooksPath', blocked)
+        self.git('config', 'includeIf.onbranch:task.path', str(include))
+        self.refused(self.apply(commits), f'the temporary worktree would run the hooks in {blocked}')
+
     def test_no_hook_of_another_folder_runs_before_the_refusal(self):
         reader, parser, fix_reader, fix_parser = self.series()
         groups = [reader, fix_reader], [parser, fix_parser]

@@ -291,9 +291,10 @@ def checked(message, n):
     return message
 
 
-def hooks_folder(cwd=None):
-    """The hooks folder a commit at cwd runs, absolute."""
-    return git('rev-parse', '--path-format=absolute', '--git-path', 'hooks', cwd=cwd, strict=True).removesuffix('\n')
+def hooks_folder(tree):
+    """The hooks folder a commit at the top of tree runs, spelled as git opens it: --path-format=absolute would drop
+    the `..` of file/../hooks, which reaches nothing."""
+    return os.path.join(tree, git('rev-parse', '--git-path', 'hooks', cwd=tree, strict=True).removesuffix('\n'))
 
 
 def hooks_rule():
@@ -304,7 +305,8 @@ def hooks_rule():
     found = tried('config', '--null', '--path', '--get', 'core.hooksPath', strict=True)
     if found.returncode == 1:
         # Absolute: .git/hooks names nothing in a worktree, whose .git is a file, nor a per-worktree config's choice.
-        return hooks_folder(), None, None
+        own = git('rev-parse', '--path-format=absolute', '--git-path', 'hooks', strict=True).removesuffix('\n')
+        return own, None, None
     if found.returncode:
         raise Refused(f'cannot read core.hooksPath: {said(found)}')
     path = found.stdout.split('\0', 1)[0]
@@ -368,7 +370,9 @@ def materialized(top, rel):
 
 
 def same_folder(a, b):
-    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    """One folder, reached through both paths or through neither: realpath also resolves a path that reaches nothing."""
+    return (os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+            and os.path.isdir(a) == os.path.isdir(b))
 
 
 def linked(path):
