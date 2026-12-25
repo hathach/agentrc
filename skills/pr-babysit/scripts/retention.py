@@ -12,7 +12,8 @@ which deletes what its own listing calls removable, and nothing runs this by its
 A record is removable only when all of this holds; anything else, a record that does not read included, stays:
 - it is a regular file in the form its writer gives it (a state: named by its digest and content, with a pinned PR);
 - it holds nothing unanswered: in a state an unpublished candidate, comment debt, handoffs, held findings or people's
-  comments waiting; in a ledger an unsettled review, an unpublished answer, a resolve left or an unconfirmed repair note;
+  comments waiting; in a ledger an unsettled review, an unpublished answer, a resolve left, an unconfirmed resolve or
+  an unconfirmed repair note;
 - it and every other record of its PR were last written over DAYS days ago;
 - GitHub says the PR is merged or closed, so a launch on it only stops;
 - no worktree a launch or an unfinished task on it would run in is left: the state's checkoutDir is gone, and no

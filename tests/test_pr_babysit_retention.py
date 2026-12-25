@@ -154,10 +154,25 @@ class RetentionTest(unittest.TestCase):
         self.assertEqual([rows[p] for p in paths], [('stays', why)] * 2)
 
     def test_ledgers_are_listed_only_when_asked_and_one_with_anything_pending_stays(self):
-        self.pulls = {n: ('MERGED', f'topic-{n}') for n in range(1, 9)}
+        self.pulls = {n: ('MERGED', f'topic-{n}') for n in range(1, 12)}
         answer = {'id': 'F1', 'status': 'upheld', 'disputes': [{'answer': {'digest': 'd'}, 'judgedHead': 'a' * 40}]}
-        done = self.ledger(1)
-        kept = {self.ledger(2, status='pending'): 'holds an unsettled review',
+
+        def marks(*made):
+            # (thread, state, why), in the order a publication made them
+            return {'receipts': {'resolved': [{'findingId': f'F{t}', 'commentId': t, 'state': state, 'error': why, 'seq': n}
+                                              for n, (t, state, why) in enumerate(made)]}}
+
+        def note(resolve):
+            return {'findingId': 'F1', 'commentId': 5, 'state': 'published', 'resolve': resolve}
+        settled = marks((1, 'resolved', None), (2, 'deferred', 'moved'), (3, 'held', 'reopened after it was resolved'),
+                        (4, 'observed', None), (5, 'sent', None), (5, 'resolved', None))
+        sent = marks((1, 'sent', None), (1, 'held', 'resolve unconfirmed'))
+        done = self.ledger(1, repairs=[note(s) for s in (None, 'resolved', 'deferred', 'observed')], **settled)
+        kept = {self.ledger(9, **marks((1, 'sent', None))): 'holds an unconfirmed resolve',
+                self.ledger(11, answerPublications=[{'head': 'a' * 40, 'status': 'posted', 'draft': {}, **sent}]):
+                    'holds an unconfirmed resolve',
+                self.ledger(10, repairs=[note('sent')]): 'holds an unconfirmed resolve',
+                self.ledger(2, status='pending'): 'holds an unsettled review',
                 self.ledger(3, findings=[answer]): 'holds an unpublished answer',
                 self.ledger(4, draft={'resolves': [{'findingId': 'F1', 'commentId': 5}]}): 'holds a resolve left to send',
                 self.ledger(5, repairs=[{'findingId': 'F1', 'commentId': 5, 'state': 'sent'}]):

@@ -250,6 +250,9 @@ def owed(led):
         ('an unsettled review', any(p['status'] in UNSETTLED for p in pubs)),
         ('an unpublished answer', any(open_disputes(r['findings']) for r in led['reviews'])),
         ('a resolve left to send', any(p['status'] in REACHED and resolves_left(p) for p in pubs)),
+        # sent alone, or a later mark held for it: no run settles a deferred, observed or otherwise held one any further
+        ('an unconfirmed resolve', any(mark_hold(m, None) == 'resolve unconfirmed' for m in resolve_marks(led).values())
+         or any(x.get('resolve') == 'sent' for r in led['reviews'] for x in r.get('repairs', []))),
         ('an unconfirmed repair note', any(x['state'] != 'published' for r in led['reviews'] for x in r.get('repairs', [])))) if held]
 
 
