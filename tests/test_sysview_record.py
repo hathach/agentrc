@@ -6,6 +6,7 @@ import contextlib
 import gzip
 import importlib.util
 import io
+import itertools
 import json
 import os
 import shutil
@@ -182,6 +183,8 @@ class Recorder(unittest.TestCase):
                         link = seen + link[len(src):]
                 out.add(link)
             return out
+        # an xdist worker or a background shell may leave SIGINT ignored; the script runs under Python's default
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
         self.started = []
         real_popen = record.subprocess.Popen
 
@@ -206,7 +209,10 @@ class Recorder(unittest.TestCase):
     def run_main(self, *argv, **env):
         out = io.StringIO()
         with mock.patch.dict(os.environ, {**self.env, **env}), contextlib.redirect_stdout(out):
-            rc = record.main(['--out', str(self.out), *argv])
+            try:
+                rc = record.main(['--out', str(self.out), *argv])
+            except KeyboardInterrupt:
+                self.fail('main() let the KeyboardInterrupt out')    # it would end the whole pytest session
         return rc, json.loads((self.out / 'record.json').read_text())
 
     def commands(self):
@@ -215,6 +221,14 @@ class Recorder(unittest.TestCase):
     def assert_nothing_left(self):
         self.assertEqual([p.args for p in self.started if p.poll() is None], [])
         self.assertEqual(os.listdir(self.tmp), [])    # the temporary HOME is gone
+
+    def reap(self, pid):
+        """Kill the group of a child of ours that a failed test left unreaped."""
+        with contextlib.suppress(ChildProcessError):
+            if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
 
     def loads(self):
         return [c for c in self.commands() if c.startswith('-load ')]
@@ -496,31 +510,74 @@ class Recorder(unittest.TestCase):
         self.assertRegex(r['cleanupError'], r'still running after SIGKILL: SystemView \(group \d+\), Xvfb')
         self.assert_nothing_left()
 
-    def signal_before(self, target, sent):
-        """record.`target` (stop_group, or group_gone) patched to SIGTERM this process at its first call for each
+    def signal_before(self, target, sent, sig=signal.SIGTERM):
+        """record.`target` (stop_group, or group_gone) patched to send this process sig at its first call for each
         group, before the real one runs, appending that group's process to sent."""
         real = getattr(record, target)
 
         def signalled(proc, *a):
             if proc not in sent:
                 sent.append(proc)
-                os.kill(os.getpid(), signal.SIGTERM)
+                signal.raise_signal(sig)
             return real(proc, *a)
         return mock.patch.object(record, target, signalled)
 
+    STOPS = ((signal.SIGTERM, 'stopped by signal 15'), (signal.SIGINT, 'KeyboardInterrupt'))
+
+    def unhurried(self):
+        """Bounds a loaded host cannot hit: a timeout in the run's body would add an 'error' of its own."""
+        return mock.patch.multiple(record, DISPLAY_S=60, STARTUP_S=60, SETTLE_S=60, LOAD_S=60, EXPORT_S=60)
+
     def test_a_stop_signal_during_cleanup_is_delivered_once_every_group_is_stopped(self):
-        before = signal.getsignal(signal.SIGTERM)
-        for target in ('stop_group', 'group_gone'):
-            with self.subTest(target):
+        for target, (sig, error) in itertools.product(('stop_group', 'group_gone'), self.STOPS):
+            with self.subTest(target, sig=sig):
+                before = signal.getsignal(sig)
                 sent = []
-                # a body timeout would add an 'error'; bounds a loaded host cannot hit keep the run's body clean
-                with self.signal_before(target, sent), mock.patch.multiple(
-                        record, DISPLAY_S=60, STARTUP_S=60, SETTLE_S=60, LOAD_S=60, EXPORT_S=60):
+                with self.signal_before(target, sent, sig), self.unhurried():
                     rc, r = self.run_main('--gui', '--from-raw', str(self.raw))
                 self.assertTrue(sent)
-                self.assertEqual((rc, 'error' in r, r.get('cleanupError')), (3, False, 'stopped by signal 15'), r)
+                self.assertEqual((rc, 'error' in r, r.get('cleanupError')), (3, False, error), r)
                 self.assert_nothing_left()
-                self.assertIs(signal.getsignal(signal.SIGTERM), before)
+                self.assertIs(signal.getsignal(sig), before)
+                shutil.rmtree(self.out)
+
+    def test_a_stop_signal_right_after_a_fork_leaves_no_child(self):
+        real = record.subprocess._fork_exec
+        children = {'Xvfb': '-displayfd', 'SystemView': 'systemview', 'workload': 'sleep 987'}
+        for (child, word), (sig, error) in itertools.product(children.items(), self.STOPS):
+            with self.subTest(child, sig=sig):
+                pids = []
+
+                def forked(args, *rest):
+                    pid = real(args, *rest)
+                    if word in map(os.fsdecode, args):
+                        pids.append(pid)
+                        self.addCleanup(self.reap, pid)
+                        signal.raise_signal(sig)
+                    return pid
+                with mock.patch.object(record.subprocess, '_fork_exec', forked), self.unhurried():
+                    rc, r = self.live('--workload', 'sleep 987')
+                self.assertEqual((rc, r.get('error'), r.get('cleanupError')), (3, error, None), r)
+                pid, = pids
+                with self.assertRaises(ChildProcessError, msg=f'{child} (pid {pid}) was left unreaped'):
+                    os.waitpid(pid, os.WNOHANG)
+                self.assert_nothing_left()
+                shutil.rmtree(self.out)
+
+    def test_a_stop_signal_as_the_constructor_returns_leaves_nothing(self):
+        real = record.SystemView
+        for sig, error in self.STOPS:
+            with self.subTest(sig=sig):
+                def constructed(*args):
+                    sv = real(*args)
+                    for proc in self.started:
+                        self.addCleanup(self.reap, proc.pid)
+                    signal.raise_signal(sig)
+                    return sv
+                with mock.patch.object(record, 'SystemView', constructed), self.unhurried():
+                    rc, r = self.run_main('--gui', '--from-raw', str(self.raw))
+                self.assertEqual((rc, r.get('error'), r.get('cleanupError')), (3, error, None), r)
+                self.assert_nothing_left()
                 shutil.rmtree(self.out)
 
     def test_a_cleanup_failure_outranks_a_stop_signal_held_during_it(self):
