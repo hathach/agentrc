@@ -1,4 +1,5 @@
 """Tests for pr-babysit's commits.py against a real temp repository."""
+import contextlib
 import importlib.util
 import json
 import os
@@ -511,37 +512,27 @@ class CommitsTest(unittest.TestCase):
         self.assertIn('trailing whitespace', out['detail'])
         self.assertEqual(self.git('rev-parse', 'HEAD').strip(), self.base)
 
-    def test_skip_hooks_reach_the_installed_hook_as_pre_commits_skip(self):
-        # hooks.py excused a hook that fails on HEAD too; pre-commit installed as the git hook would run it again.
-        self.hook('echo "SKIP=$SKIP" >&2\ncase ",$SKIP," in *,host-broken,*) exit 0;; esac\nexit 1')
+    def commit_skipping(self, *ids, env=ENV):
+        """outcome() of a commit of a.c whose evidence covers the hooks ids."""
         self.write('a.c', 'changed\n')
-        code, out = self.run_script('commit', 'a.c', stdin='Fix\n')
-        self.assertEqual((code, out['committed']), (0, False))
-        # the form the workflow emits: one comma-joined argument before --receipt, ids pre-commit allows
-        receipt = str(self.repo.parent / f'{self.repo.name}-skip.json')
-        self.addCleanup(lambda: Path(receipt).unlink(missing_ok=True))
-        code, out = self.run_script('commit', '--skip-hooks', 'lint/py,host-broken', '--receipt', receipt,
-                                    '--request', 'commit#1-review', 'a.c', stdin='Fix\n')
-        self.assertEqual((code, out['committed']), (0, True))
-        self.assertEqual(self.git('show', '--name-only', '--format=', 'HEAD').split(), ['a.c'])
-        self.assertTrue(Path(receipt).is_file(), 'the receipt is saved')
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.chdir(self.repo), \
+                mock.patch.object(commits, 'evidence_skip', return_value=list(ids)), \
+                mock.patch.object(commits, 'stdin_bytes', return_value=b'Fix\n'):
+            return commits.outcome(['a.c'], evidence='e')
 
-    def test_skip_hooks_add_to_the_skip_the_commit_inherits(self):
-        self.hook('case ",$SKIP," in *,inherited,*) ;; *) exit 1;; esac\n'
-                  'case ",$SKIP," in *,host-broken,*) exit 0;; esac\nexit 1')
-        self.write('a.c', 'changed\n')
-        code, out = self.run_script('commit', '--skip-hooks', 'host-broken', 'a.c', stdin='Fix\n',
-                                    env={**ENV, 'SKIP': 'inherited'})
-        self.assertEqual((code, out['committed']), (0, True), out)
+    def test_the_hooks_evidence_covers_add_to_the_skip_the_commit_inherits(self):
+        self.hook('test "$SKIP" = inherited,lint/py,host-broken')
+        out = self.commit_skipping('lint/py', 'host-broken', env={**ENV, 'SKIP': 'inherited'})
+        self.assertEqual(out['committed'], True, out)
 
-    def test_skip_hooks_refuses_an_id_skip_cannot_name_before_staging(self):
-        # pre-commit splits SKIP at commas and strips each id: these name no hook there.
-        self.write('a.c', 'changed\n')
-        for ids in ('', 'a,,b', ' a', 'a ,b'):
-            code, out = self.run_script('commit', '--skip-hooks', ids, 'a.c', stdin='Fix\n')
-            self.assertEqual(code, 2, ids)
-            self.assertIn('names no hook SKIP can skip', out['error'])
-            self.assertEqual(self.git('diff', '--cached', '--name-only'), '', 'nothing is staged')
+    def test_evidence_of_an_id_skip_cannot_name_is_refused_before_staging(self):
+        # pre-commit splits SKIP at commas and strips each id: these name no hook there, or others.
+        for bad in ('', ' a', 'a ', 'a,b'):
+            with self.subTest(bad):
+                out = self.commit_skipping('ok', bad)
+                self.assertEqual(out['committed'], False)
+                self.assertIn(f'the hook evidence is refused: {bad!r} names no hook SKIP can skip', out['detail'])
+                self.assertEqual(self.git('diff', '--cached', '--name-only'), '', 'nothing is staged')
         self.assertEqual(self.git('rev-parse', 'HEAD').strip(), self.base)
 
     @unittest.skipIf(os.name == 'nt', 'NTFS forbids : and * in a file name')
@@ -573,6 +564,43 @@ class CommitsTest(unittest.TestCase):
                                  'that one file, never what its name would match')
                 self.assertEqual(self.git('diff', '--cached', '--name-only').split(), ['b.c'], 'what was staged beside it stays staged')
                 self.assertIn(' M a.c', self.git('status', '--porcelain'))
+
+    def with_receipt(self, *paths):
+        """commit's line on paths and what its receipt says."""
+        receipt = self.repo / '.git' / 'made.json'
+        self.addCleanup(receipt.unlink, missing_ok=True)
+        code, out = self.run_script('commit', '--receipt', str(receipt), '--request', 'r', *paths, stdin='Fix\n')
+        self.assertEqual(code, 0, out)
+        code, back = self.run_script('receipt', str(receipt), '--request', 'r', '--parent', self.base, *paths)
+        self.assertEqual((code, back.get('committed'), back.get('detail')), (0, out['committed'], out['detail']), back)
+        return out
+
+    def test_a_declared_path_neither_in_the_tree_nor_tracked_is_a_receipted_refusal_naming_it(self):
+        # #643: git add's failure left no receipt, so a commit never made read as an uncertain publication.
+        self.write('a.c', 'changed\n')
+        self.write('new.c', 'new\n')
+        out = self.with_receipt('a.c', 'new.c', 'tests/no.c')
+        self.assertFalse(out['committed'])
+        self.assertIn('neither in the tree nor tracked: tests/no.c', out['detail'])
+        self.assertEqual(self.git('rev-parse', 'HEAD').strip(), self.base)
+        self.assertEqual(self.git('status', '--porcelain'), ' M a.c\n?? new.c\n', 'nothing staged either')
+
+    def test_a_failed_git_add_is_a_receipted_refusal_with_gits_error(self):
+        self.write('.git/info/exclude', 'ignored.c\n')
+        self.write('ignored.c', 'x\n')
+        out = self.with_receipt('ignored.c')
+        self.assertFalse(out['committed'])
+        self.assertRegex(out['detail'], r'^nothing committed: git add: .*ignored\.c')
+
+    def test_deletions_staged_or_not_and_new_files_are_committed(self):
+        self.write('b.c', 'b\n')
+        self.base = self.commit('two', 'b.c')
+        (self.repo / 'a.c').unlink()
+        self.git('rm', '-q', 'b.c')
+        self.write('new.c', 'new\n')
+        self.assertTrue(self.with_receipt('a.c', 'b.c', 'new.c')['committed'])
+        self.assertEqual(self.git('show', '--no-renames', '--name-status', '--format=', 'HEAD').split(), ['D', 'a.c', 'D', 'b.c', 'A', 'new.c'])
+        self.assertEqual(self.git('status', '--porcelain'), '')
 
     def test_a_hook_that_moves_head_and_fails_is_no_clean_refusal(self):
         self.hook('git commit -q --allow-empty -m nested --no-verify\nexit 1')
@@ -648,6 +676,8 @@ class CommitsTest(unittest.TestCase):
                            ([*chain, '--base', self.base, '--frob', self.base], 'usage'),
                            (['head'], 'usage'), (['head', 'a.c'], 'usage'), (['head', '--parent', 'HEAD', 'a.c'], 'not a full SHA'),
                            (['frob'], 'usage'), (['commit'], 'usage'),
+                           (['commit', '--receipt', 'r', 'a.c'], 'usage'), (['commit', '--evidence=e'], 'usage'),
+                           (['commit', '--evidence', 'e', '--evidence', 'f', 'a.c'], 'usage'),
                            (['chain', self.base, 'f' * 40, '--published', self.base, '--base', self.base, *tip], 'git rev-list')):
             code, out = self.run_script(*argv)
             self.assertEqual(code, 2, argv)

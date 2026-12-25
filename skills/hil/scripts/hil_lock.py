@@ -107,7 +107,7 @@ class ReleaseRefused(RuntimeError):
 
 
 class LogRefused(RuntimeError):
-    """A cleanup-log command (resolve, compact) refused before changing the log."""
+    """A cleanup-log command (resolve, log-failure, compact) refused before changing the log."""
 
 
 # --- files in the shared dir ----------------------------------------------------------------
@@ -1091,16 +1091,22 @@ def _live_evidence(receipts, retained) -> list:
     return live + [f'retained session {s!r:.120} running' for s in retained if _session_running(s)]
 
 
-def _live_survivors(receipt) -> list:
-    """The pids among the receipt's `survivors` still alive: a list of pids or {pid, start} (hil_reserve's), or
-    hil_process's survey {processes: [{pid, ...}], unreadable: [pid]}, of which only `processes` were its
-    descendants: `unreadable` lists every /proc entry it could not read, its own or not."""
+def _survivors(receipt) -> list:
+    """(pid, start) of each of the receipt's `survivors`, start None when none is recorded: a list of {pid, start}
+    (hil_reserve's; bare pids in its older records), or hil_process's survey {processes: [{pid, ...}],
+    unreadable: [pid]}, of which only `processes` were its descendants: `unreadable` lists every /proc entry it
+    could not read, its own or not."""
     survivors = receipt.get('survivors') if isinstance(receipt, dict) else None
     if isinstance(survivors, dict):
         survivors = survivors.get('processes')
+    return [(s.get('pid'), s.get('start')) if isinstance(s, dict) else (s, None)
+            for s in (survivors if isinstance(survivors, list) else [])]
+
+
+def _live_survivors(receipt) -> list:
+    """The pids among _survivors(receipt) still alive; one without a start counts whatever process has its pid."""
     live = []
-    for s in survivors if isinstance(survivors, list) else []:
-        pid, start = (s.get('pid'), s.get('start')) if isinstance(s, dict) else (s, None)
+    for pid, start in _survivors(receipt):
         if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and (now := proc_start(pid)) is not None \
                 and (start is None or str(start) == now):
             live.append(pid)
@@ -1667,6 +1673,16 @@ def _holds_flock(pid, path) -> bool:
     return False
 
 
+def _flock_unproven(pid, start, board) -> str:
+    """Why the recorded holder `pid` started at `start` is not proven to hold `board`'s flock, or ''."""
+    if proc_start(pid) != start:
+        return 'its recorded pid is not the process that wrote the record'
+    try:
+        return '' if _holds_flock(pid, lock_path(board)) else 'its recorded pid does not hold the flock'
+    except OSError as e:
+        return f'cannot prove it holds the flock: {e}'
+
+
 def _pidfd_signal(pid, start, sig, still_valid) -> None:
     """Deliver `sig` to the process that is `pid` started at `start`, through a pidfd so a
     recycled pid cannot receive it; `still_valid()` is re-checked right before delivery.
@@ -1742,7 +1758,7 @@ def _receipt_text(r) -> str:
     if isinstance(r, dict) and 'unrecheckable' in r:     # a run without a receipt: its command or why
         what = r['unrecheckable']
         what = ' '.join(map(str, what)) if isinstance(what, list) else str(what)
-        alive = f', surviving pids {r["survivors"]!r:.80}' if r.get('survivors') else ''
+        alive = f', surviving pids {pids!r:.80}' if (pids := [pid for pid, _ in _survivors(r)]) else ''
         token = f' {r["token"]!r:.40}' if 'token' in r else ''
         return f'unrecheckable run{token} ({what:.200}{alive})'
     sup = r.get('supervisor') if isinstance(r, dict) else None
@@ -2444,13 +2460,8 @@ def _release_one(b, victims) -> int:
             why = 'wait for it to finish'
         elif info.get('holder') != HOLD_KIND or info.get('start') is None or not isinstance(pid, int):
             why = 'not a hil_lock.py hold: ask it to finish, or recover'
-        elif proc_start(pid) != info['start']:
-            why = 'its recorded pid is not the process that wrote the record'
         else:
-            try:
-                why = '' if _holds_flock(pid, lock_path(b)) else 'its recorded pid does not hold the flock'
-            except OSError as e:
-                why = f'cannot prove it holds the flock: {e}'
+            why = _flock_unproven(pid, info['start'], b)
         if why:
             print(f'ERROR: {b} is held by {reason} (pid {pid}) — not signalling it; {why}', file=sys.stderr)
             return 1
@@ -2605,9 +2616,10 @@ def cmd_log_failure(board, detail):
     harnesses and board_task log their own failures."""
     info = read_record(board) or {}
     try:
-        if (info.get('holder') != HOLD_KIND or info.get('start') is None
-                or not _keeps_flock(info.get('pid'), info['start'], board)):
+        if info.get('holder') != HOLD_KIND or info.get('start') is None:
             raise LogRefused('no live `hil_lock.py hold` holds it')
+        if why := _flock_unproven(info.get('pid'), info['start'], board):
+            raise LogRefused(f'no live `hil_lock.py hold` holds it: {why}')
         if not detail.strip():
             raise LogRefused('say what the board was left with')
         failure = log_cleanup_failure(board, info.get('reason'), detail=detail.strip(), task=info)

@@ -310,6 +310,33 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(commands['Stop'][0], 'other-stop')
         self.assertNotIn(gone, [c for event in commands.values() for c in event])
 
+    def test_a_hook_whose_directory_outlived_its_hooks_json_is_unregistered_with_its_link(self):
+        repo, elsewhere = self.home / 'repo', self.home / 'elsewhere'
+        (repo / 'skills').mkdir(parents=True)
+        (repo / 'hooks' / 'moved' / '__pycache__').mkdir(parents=True)
+        (repo / 'hooks' / 'attribution-guard').mkdir()
+        (repo / 'hooks' / 'attribution-guard' / 'hooks.json').write_text(json.dumps(
+            {'PreToolUse': [{'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': 'attribution_guard.py'}]}]}))
+        (repo / 'instructions').mkdir()
+        (repo / 'instructions' / 'user.md').write_text('x')
+        elsewhere.mkdir()   # a link of the user's own, to a directory without hooks.json too
+        hooks = self.claude / 'hooks'
+        hooks.mkdir(parents=True)
+        os.symlink(repo / 'hooks' / 'moved', hooks / 'moved')
+        os.symlink(elsewhere, hooks / 'foreign')
+        moved, foreign = (guard_command(hooks / n / 'hook.py') for n in ('moved', 'foreign'))
+        (self.claude / 'settings.json').write_text(json.dumps({'model': 'x', 'hooks': {
+            'PreToolUse': [{'hooks': [{'type': 'command', 'command': moved}, {'type': 'command', 'command': foreign}]}]}}))
+        with mock.patch.object(install, 'REPO', repo), mock.patch.object(Path, 'home', return_value=self.home), \
+                contextlib.redirect_stdout(io.StringIO()):
+            install.main(['install', '--claude-md'])
+        self.assertEqual(sorted(p.name for p in hooks.iterdir()), ['attribution-guard', 'foreign'])
+        self.assertEqual(self.settings()['model'], 'x')
+        commands = self.commands(self.settings())['PreToolUse']
+        self.assertEqual(commands[0], foreign)
+        self.assertNotIn(moved, commands)
+        self.assertTrue((repo / 'hooks' / 'moved' / '__pycache__').is_dir(), 'the directory itself stays')
+
     def test_a_failed_settings_write_keeps_a_retired_hook_link_for_the_rerun(self):
         hooks = self.claude / 'hooks'
         hooks.mkdir(parents=True)

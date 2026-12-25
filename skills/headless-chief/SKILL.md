@@ -26,23 +26,23 @@ resolve to and `agentrc-emit` in the worktree's git common dir.
 
 In every mode the script also passes `--disallowedTools` with its `CHIEF_DENY` rules: merging a PR, approving one and
 dismissing a review through `gh`, typed directly. They are session rules, so chief, its units and a workflow's agents
-are all refused those, each refusal counted in `denied`; pr-babysit's `merge.py` runs `gh` itself and still merges
-under a merge grant.
+are all refused those in either shell tool, each refusal counted in `denied`; pr-babysit's `merge.py` runs `gh` itself
+and still merges under a merge grant.
 These are mistake guards; see [README](../../README.md)'s `--permissions` limitations.
 
 **Auto-mode pilot.** Bypass stays the documented default until a pilot record shows chief runs in auto mode
 unattended: three consecutive clean runs each of a full pr-babysit and a full HIL run, clean meaning no denial of an
-action the task was entitled to (the exit line's `denied` count and `run.json`'s `denials` name each) and no turn ended
-by the blocked-call limit. Judge it from the listed denials: a guard's or hook's expected refusal is no pilot failure,
-only a denial of an action the task was entitled to is, and its fix goes into the profile. When `denied` exceeds the
-50 `denials` lists, judge the rest from `stream.jsonl`: each `permission_denied` event and each `reject`
-`permission_decision` in a user event's `tool_result_meta`; a run whose rest is not judged is not clean. A listed
-entry whose `input` or `reason` ends in `…`, or does not show whether the action was entitled, is judged there too, by
-its `id`: the `tool_use` with that id, its `permission_denied` event (a Read deny rule's and a hook's have none) and
-its `reject` `permission_decision`. A run with an entry that cannot be matched there is not clean. A `reissue`
-entry (in the stream, `decision_reason_code` `auto_mode_reissue_asked`, its `reason` in `message`) is no classifier
-judgment: an entitled call it interrupted counts, and its fix follows the cause its `reason` names (for a changed
-input, the hook that changed it), not the profile.
+action the task was entitled to and no turn ended by the blocked-call limit. Judge it from the complete evidence, each
+denial's whole input, reason and refusal:
+
+```bash
+python3 "${AGENTRC_DIR:-$HOME/.claude}/skills/headless-chief/scripts/denials.py" <dir>
+```
+
+A run it exits 1 on, naming under `incomplete` what it could not read or match, is not clean. A guard's or hook's
+expected refusal is no pilot failure, only a denial of an action the task was entitled to is, and its fix goes into the
+profile. An entry `by` `reissue` is no classifier judgment: an entitled call it interrupted counts, and its fix follows
+the cause its `reason` names (for a changed input, the hook that changed it), not the profile.
 
 1. **Before launching**: take the target from the assignment, formed as the
    Report rule in `agents/chief.md` forms it (`owner/repo#N` and the task),
@@ -72,9 +72,9 @@ input, the hook that changed it), not the profile.
 3. **Watch** with Monitor on `tail -n +1 -F <dir>/progress.log`, its
    description, on every arm, the target, such as `chief hathach/tinyusb#3988
    babysit`. Each line is
-   `<seq> <HH:MM:SS> <text>`: `launcher:` lines (started, session, a parse
-   warning, `credit-guard waiting` and `wait over` when a 30 s look finds
-   the README's credit guard holding the run's hooks for a plan limit to
+   `<seq> <HH:MM:SS> <text>`: `launcher:` lines (started, session, a warning
+   such as a stream line it cannot parse or an unregistered attribution guard,
+   `credit-guard waiting` and `wait over` when a 30 s look finds the README's credit guard holding the run's hooks for a plan limit to
    reset and later finds none, `denied <n>: <tool> <command or path> — <reason>`
    for each tool call a deny rule, the auto-mode classifier, a hook or a prompt nobody can answer refused, chief's or
    a unit's, the first 10 only, then one `denied: further denials are counted` line, exit),
@@ -120,8 +120,8 @@ headless recipe.
 
 Each launch is accounted for in `run.json` in `--out` and in the run ledger, which outlives it
 (`scripts/run_ledger.py` names its path). A launch whose session ran also has, in `run.json` only, `denied`, the true
-count (`null` when unverified), and `denials`, the first 50: each one's call `id`, `tool`, `input` (cut to 80
-characters), `reason` (to 120) and `by` (`rule`, `classifier`, `prompt`, `hook` or `reissue`, auto mode asking for a
+count (`null` when unverified), and `denials`, the first 50 (`denials.py` prints all, uncut): each one's call `id`,
+`tool`, `input` (cut to 80 characters), `reason` (to 120) and `by` (`rule`, `classifier`, `prompt`, `hook` or `reissue`, auto mode asking for a
 call again because its review no longer covers it, e.g. after a hook changed the input; a reason type claude adds later
 passes through as it is). Both are best-effort
 and measure only: a lost write can leave a launch missing or unfinished and a warning is attempted, so nothing here

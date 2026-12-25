@@ -117,6 +117,26 @@ tasks, use judgment.
   backticks. No greeting, preamble, filler, restated code or recap; keep a
   qualification only where the evidence is uncertain.
 
+# Replies
+In messages to me, not in text published elsewhere:
+- Say only what I must act on or check: results, anomalies, blockers,
+  questions. Never narrate a tool call you are about to make.
+- When you need my hands (plug a cable, press a button), tell me at once: open
+  with a bold `**[ACTION]**` and the step, after a `chief:` status line if there
+  is one, one step per marker, the evidence below. No other marker means that.
+- Call a fix done only after rerunning the scenario that failed; a stand-in
+  check is no proof. If it cannot be rerun, say unverified and what is left.
+- Link every PR and issue number: `[owner/repo#N](url)`, a short `[#N](url)`
+  only for the session's own repo.
+- Put a code snippet's `file:start-end` on the line above its block, never line
+  numbers inside it.
+- Give times in my local time (UTC+7), never UTC or `Z`; beside a quoted UTC
+  time, add the local one.
+- Put review and audit findings in a table, one row each, its columns aligned as
+  in a Markdown file.
+- Label notes, findings, options and questions A1, A2, B1, one letter per group,
+  the same ID each time the item comes up.
+
 # Skills
 - Put deterministic, checkable mechanics in `<skill>/scripts/`; keep judgment
   and usage in `SKILL.md`, without duplicating script logic. Mechanics is

@@ -88,6 +88,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
 import greptile as greptile_check  # noqa: E402  the confidence check's recogniser, which collect.py shares
 from check_runs import latest_run, newest, newest_reading, stamp  # noqa: E402,F401  which collect.py shares
 import gh_retry  # noqa: E402
+import waiting_person  # noqa: E402  the rule reply.py shares
 
 KNOWN = ('copilot', 'coderabbit', 'greptile', 'code-scanning')
 SETTLED = ('coderabbit', 'greptile')
@@ -144,8 +145,6 @@ GREPTILE_REVIEW_WAIT = timedelta(minutes=10)
 FAILED_RUN = ('failure', 'cancelled', 'timed_out', 'action_required')
 RUN_PROGRESS = {'queued': ('queued', 'check run queued'), 'in_progress': ('working', 'check run in progress')}
 WORKFLOW_RETRY_S = 2
-# Who may hold a babysat PR back with a comment (#591): an account the repository trusts, never a bot or the PR's author.
-TRUSTED = ('OWNER', 'MEMBER', 'COLLABORATOR')
 # Every review thread with its newest THREAD_TAIL comments, paged as reply.py's THREADS_QUERY is, and the account gh
 # acts as. A bot's reply after a person's comment answers nothing, so a thread's last comment alone is not enough, and a
 # tail no person or answerer is in is read on backward, THREAD_TAIL comments at a time, through THREAD_QUERY.
@@ -339,12 +338,14 @@ def countdown(body):
 def dated_notice(c, revisions):
     """(edited notice c as if posted at the CodeRabbit edit that started its current, unbroken run of revisions holding
     CR_RATE, last edited at the CodeRabbit edit that gave its current countdown, or at that start without one; the
-    evidence naming both) from its revisions, newest first. Unusable unless the newest is c as read and every revision
-    walked is whole, by CodeRabbit where it counts, and the run's start is in reach (#615)."""
+    evidence naming both) from its revisions, newest first. Unusable unless the newest is c as read, edited at its
+    updated_at or the second before (REST's may trail the edit's own time, #650), and every revision walked is whole, by
+    CodeRabbit where it counts, and the run's start is in reach (#615)."""
     revisions = iter(revisions)
     newest = next(revisions, None)
     whole = lambda r: r.get('deletedAt') is None and isinstance(r.get('diff'), str) and bool(stamp(r.get('editedAt')))
-    if not newest or not whole(newest) or newest['diff'] != c['body'] or stamp(newest['editedAt']) != stamp(c['updated_at']):
+    if not newest or not whole(newest) or newest['diff'] != c['body'] or \
+            not timedelta(0) <= stamp(c['updated_at']) - stamp(newest['editedAt']) <= timedelta(seconds=1):
         raise Unusable('its newest revision is not the comment as read')
     by_cr = lambda r: ((r.get('editor') or {}).get('__typename'), (r.get('editor') or {}).get('login')) == CR_EDITOR
     start, run = newest, [newest]
@@ -754,10 +755,6 @@ def comments(repo, n, reviewers, issue=None, reviews=None):
     return got
 
 
-def trusted(login, association, bot, excluded):
-    return association in TRUSTED and not bot and bool(login) and login.lower() not in excluded
-
-
 def review_threads(repo, n):
     """(every review thread of the PR with its newest THREAD_TAIL comments, the login gh acts as); a failed read is
     Unusable, never no threads or no account."""
@@ -798,6 +795,13 @@ def newest_first(t):
         got = node['comments']
 
 
+def thread_comments(t):
+    """newest_first(t) as lib/waiting_person.py's Comments."""
+    for c in newest_first(t):
+        who = c['author'] or {}
+        yield waiting_person.Comment(c['databaseId'], who.get('login'), c['authorAssociation'], who.get('__typename') == 'Bot', c)
+
+
 def quoted(body):
     """The comment URL a reply quotes on its first line as pr-reply writes it, else None."""
     m = REPLY_QUOTE.match(body or '')
@@ -808,10 +812,8 @@ def human_waiting(repo, n, author, issue, reviews):
     """The comments of a trusted person (author_association OWNER, MEMBER or COLLABORATOR, not a Bot account, not the
     PR's author, not the account gh acts as, whose comments are the run's own) that wait for an answer.
 
-    An inline comment waits while its thread is unresolved and it is the thread's newest comment by such a person or the
-    PR's author: a bot's reply after it, or anyone else's, answers nothing, nor does one by the account gh acts as, the
-    author's included when that account is the author. GitHub cannot tell the run's reply that raced a person's comment
-    from one that answered it, so only the author's reply, or a resolve by hand, settles it. An issue comment
+    Of an unresolved thread, the newest inline comment that lib/waiting_person.py finds waiting: only the author's
+    reply, never the run's, or a resolve by hand, settles it. An issue comment
     or a non-empty submitted review body waits until the PR's author posts an issue comment or submits a non-empty
     review body strictly after it (after an issue comment's last edit, `updated_at`; a review gives no edit time). What
     the run posts as the author answers none: a request to a bot, in an issue comment or a review body, an empty review
@@ -819,20 +821,14 @@ def human_waiting(repo, n, author, issue, reviews):
     answers no top-level comment."""
     threads, viewer = review_threads(repo, n)
     excluded = {author.lower(), viewer.lower()}
-    # Who answers an inline comment: the PR's author, unless the run posts as that account.
-    answerer = author.lower() if author.lower() != viewer.lower() else None
     waiting = []
     for t in threads:
         if t['isResolved']:
             continue
-        # GraphQL lists a thread's comments oldest first; the newest one a person or the answerer left decides, however
-        # many bot, untrusted or run replies follow it.
-        c = next((c for c in newest_first(t) if (c['author'] or {}).get('__typename') != 'Bot' and (
-            ((c['author'] or {}).get('login') or '').lower() == answerer or (
-                c['authorAssociation'] in TRUSTED and ((c['author'] or {}).get('login') or '').lower() not in excluded))), None)
-        who = (c or {}).get('author') or {}
-        if c and trusted(who.get('login'), c['authorAssociation'], who.get('__typename') == 'Bot', excluded):
-            waiting.append({'kind': 'inline', 'id': c['databaseId'], 'author': who['login'], 'url': c['url'], 'path': c['path'],
+        found = next(waiting_person.waiting(thread_comments(t), author, viewer), None)
+        if found:
+            c = found.raw
+            waiting.append({'kind': 'inline', 'id': found.id, 'author': found.login, 'url': c['url'], 'path': c['path'],
                             'line': c['line'] if c['line'] is not None else c['originalLine'], 'createdAt': c['createdAt'], 'digest': digest(c['body'])})
     by_author = lambda u: (u['login'] or '').lower() == author.lower()
     answers = [(stamp(c['created_at']), quoted(c.get('body'))) for c in issue
@@ -843,7 +839,7 @@ def human_waiting(repo, n, author, issue, reviews):
     tops = [('issue', c, c['created_at'], c.get('updated_at') or c['created_at']) for c in issue] + \
         [('review', v, v['submitted_at'], v['submitted_at']) for v in reviews if v.get('state') in REVIEW_SUBMITTED and (v.get('body') or '').strip()]
     for kind, c, at, edited in tops:
-        if trusted(c['user']['login'], c.get('author_association'), c['user'].get('type') == 'Bot', excluded) and \
+        if waiting_person.trusted(c['user']['login'], c.get('author_association'), c['user'].get('type') == 'Bot', excluded) and \
                 not any(when > stamp(edited) and url in (None, c['html_url']) for when, url in answers):
             waiting.append({'kind': kind, 'id': c['id'], 'author': c['user']['login'], 'url': c['html_url'], 'createdAt': at,
                             'digest': digest(c.get('body'))})

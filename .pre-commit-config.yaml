@@ -3,7 +3,7 @@ repos:
     hooks:
       - id: skill-tests
         name: skill-tests
-        entry: python -X utf8 -m pytest -n 8 --dist worksteal -p no:cacheprovider -q tests
+        entry: python -X utf8 -P -m pytest --disable-plugin-autoload -p xdist -n 8 --dist worksteal -p no:cacheprovider -q tests
         pass_filenames: false
         always_run: true
         language: python

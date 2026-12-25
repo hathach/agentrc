@@ -96,7 +96,7 @@ def available(kind):
         return sorted(p.stem for p in (REPO / 'workflows').glob('*.js'))
     if kind == 'bin':
         return sorted(p.name for p in (REPO / 'bin').iterdir() if p.is_file() and os.access(p, os.X_OK))
-    return sorted(p.name for p in (REPO / 'hooks').iterdir() if (p / 'hooks.json').exists())
+    return sorted(p.name for p in (REPO / 'hooks').iterdir() if (p / 'hooks.json').is_file())
 
 
 def claude_dir():
@@ -228,10 +228,12 @@ def unlink(dst):
 
 
 def dead(kind):
-    """(our links whose source left the repo, or is a skill directory without SKILL.md; those the repository tracks)."""
+    """(our links whose source left the repo, or is a skill directory without SKILL.md or a hook's without hooks.json;
+    those the repository tracks)."""
+    needs = {'skill': 'SKILL.md', 'hook': 'hooks.json'}.get(kind, '')  # an ignored __pycache__ can outlive it
     source = REPO / {'skill': 'skills', 'agent': 'agents', 'hook': 'hooks', 'workflow': 'workflows', 'bin': 'bin'}[kind]
     found = [path for parent in dirs(kind) for path in (parent.iterdir() if parent.is_dir() else ())
-             if path.is_symlink() and (not path.exists() or kind == 'skill' and not (path / 'SKILL.md').is_file())
+             if path.is_symlink() and (not path.exists() or needs and not (path / needs).is_file())
              and inside(target(path), source)]
     listed = tracked([relative(path) for path in found]) if PROJECT else set()
     return found, {path for path in found if PROJECT and is_tracked(relative(path), listed)}
@@ -669,8 +671,9 @@ def selection(parser, args):
 
 
 def project_clashes(args, pairs):
-    """(the pairs left once the project's own entries are set aside, the hook destinations of skipped skills):
-    install refuses on one unless --skip-clashes, and remove leaves each alone."""
+    """(the pairs left once the project's own entries are set aside, the hook destinations of skipped skills and
+    RULE_HOOK's of a skipped CLAUDE.local.md): install refuses on one unless --skip-clashes, and remove leaves each
+    alone."""
     found = clashes(pairs)
     if found and args.action == 'install' and not args.skip_clashes:
         refuse('\n'.join(f'{dst} {found[dst]}; agentrc\'s {kind} of that name would shadow it or be shadowed'

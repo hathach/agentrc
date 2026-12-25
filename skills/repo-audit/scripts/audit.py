@@ -13,7 +13,9 @@ check verifies it at --head: schema and identity (the root commits of --head); E
 history that changed it, is the recorded PR's merge commit, read from the recorded base repository on GitHub; P,
 that PR's head (fetched from its refs/pull/N/head when absent), has the single parent R, changes only the record
 and has E's tree (so only a squash or rebase merge verifies); the PR base M descends from base and is in R and E; the
-coverage globs match every path base..R changes;
+coverage globs match every path base..R changes; with `landed`, each PR it names is merged, its merge commit is in
+base..R and every commit there came with one of those merge commits (an ordinary merge brings its branch, a rebase
+merge's earlier commits do not come with its last), is stated reviewed, or is an empty commit of M..R;
 and the newest validation report, a PR comment by an account with write permission holding a fenced block whose
 first line is `repo-audit-validation: 1` and then {"end": E, "items": [{"id", "result": "pass"|"fail", "ref"}]}
 (no other fields; ref non-empty), passes every expected item recorded as covered. A newer report whose author's
@@ -93,6 +95,8 @@ FILE is one JSON object; a field the schema does not name is refused at any dept
               words)}]}, with at least one software and one hardware item; required-pending refuses. The script
               checks presence and provenance only; whether the list is complete for the range is the record
               co-review's call.
+  landed      optional, for an audit whose changes landed as several PRs before the record's own: {prs: [number, in
+              pr.repo], reviewed: [{commits: "<SHA>" or "<SHA>..<SHA>", ref}]}, reviewed the range's other commits
 The record holds these fields but range, and schema, identity (the root commits), base, baseKind, prBase M,
 reviewedHead R and completed (finish's local time, ISO 8601). An item's status is new, carried, resolved or superseded
 (+ by, another item's id; a chain of them ends in an item that is not superseded). Each id carried.json lists must
@@ -150,6 +154,7 @@ TOP = 25
 TOP_PER_KIND = 10
 
 SHA = re.compile(r'[0-9a-f]{40}')
+COMMITS = re.compile(r'[0-9a-f]{40}(?:\.\.[0-9a-f]{40})?')
 ITEM_ID = re.compile(r'[A-Za-z0-9][\w.-]*')
 STAGE_NAME = re.compile(r'[a-z][a-z0-9-]*')
 TOTAL_NAME = re.compile(r'[a-z][A-Za-z0-9]*')
@@ -730,6 +735,14 @@ def check_review(s, r, rng=None, carried=None, stages=STAGES):
         if s.obj(win, 'usage.window', ('since', 'until')) and s.time(win.get('since'), 'usage.window.since') \
                 and s.time(win.get('until'), 'usage.window.until') and aware(win['since']) >= aware(win['until']):
             s.bad('usage.window', 'since is not before until')
+    if 'landed' in r and s.obj(r['landed'], 'landed', ('prs', 'reviewed')):
+        prs = r['landed'].get('prs')
+        if not isinstance(prs, list) or not prs or not all(type(n) is int and n > 0 for n in prs):
+            s.bad('landed.prs', f'not a non-empty list of PR numbers: {prs!r}'[:200])
+        for w, c in s.items(r['landed'].get('reviewed'), 'landed.reviewed'):
+            if s.obj(c, w, ('commits', 'ref')):
+                s.text(c.get('commits'), f'{w}.commits', COMMITS, 'a full SHA or <SHA>..<SHA>')
+                s.text(c.get('ref'), f'{w}.ref')
     # which checks the range needs is the repository's contracts' call, reviewed with the record; here only that
     # each kind is present and every item names the selector or contract that produced it
     if 'validation' in r and s.obj(r['validation'], 'validation', ('expected',)):
@@ -783,6 +796,51 @@ def uncovered(repo, base, end, coverage):
             f'{", ".join(missed)}'] if missed else []
 
 
+def is_empty(repo, sha):
+    """Whether the commit has one parent and that parent's tree."""
+    parents = git(repo, 'rev-list', '--parents', '-n1', sha).stdout.split()[1:]
+    trees = {git(repo, 'rev-parse', f'{c}^{{tree}}').stdout for c in (sha, *parents)}
+    return len(parents) == 1 and len(trees) == 1
+
+
+def landed_problems(repo, rec, base, m, reviewed):
+    """Why the merges of the PRs landed names and the commits it states reviewed do not make up the reviewed range;
+    [] for a record without it. Read after rec's own PR, whose repository is then known to be visible."""
+    if 'landed' not in rec:
+        return []
+    listed = git(repo, 'rev-list', f'{base}..{reviewed}').stdout.split()
+    span, left, problems = set(listed), set(listed), []
+    slug = rec['pr']['repo']
+    for n in rec['landed']['prs']:
+        try:
+            data = api(f'repos/{slug}/pulls/{n}')
+        except HttpError as e:
+            if e.status != 404:
+                raise
+            problems.append(f'landed: {slug}#{n} does not exist: {e}')
+            continue
+        merge = data.get('merge_commit_sha')
+        if not data.get('merged'):
+            problems.append(f'landed: {slug}#{n} is not merged')
+        elif merge not in span:
+            problems.append(f'landed: {slug}#{n} merged as {merge}, which is not in the reviewed range')
+        else:
+            left.difference_update(git(repo, 'rev-list', f'{merge}^1..{merge}').stdout.split())
+    for c in rec['landed']['reviewed']:
+        first, dots, _ = c['commits'].partition('..')
+        stated = set(git(repo, 'rev-list', c['commits'], check=False).stdout.split()) if dots else {first}
+        if not stated or not stated <= span:
+            problems.append(f'landed.reviewed: {c["commits"]} is not in the reviewed range')
+        left -= stated
+    # GitHub opens no PR without a commit, so a record PR with nothing else to land starts from an empty one
+    left -= {c for c in left & set(git(repo, 'rev-list', f'{m}..{reviewed}').stdout.split()) if is_empty(repo, c)}
+    if left:
+        shown = [c[:12] for c in listed if c in left][:10]
+        problems.append(f'landed: {len(left)} commits in the reviewed range are neither a named PR\'s merge nor stated '
+                        f'reviewed: {", ".join(shown)}{", ..." if len(left) > len(shown) else ""}')
+    return problems
+
+
 def private(value, where='', found=None):
     """[(path, matched text)] for every key or string that looks private."""
     found = [] if found is None else found
@@ -801,11 +859,12 @@ def private(value, where='', found=None):
 RECORD_FIELDS = ('schema', 'identity', 'base', 'baseKind', 'prBase', 'reviewedHead', 'completed')
 RECORDED = ('pr', 'outcome', 'stages', 'coverage', 'claims', 'decisions', 'open', 'policy', 'usage', 'validation')
 REVIEW_FIELDS = ('range', *RECORDED)
+OPTIONAL = ('landed',)
 
 
 def check_record(rec):
     s = Shape()
-    if not s.obj(rec, 'record', RECORD_FIELDS + RECORDED):
+    if not s.obj(rec, 'record', RECORD_FIELDS + RECORDED, OPTIONAL):
         return s.problems
     if rec.get('schema') != SCHEMA:
         s.bad('schema', f'{rec.get("schema")!r} is not {SCHEMA}')
@@ -971,8 +1030,10 @@ def provenance(repo, head):
     if rec['identity'] != identity(repo, head):
         return ['the record names another repository (identity differs)'], rec, None
     end = git(repo, 'rev-list', '-n1', head, '--', RECORD).stdout.strip()
-    return end_problems(repo, rec, end) or uncovered(repo, rec['base'], rec['reviewedHead'], rec['coverage']), \
-        rec, end
+    problems = end_problems(repo, rec, end) or \
+        uncovered(repo, rec['base'], rec['reviewedHead'], rec['coverage']) + \
+        landed_problems(repo, rec, rec['base'], rec['prBase'], rec['reviewedHead'])
+    return problems, rec, end
 
 
 def verify(repo, head):
@@ -1081,6 +1142,14 @@ def item_line(i):
     return f'- `{i["id"]}` {i["status"]}{by}: {one_line(i["text"])}{ref}'
 
 
+def landed_line(rec):
+    if 'landed' not in rec:
+        return []
+    prs, others = rec['landed']['prs'], len(rec['landed']['reviewed'])
+    names = ', '.join(f'{rec["pr"]["repo"]}#{n}' for n in prs)
+    return [f'- landed as {names}; {others} other reviewed commits or ranges']
+
+
 def render(repo, rec, end, items):
     """The audit report above the validation block, from the record at E, git and the results on E."""
     base, m, r = rec['base'], rec['prBase'], rec['reviewedHead']
@@ -1091,7 +1160,7 @@ def render(repo, rec, end, items):
     out = [f'## Repository audit {rec["pr"]["repo"]}#{rec["pr"]["number"]}', '',
            f'- {status}',
            f'- reviewed `{base[:12]}..{r[:12]}` (base: {rec["baseKind"]}), merged as `{end[:12]}`, record prepared '
-           f'{rec["completed"]}',
+           f'{rec["completed"]}', *landed_line(rec),
            f'- **Outcome:** {one_line(rec["outcome"])}', '',
            f'### This audit\'s changes `{m[:12]}..{r[:12]}`', '', *change_rows(own), *pin_lines(own), '',
            f'### Growth since the base `{base[:12]}..{m[:12]}`', '', *change_rows(growth), *pin_lines(growth),
@@ -1322,7 +1391,7 @@ def finish(args):
         raise Refused(f'{repo} is not the repository this run audited')
     review = read_json(args.review)
     s = Shape()
-    if s.obj(review, 'review', REVIEW_FIELDS):
+    if s.obj(review, 'review', REVIEW_FIELDS, OPTIONAL):
         check_review(s, review, f'{run["base"]}..{reviewed}', carried, FINISH_STAGES)
         correctness = review.get('stages', {}).get('correctness') if isinstance(review.get('stages'), dict) else None
         if isinstance(correctness, dict) and correctness.get('status') == 'inapplicable':
@@ -1350,6 +1419,7 @@ def finish(args):
             if not is_ancestor(repo, run['base'], pr_base):
                 problems.append(f'the base branch {branch} at {pr_base[:12]} does not descend from the run\'s base '
                                 f'{run["base"][:12]}')
+            problems += landed_problems(repo, review, run['base'], pr_base, reviewed)
     # the checkout last, after the GitHub read: another agent may commit, check out or edit meanwhile
     problems += checkout_problems(repo, run, prior['record'], reviewed)
     if problems:
@@ -1357,7 +1427,7 @@ def finish(args):
     record = {'schema': SCHEMA, 'identity': run['identity'], 'base': run['base'], 'baseKind': run['baseKind'],
               'prBase': pr_base, 'reviewedHead': reviewed,
               'completed': datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
-              **{k: review[k] for k in RECORDED}}
+              **{k: review[k] for k in (*RECORDED, *OPTIONAL) if k in review}}
     new = repo / '.claude' / f'.audit.json.{secrets.token_hex(4)}.tmp'
     try:
         (repo / '.claude').mkdir(exist_ok=True)

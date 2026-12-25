@@ -16,8 +16,9 @@
 #                          # again. Success proves the writes; the children's recovery is the caller's to
 #                          # verify. Exit 3: refused before anything was written.
 #   verbs                  # print the supported verbs, one per line; an older copy prints usage, exit 2
-#   root-cycle <busport> [serial]  # e.g. 13-1.6 -> port power off, 5 s, on at the ROOT port
-#                          # feeding it, sent over the root hub's own usbfs node only
+#   root-cycle <busport> [serial]  # the wedged probe's own busport, e.g. 13-1.6, not the hub or root port
+#                          # above it -> power off, then on 5 s later, at the ROOT port feeding it (the
+#                          # kernel may power it earlier), sent over the root hub's own usbfs node only
 #                          # (root_port_cycle.py); [serial] is verified against the device and
 #                          # refused on mismatch. Bounces every sibling under that root port.
 #                          # Exit 3: refused before the power-off was sent.
@@ -143,6 +144,9 @@ await_reenum() {  # await_reenum TARGET GEN: print its new generation; non-zero 
 # a positive integer, never evaluated as an expression
 [[ $PORT_WRITE_TIMEOUT =~ ^[1-9][0-9]*$ ]] || PORT_WRITE_TIMEOUT=15
 PORT_OFF_SECS=2
+# s from root-cycle's off request to its on request, not the off time: once the child disconnected, hub_wq powers
+# an empty switchable port again (hub_port_connect, v6.12.107 hub.c:5433-5442), about 2.4 s after the off at most on
+# a healthy port (ci.lan, 2026-12-22), and the on request then finds it powered
 ROOT_OFF_SECS=5
 AUTH_SETTLE_SECS=1
 interrupted='' survivor=''
@@ -150,7 +154,7 @@ supervised() {
   # supervised CMD...: run it in a child bounded by PORT_WRITE_TIMEOUT. Its own status; 124 when
   # it was killed at the bound; 125 when it outlived SIGKILL (D state) for 1 s and was left
   # running, its pid in $survivor -- it may still act, so no other request may follow it.
-  local child n=0
+  local child n=0 rc=0
   "$@" &
   child=$!
   while kill -0 "$child" 2>/dev/null; do
@@ -165,7 +169,11 @@ supervised() {
     fi
     sleep 0.2; n=$((n + 1))
   done
-  wait "$child"
+  wait "$child" || rc=$?
+  # a trapped signal, even one taken just after the previous `wait` returned, ends this one with 128+n
+  # (bash 5.2 trap.c trap_handler); asked again, it gives the child's own status
+  [ $rc -le 128 ] || { rc=0; wait "$child" || rc=$?; }
+  return $rc
 }
 cycle_port() {
   # cycle_port LABEL SECS OFF_NAME ON_NAME OFF_CMD... -- ON_CMD...: the off request, SECS, the on
@@ -546,12 +554,13 @@ case "$action" in
     ;;
   root-cycle)
     # Port power off/on at the ROOT port. NOTE: a controller's ppps may only drop D+/D- (VBUS stays
-    # up; the contract's Limits say what this host's does), so treat it as a forced re-enumeration,
-    # not a power cycle. It goes straight at the root port -- no leaf walk (a leaf hub may claim
-    # ganged switching and never cut power) -- with root_port_cycle.py's raw hub request, never the
-    # port's `disable` file: disable_store usb_disconnect()s the child under the root hub's lock
-    # before cutting power (v6.12.107 port.c:132-141), which a wedged child blocks. The requests'
-    # exit status proves only the request; the sysfs_gen check below is the verdict.
+    # up; the contract's Limits say what this host's does), and the kernel may end the off time early
+    # (ROOT_OFF_SECS), so treat it as a forced re-enumeration, not a power cycle. It goes straight at
+    # the root port -- no leaf walk (a leaf hub may claim ganged switching and never cut power) --
+    # with root_port_cycle.py's raw hub request, never the port's `disable` file: disable_store
+    # usb_disconnect()s the child under the root hub's lock before cutting power (v6.12.107
+    # port.c:132-141), which a wedged child blocks. The requests' exit status proves only the
+    # request; the sysfs_gen check below is the verdict.
     [[ "$target" =~ $USBPATH_RE ]] || refuse "bad usb path: $target"
     # Existence alone only proves *something* occupies that path -- bus numbers renumber every
     # boot, so a stale busport can name a different device entirely and we would cut power to its

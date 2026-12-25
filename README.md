@@ -68,14 +68,16 @@ every session's instructions:
   Merging a PR, approving one and dismissing a review through `gh` are not
   among them, so an interactive session may do each on the user's word. A
   chief that `chief_run.py` launches, with the agents it starts, is denied
-  them typed directly, by its `CHIEF_DENY` session rules
-  ([headless-chief](skills/headless-chief/SKILL.md)). These session rules do
+  them typed directly, in the Bash and PowerShell tools, by its `CHIEF_DENY`
+  session rules ([headless-chief](skills/headless-chief/SKILL.md)); the
+  PowerShell ones follow Claude Code's documented rule form and have not been
+  run on native Windows. These session rules do
   not cover an interactive session's subagents and workflows or another
   headless launch (a `cowork` lane); for interactive `claude --agent chief`,
   `chief_guard.py` guards only chief's own calls. They are mistake guards
-  with the standing of `chief_guard.py`, not isolation: a Bash rule matches
-  the command text, so a script, `bash -c`, a reordered command line (`gh pr
-  -R o/r merge`), a GraphQL mutation, a hook and Codex all pass.
+  with the standing of `chief_guard.py`, not isolation: a rule matches the
+  command text, so a script, `bash -c`, `gh.exe`, a reordered command line
+  (`gh pr -R o/r merge`), a GraphQL mutation, a hook and Codex all pass.
 
 The target directories stay real, so local entries sit beside the links.
 `install` refuses before touching anything if a target is a file or a
@@ -88,6 +90,19 @@ once to drop herdr's registration of the removed plugin.
 
 Project repos such as tinyusb call these skills by bare name and expect this
 install, user-wide or per project.
+
+### A further config dir
+
+`install.py` writes only `~/.claude`. A second `CLAUDE_CONFIG_DIR` (`~/.claude-ada` here) links what that install made,
+each refused where something already is:
+
+```sh
+d=~/.claude-ada; mkdir -p $d && for e in CLAUDE.md agents skills workflows; do ln -sT ~/.claude/$e $d/$e; done
+```
+
+Hooks run from its own `settings.json`: copy the `simplify-gate` and `headless-chief` entries from
+`~/.claude/settings.json` as they are, and register the [credit guard](#credit-guard-per-config-dir) and the
+[attribution guard](#attribution-guard) by their recipes.
 
 ### Per project
 
@@ -162,7 +177,8 @@ Where a workflow's subagents get no Bash tool (no Git Bash), `pr-babysit`, `pr-r
 `shell: 'powershell'`, which writes every command a unit runs as Windows PowerShell 5.1 code (`pr-babysit`'s
 `ARGUMENTS.md` has the details). Three need Bash, so Git Bash on Windows: `chief` (its tools offer only Bash, and its
 guard hook denies PowerShell), the `coworker` agent (its `cowork.py` call and guard hook are Bash-only), and with it
-`fix-issue`, whose co-plan goes through `coworker`.
+`fix-issue`, whose co-plan goes through `coworker`. A repository whose pre-commit hooks run bash needs it too:
+`pr-babysit` commits no repair there without it and stops `hooks-need-bash`.
 
 `pr-babysit`'s build check puts a temp directory into the build command
 unquoted, so it refuses a temp dir with a blank or shell syntax in it, as a
@@ -175,7 +191,7 @@ the skipped tests and notes for a port:
 
 - `hil`'s rig-host scripts (`hil_lock.py`, `hil_reserve.py`, `usb_observe.py`,
   `hil_process.py`, `hil_farm_check.py`, `hil_tt.py`, `hil_usbtest.py`) and
-  `usb-kernel-recover`'s `usb_recover.sh`: POSIX `flock` and `fork`, `/proc`
+  `usb-kernel-recover`'s `usb_recover.sh` and `jlink_reset.py`: POSIX `flock` and `fork`, `/proc`
   and sysfs.
 - `hil`'s `hil_report_notice.py` locks the report writer with `msvcrt` on Windows,
   but its tests and `hil_report_core.py`'s use `fcntl` and skip there.
@@ -202,7 +218,7 @@ Agent collaboration and PRs:
 | [`simplify-gate`](skills/simplify-gate/SKILL.md) | switch the per-repository Codex YAGNI check at Stop (below) | `/simplify-gate status\|on\|off` |
 | [`pr-reply`](skills/pr-reply/SKILL.md) | post PR review replies from a manifest, read each back, resolve verified review threads | `reply.py --pr N --manifest f.json` |
 | [`followup-issue`](skills/followup-issue/SKILL.md) | open a follow-up issue, or comment new evidence on one that covers the topic, read it back, never post twice | `publish.py create --repo o/r --allow-repo o/r --title t --body-file f` |
-| [`fold-commits`](skills/fold-commits/SKILL.md) | fold a branch's unpublished commits into few related units for review, the tip tree unchanged and the old tip kept at `refs/fold/<branch>` | `fold.py plan --base <sha>`, `apply --groups f.json` |
+| [`fold-commits`](skills/fold-commits/SKILL.md) | fold a branch's unpublished commits into few related units for review, the tip tree unchanged and the old tip kept at `refs/fold/<branch>` | `fold.py plan --base <sha>`, `apply --groups f.json`, `recover --head <sha>` |
 | [`pr-babysit`](skills/pr-babysit/SKILL.md) | the fact collectors the pr-babysit workflow runs before it commits a fix | `preflight.py --pr N`, `hooks.py <path>...` |
 | [`pr-review`](skills/pr-review/SKILL.md) | review someone else's PR in one request, such as `/pr-review N auto-post boards: <ids>`: pin it, run the pr-review workflow on the boards named (none by default), leave a pending review for you to submit (or submit it under auto-post); re-review after a push | `prepare.py --pr N` |
 | [`ci-rerun`](skills/ci-rerun/SKILL.md) | read a failed CircleCI job's or Read the Docs build's log, rerun it once after an infra failure | `circleci.py log <job>`, `rerun <job>...`, `rtd.py log <url>` |
@@ -286,8 +302,8 @@ headroom and burn rate (`HEADROOM` in `credit_guard.py`, tuned from
 keeps the last reading, and blocks only when there is none.
 
 A wait sleeps until the latest reset of the full limits, then re-reads usage,
-backing off while a limit stays full; only a successful, still-trusted reading
-below 100% ends it. It is bounded by the hook's registered timeout, passed to
+backing off while a limit stays full or another hook holds the usage lock; only
+a successful, still-trusted reading below 100% ends it. It is bounded by the hook's registered timeout, passed to
 the script as `--timeout N` because a running session keeps the hooks it
 started with: up to eight days (`MAX_WAIT`), less a margin, since Claude Code
 lets a hook that times out or is killed through. A reset beyond that, a usage
@@ -326,7 +342,8 @@ mv $d/settings.json.new $d/settings.json
 ends in AI-agent attribution: an agent co-author, a session trailer or link, a generated-by line (`lib/attribution.py`
 has the rule). `install.py --claude-md` links and registers it with the instructions whose rule it enforces. A mistake
 guard: it judges only literal text it can read; the scripted publishers refuse attribution on their own, and Codex's
-direct commands are not covered.
+direct commands are not covered. A headless chief whose settings do not register it runs all the same, with a warning
+in its `progress.log`.
 
 For a further config dir (`~/.claude-ada` here; the recipe replaces an earlier registration):
 
@@ -414,12 +431,12 @@ whose script is gone: delete the Stop and SessionStart entries that run
 ## Tests
 
 ```sh
-python -X utf8 -m pytest -n auto --dist worksteal -p no:cacheprovider -q tests
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -X utf8 -P -m pytest -p xdist -n auto --dist worksteal -p no:cacheprovider -q tests
 ```
 
 Needs PyYAML, pytest and pytest-xdist; `BUILD.md` is the full contract. The pre-commit hook
-(`pre-commit install`) runs the same command with `-n 8`, well inside pr-babysit's 540 s hook
-deadline; CI shards it across jobs (`.github/workflows/tests.yml`), and `--shard I/K`
+(`pre-commit install`) runs the same command with `-n 8`, which pr-babysit runs detached and waits
+for up to 180 minutes; CI shards it across jobs (`.github/workflows/tests.yml`), and `--shard I/K`
 (`tests/conftest.py`) runs one part of it.
 The suite turns `core.fsmonitor` off for every git it runs (`tests/helpers.py`), so
 Git for Windows' installer option leaves no `git fsmonitor--daemon` behind.

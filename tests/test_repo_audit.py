@@ -429,10 +429,19 @@ class Record(unittest.TestCase):
         self.repo = Repo(self)
         self.base = self.repo.commit({'a.txt': '1\n'})
 
-    def audit(self, moved=False, merge='squash', unchecked_coverage=False, pr_base=None, **fields):
+    def audit(self, moved=False, merge='squash', unchecked_coverage=False, pr_base=None, landed=None, fix=False,
+              **fields):
+        """landed: the reviewed commits land() returned; R is then an empty commit, or a last fix stated reviewed."""
         r = self.repo
         r.git('checkout', '-q', '-b', 'audit')
-        self.reviewed = r.commit({'a.txt': '2\n'})
+        if landed and not fix:
+            r.git('commit', '-q', '--allow-empty', '-m', 'Open the record PR')
+            self.reviewed = r.git('rev-parse', 'HEAD')
+        else:
+            self.reviewed = r.commit({'a.txt': '2\n'})
+        if landed:
+            own = [{'commits': self.reviewed, 'ref': 'closing co-review'}] if fix else []
+            fields['landed'] = {'prs': [1, 2, 3], 'reviewed': landed + own}
         self.run_dir = tmpdir(self) / 'run'
         code, _, err = start(r.path, self.run_dir, '--base', self.base, head='audit')
         self.assertEqual(code, 0, err)
@@ -467,6 +476,25 @@ class Record(unittest.TestCase):
         self.end = r.git('rev-parse', 'HEAD')
         self.hub.pulls[('o/r', 7)] = {'merged': True, 'merge_commit_sha': self.end, 'head': {'sha': self.pr_head}}
         self.hub.comment('o/r', 7, 'alice', validation(self.end, ('suite', 'pass')))
+
+    def land(self):
+        """main as an audit split into PRs leaves it, the tinyusb 0.21.0 one's shape (#674): #1 squashed, #2 an ordinary
+        merge of two commits, #3 rebased as two, then a push of no PR. Returns `reviewed` entries for what the three
+        merge commits do not account for: #3's first commit and the push."""
+        r = self.repo
+        squashed = r.commit({'one.c': '1\n'}, 'Fix one (#1)')
+        r.git('checkout', '-q', '-b', 'two')
+        r.commit({'two.c': '1\n'})
+        r.commit({'two.c': '2\n'})
+        r.git('checkout', '-q', 'main')
+        r.git('merge', '-q', '--no-ff', '-m', 'Merge pull request #2', 'two')
+        merged = r.git('rev-parse', 'HEAD')
+        first = r.commit({'three.c': '1\n'})
+        rebased = r.commit({'three.c': '2\n'})
+        pushed = r.commit({'push.c': '1\n'})
+        for n, sha in ((1, squashed), (2, merged), (3, rebased)):
+            self.hub.pulls[('o/r', n)] = {'merged': True, 'merge_commit_sha': sha}
+        return [{'commits': first, 'ref': 'batch 3'}, {'commits': f'{rebased}..{pushed}', 'ref': 'batch 4'}]
 
     def check(self, repo=None):
         with self.hub.patch():
@@ -514,6 +542,39 @@ class Record(unittest.TestCase):
                          [self.repo.git('rev-parse', 'HEAD^')])
         self.assertNotIn(self.end, (self.pr_head, self.reviewed))
         self.assertStatus('complete')
+
+    def test_a_record_pr_naming_the_merged_prs_is_complete(self):
+        landed = self.land()
+        self.audit(landed=landed)
+        self.assertEqual(self.record()['landed'], {'prs': [1, 2, 3], 'reviewed': landed})
+        self.assertEqual(self.repo.git('diff', '--name-only', 'main^', 'main'), audit.RECORD)
+        self.assertStatus('complete')
+        code, out, err = self.report([{'id': 'suite', 'result': 'pass', 'ref': 'CI run 1'}])
+        self.assertEqual(code, 0, err)
+        self.assertIn('- landed as o/r#1, o/r#2, o/r#3; 2 other reviewed commits or ranges\n', out)
+
+    def test_a_record_pr_holding_a_last_fix_states_it_reviewed(self):
+        self.audit(landed=self.land(), fix=True)
+        self.assertEqual(self.repo.git('diff', '--name-only', 'main^', 'main').split(), [audit.RECORD, 'a.txt'])
+        self.assertStatus('complete')
+
+    def test_a_landed_record_whose_prs_do_not_make_up_the_range_reads_invalid(self):
+        landed, pulls = self.land(), self.hub.pulls
+        self.audit(landed=landed)
+        good = dict(pulls)
+        elsewhere = {'merged': True, 'merge_commit_sha': self.base}
+        for changed, reason in (({1: dict(good[('o/r', 1)], merged=False)}, 'o/r#1 is not merged'),
+                                ({1: None}, 'o/r#1 does not exist'),
+                                ({1: elsewhere}, f'o/r#1 merged as {self.base}, which is not in the reviewed range'),
+                                ({2: good[('o/r', 1)]}, '3 commits in the reviewed range are neither')):
+            with self.subTest(reason):
+                pulls.clear()
+                pulls.update({k: changed.get(k[1], v) for k, v in good.items()})
+                self.assertStatus('invalid', reason)
+        with mock.patch.object(audit, 'gh', side_effect=lambda args: (1, '', 'gh: (HTTP 503)')
+                               if args[-1].endswith('/pulls/2') else self.hub.gh(args)):
+            code, _, err = run(audit.main, 'check', '--repo', str(self.repo.path), '--head', 'main')
+        self.assertEqual((code, 'HTTP 503' in err), (2, True))      # unread is no verdict
 
     def test_a_pr_head_absent_here_is_fetched_from_the_recorded_repository(self):
         self.audit()
@@ -1274,6 +1335,50 @@ class Finish(unittest.TestCase):
         for bad, reason in (({}, 'decisions[0]: missing id'), ({'id': ['d1']}, "decisions[0].id: not an id: ['d1']")):
             self.refused(reason, decisions=[{**bad, 'text': 't', 'status': 'superseded', 'by': 'd2'},
                                             {'id': 'd2', 'text': 't', 'status': 'new'}])
+
+    def test_landed_prs_and_reviewed_commits_must_make_up_the_range(self):
+        for landed, reason in (([], 'landed: not an object'),
+                               ({'prs': [], 'reviewed': []}, 'landed.prs: not a non-empty list of PR numbers'),
+                               ({'prs': ['1'], 'reviewed': []}, 'landed.prs: not a non-empty list of PR numbers'),
+                               ({'prs': [1]}, 'landed: missing reviewed'),
+                               ({'prs': [1], 'reviewed': [{'commits': 'main', 'ref': 'x'}]},
+                                'landed.reviewed[0].commits: not a full SHA or <SHA>..<SHA>')):
+            with self.subTest(reason):
+                self.refused(reason, landed=landed)
+        self.hub.pulls[('o/r', 1)] = {'merged': True, 'merge_commit_sha': self.head}
+        stray = self.repo.git('commit-tree', '-m', 'stray', f'{self.head}^{{tree}}', '-p', self.root)
+        for commits in (f'{self.root}..{self.head}', self.root, stray, '1' * 40, f'{self.head}..{self.base}'):
+            with self.subTest(commits):
+                self.refused(f'landed.reviewed: {commits} is not in the reviewed range',
+                             landed={'prs': [1], 'reviewed': [{'commits': commits, 'ref': 'x'}]})
+        head = self.repo.commit({'b.txt': 'b\n'})
+        self.hub.pulls[('o/r', 7)] = open_pr(head)
+        fields = {'prs': [1], 'reviewed': []}
+        code, _, err = self.finish(review(self.base, head, landed=fields), head)
+        self.assertEqual(code, 2, err)
+        self.assertIn('landed: 1 commits in the reviewed range are neither a named PR\'s merge nor stated reviewed: '
+                      f'{head[:12]}', err)
+        fields['reviewed'].append({'commits': f'{self.base}..{head}', 'ref': 'batch 1'})
+        code, _, err = self.finish(review(self.base, head, landed=fields), head)
+        self.assertEqual(code, 0, err)
+
+    def test_only_a_commit_that_is_itself_empty_needs_no_statement(self):
+        self.repo.git('checkout', '-q', 'main')
+        self.repo.git('merge', '-q', '--ff-only', 'audit')
+        self.hub.branch(self.repo, 'main')
+        self.repo.git('checkout', '-q', 'audit')
+        self.hub.pulls[('o/r', 1)] = {'merged': True, 'merge_commit_sha': self.head}
+        self.repo.git('commit', '-q', '--allow-empty', '-m', 'Open the record PR')
+        changed = self.repo.commit({'a.txt': '3\n'})
+        reverted = self.repo.commit({'a.txt': '2\n'})         # R has M's tree again
+        self.hub.pulls[('o/r', 7)] = open_pr(reverted)
+        code, _, err = self.finish(review(self.base, reverted, landed={'prs': [1], 'reviewed': []}), reverted)
+        self.assertEqual(code, 2, err)
+        self.assertIn(f'landed: 2 commits in the reviewed range are neither a named PR\'s merge nor stated reviewed: '
+                      f'{reverted[:12]}, {changed[:12]}\n', err)
+        stated = [{'commits': c, 'ref': 'closing co-review'} for c in (changed, reverted)]
+        code, _, err = self.finish(review(self.base, reverted, landed={'prs': [1], 'reviewed': stated}), reverted)
+        self.assertEqual(code, 0, err)
 
     def test_the_coverage_ledger_must_match_every_changed_path(self):
         r = self.repo

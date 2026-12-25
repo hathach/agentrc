@@ -1515,6 +1515,35 @@ class RunTracked(unittest.TestCase):
         self.assertEqual(res['bad'][1:], ['done', None])
         self.assertEqual(res['files'], [])
 
+    def test_a_sigchld_another_thread_discards_does_not_cost_reap_until_its_budget(self):
+        res = self.child("""
+            threading.Thread(target=threading.Event().wait, daemon=True).start()     # SIGCHLD unblocked in it
+            r, w = os.pipe()
+            if (pid := os.fork()) == 0:
+                os.close(w)
+                os.read(r, 1)
+                os._exit(0)
+            real, looks = os.waitpid, []
+
+            def waitpid(*args):
+                got = real(*args)
+                looks.append(got[0])
+                if len(looks) == 1:      # reap_until's empty look: the child exits before its wait
+                    os.close(w)
+                    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                    end = time.monotonic() + 10
+                    while signal.SIGCHLD in signal.sigpending() and time.monotonic() < end:
+                        time.sleep(0.005)
+                    looks.append('discarded' if signal.SIGCHLD not in signal.sigpending() else 'pending')
+                return got
+            os.waitpid = waitpid
+            began = time.monotonic()
+            done = hp.reap_until(began + 30)
+            report(done=done, took=time.monotonic() - began, looks=looks[:2])
+        """)
+        self.assertEqual((res['done'], res['looks']), (True, [0, 'discarded']))
+        self.assertLess(res['took'], 20, 'it slept out its budget')
+
     def test_a_descendant_left_behind_is_pending_until_it_ends(self):
         res = self.child("""
             r = hp.run_tracked('sleep 30 </dev/null >/dev/null 2>&1 & echo $!', timeout=20, settle=0.5, state_dir=S)

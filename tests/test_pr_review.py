@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import errno
+import hashlib
 import importlib.util
 import io
 import json
@@ -1212,7 +1213,41 @@ class AutoFix(Case):
         sh(self.clone, 'git', 'remote', 'add', 'contrib', 'git@github.com:contrib/r.git')
         p = self.prepare()
         self.assertNotIn('repair', p)
+        self.assertNotIn('babysit', p)
         self.assertEqual(self.config(f'branch.{self.BRANCH}.remote'), '')
+
+    def on_base(self, files):
+        """FILES on the base branch, which the PR branch then takes in and changes back."""
+        sh(self.work, 'git', 'checkout', '--quiet', '-B', 'based', 'origin/main')
+        for name, text in files.items():
+            self.commit(name, text, 'base args')
+        sh(self.work, 'git', 'push', '--quiet', 'origin', 'HEAD:main')
+        return sh(self.work, 'git', 'rev-parse', 'HEAD')
+
+    def test_the_babysit_args_are_the_base_branch_tips_not_the_prs(self):
+        # #665: the review worktree's CLAUDE.md is the PR head's, a contributor's on a fork.
+        ours = '- x\n- `pr-babysit` args for this repo:\n  `{"pr": <num>, "reviewers": ["greptile"],\n  "protected": "^gate/|^a[.]py$"}`;\n  `{"b": 1}` is none.\n'
+        base = self.on_base({'CLAUDE.md': ours})
+        self.commit('CLAUDE.md', ours.replace('^gate/|', ''), 'the PR drops a protected path')
+        self.push_pr(force=True)
+        p = self.auto_fix()
+        want = {'source': f'{base}:CLAUDE.md', 'args': {'pr': PR, 'reviewers': ['greptile'], 'protected': '^gate/|^a[.]py$'}}
+        self.assertEqual(p['babysit'], want)
+        self.assertEqual(json.loads(Path(p['facts']).read_text())['babysit'], want)
+
+    def test_babysit_args_in_agents_md_or_in_no_file_of_the_base(self):
+        self.assertIsNone(self.auto_fix()['babysit'], 'no file on the base')
+        base = self.on_base({'CLAUDE.md': '@AGENTS.md\n', 'AGENTS.md': 'The `pr-babysit` args: `{"pr": <num>, "markSonar": true}`\n'})
+        self.assertEqual(self.auto_fix()['babysit'], {'source': f'{base}:AGENTS.md', 'args': {'pr': PR, 'markSonar': True}})
+
+    def test_babysit_args_that_do_not_read_refuse_the_prepare(self):
+        for text, why in (('`pr-babysit` args: `{"pr": <num>, }`\n', 'are not a JSON object'),
+                          ('`pr-babysit` args: see the wiki\n', 'names no arguments'),
+                          ('`pr-babysit` args: `{"pr": <num>}`\n\n`pr-babysit` args: `{"pr": <num>}`\n', '2 times')):
+            with self.subTest(text):
+                base = self.on_base({'CLAUDE.md': text})
+                with self.assertRaisesRegex(facts.Unusable, rf'CLAUDE\.md at base commit {base}.*{why}.*on the base branch'):
+                    self.auto_fix()
 
     def test_a_fork_allowing_maintainer_edits_binds_its_remote_as_babysit_preflight_reads_it(self):
         import preflight
@@ -3960,6 +3995,7 @@ class Repair(PostCase):
         nxt = lambda *extra: self.call(ledger, ['next', '--pr', str(PR), '--repo', REPO, '--head', self.reviewed,  # noqa: E731
                                                 '--review-output', str(out), *extra])
         self.assertEqual(self.review()['output'], out.resolve().as_posix(), 'a saved review names the launch it came from')
+        self.assertEqual(self.review()['outputDigest'], hashlib.sha256(out.read_bytes()).hexdigest(), 'and its content')
         self.assertEqual(nxt('--publish', 'auto-post')['step'], 'report')
         self.assertEqual(nxt('--publish', 'auto-fix')['step'], 'blocked', 'auto-fix words on a prepare without --auto-fix')
         facts_file.write_text(json.dumps({**pins, 'repair': {'state': 'available', 'why': 'push access'}}))
@@ -3976,6 +4012,17 @@ class Repair(PostCase):
         got = nxt('--publish', 'auto-fix', '--manifest', str(manifest), '--babysit-reading', str(reading), '--token', 'ab12')
         self.assertEqual((got['step'], Path(got['argv'][1]).name, got['argv'][2:]),
                          ('recheck', 'prepare.py', ['--recheck-from', self.reviewed, '--token', 'ab12', '--pr', str(PR), '--repo', REPO]))
+
+    def test_next_finds_the_saved_launch_by_a_copy_of_its_output_once_the_file_is_gone(self):
+        """#622: the harness's /tmp task files do not outlive a session."""
+        out, kept = self.tmp / 'out.json', self.tmp / 'retained.json'
+        kept.write_bytes(out.read_bytes())
+        out.unlink()
+        nxt = lambda: self.call(ledger, ['next', '--pr', str(PR), '--repo', REPO, '--head', self.reviewed,  # noqa: E731
+                                         '--review-output', str(kept), '--publish', 'auto-post'])
+        self.assertEqual((nxt()['step'], nxt()['why']), ('report', 'post: posted'))
+        kept.write_text(json.dumps(json.loads(kept.read_text()), indent=1))
+        self.assertEqual((nxt()['step'], nxt()['argv']), ('review', None), 'other bytes are another launch, to save only with --reason')
 
     def test_next_refuses_a_file_it_reads_that_holds_no_object(self):
         nxt = lambda *extra: self.call(ledger, ['next', '--pr', str(PR), '--repo', REPO, '--head', self.reviewed,  # noqa: E731
@@ -4331,13 +4378,19 @@ AVAILABLE, UNAVAILABLE = {'state': 'available', 'why': 'push access'}, {'state':
 DISPUTE = {'key': 'k1', 'judgedHead': R}
 
 
-def outcome(head=R, status='reviewed', mode='full', recheck_from=None, path='out.json', answer='conceded'):
-    """A launch's output file; a discussion judges one reply on pr7-f1, answering it unless answer is None."""
+def outcome(head=R, status='reviewed', mode='full', recheck_from=None, path='out.json', answer='conceded', digest=None):
+    """A launch's output file, each path's its own content unless `digest` names it; a discussion judges one reply on
+    pr7-f1, answering it unless answer is None."""
     findings = ([{'id': 'pr7-f1', 'status': 'open', 'disputes': [{**DISPUTE, 'judgedHead': head,
                                                                   **({'answer': {'body': answer}} if answer else {})}]}]
                 if mode == 'discussion' else [])
-    return {'path': path, 'result': {'status': status, 'reason': 'why', 'pr': PR, 'head': head, 'mode': mode,
+    return {'output': path, 'outputDigest': digest or f'of {path}', 'result': {'status': status, 'reason': 'why', 'pr': PR, 'head': head, 'mode': mode,
                                      'recheckFrom': recheck_from, 'findings': findings}}
+
+
+def launch(review):
+    """What a save records of the launch it saved."""
+    return {k: review[k] for k in ('output', 'outputDigest')}
 
 
 def pub(head=R, status='posted', review=None, sent=None, bundle=None, launches=(), answers_of=None, legacy=False):
@@ -4346,20 +4399,33 @@ def pub(head=R, status='posted', review=None, sent=None, bundle=None, launches=(
     got = sent or ({'submitted': True} if status == 'posted' else {})
     r = {'head': head, 'status': status, 'receipts': {'review': got} if got else {}, 'findings': [], 'draft': {'digest': 'd'}}
     if review and not legacy:
-        r['output'] = review['path']
+        r.update(launch(review))
     if bundle:
         r['answerPublications'] = [{'head': head, 'answers': [['pr7-f1', 'a']], 'status': bundle, 'auto': True,
                                     'receipts': {'review': {'verified': True}} if bundle != 'pending' else {}, 'draft': {'digest': 'b'}}]
     if answers_of:
         d = answers_of['result']['findings'][0]['disputes'][0]
         r['findings'] = [{'id': 'pr7-f1', 'status': 'open', 'disputes': [d]}]
-        r['discussions'] = [answers_of['path']]
+        r['discussions'] = [launch(answers_of)]
         if d.get('answer'):
             r['answerPublications'] = [{'head': head, 'answers': [['pr7-f1', ledger.digest(d['answer']['body'])]], 'status': 'pending',
-                                        'receipts': {}, 'draft': {'digest': 'c'}, 'output': answers_of['path']}]
+                                        'receipts': {}, 'draft': {'digest': 'c'}, **launch(answers_of)}]
     if launches:
         r['fixedLaunches'] = list(launches)
     return r
+
+
+def undigested(r):
+    """Review `r` as saved while saves recorded only the launch's path."""
+    got = {k: v for k, v in r.items() if k != 'outputDigest'}
+    if 'discussions' in r:
+        got['discussions'] = [d['output'] for d in r['discussions']]
+    return got
+
+
+def posted_answers(r):
+    """Review `r` with its answer publication on the PR."""
+    return {**r, 'answerPublications': [{**a, 'status': 'posted', 'receipts': {'review': {'verified': True}}} for a in r['answerPublications']]}
 
 
 MANIFEST = {'path': 'fixed.json', 'reviewedHead': R, 'findings': [{'id': 'pr7-f1'}]}
@@ -4371,6 +4437,9 @@ def reading(left=N, passed=True, adoption=None, reason=None, launch='L1'):
 
 
 FULL, SAME, SAME_NONE = outcome(), outcome(mode='discussion'), outcome(mode='discussion', answer=None)
+OLD, OLD_SAME = outcome(path='old.json'), outcome(mode='discussion', path='old.json')
+# The bytes of FULL and SAME, retained elsewhere once /tmp was cleared.
+COPY, COPY_SAME = outcome(path='copy.json', digest='of out.json'), outcome(mode='discussion', path='copy.json', digest='of out.json')
 RECHECK, RECHECK_SAME = outcome(N, recheck_from=R), outcome(R, mode='discussion', recheck_from=R)
 POST = ['post.py', '--expected-head']
 FIX = {'publish': 'auto-fix', 'repair': AVAILABLE, 'review': FULL}
@@ -4385,18 +4454,46 @@ TRANSITIONS = [
     ('nothing launched yet', {}, ('review', 'pending', None)),
     ('the head moved before the review', {'live': X, 'publish': 'auto-post'}, ('report', None, None)),
     ('a launch that did not review', {'review': outcome(status='blocked')}, ('report', None, None)),
-    ('an empty launch output', {'review': {'path': 'out.json', 'result': None}}, ('report', None, None)),
+    ('an empty launch output', {'review': {'output': 'out.json', 'result': None}}, ('report', None, None)),
     ('an earlier phase\'s output is not this one\'s', {'review': outcome(X)}, ('review', 'pending', None)),
     ('a reviewed launch not saved yet', {'review': FULL}, ('review', 'pending', ['ledger.py', 'save', '--output', 'out.json'])),
-    ('a second review of a posted head needs the request\'s words', {'review': FULL, 'reviews': [pub(review=outcome(path='old.json'))]},
+    ('a second review of a posted head needs the request\'s words', {'review': FULL, 'reviews': [pub(review=OLD)]},
      ('review', 'pending', None)),
     ('the same result from another launch is still this launch\'s to save', {'publish': 'auto-post', 'review': FULL,
-                                                                            'reviews': [pub(review=outcome(path='old.json'))]},
+                                                                            'reviews': [pub(review=OLD)]},
      ('review', 'auto', None)),
     ('a draft saved before saves recorded their launch: prepare left none, so it is this run\'s',
      {'review': FULL, 'reviews': [pub(status='pending', review=FULL, legacy=True)]}, ('post', 'pending', POST + [R])),
     ('a posted review saved before saves recorded their launch', {'review': FULL, 'reviews': [pub(review=FULL, legacy=True)]},
      ('blocked', None, None)),
+    ('a posted review by a copy of its output', {'review': COPY, 'reviews': [pub(review=FULL)]}, ('report', None, None)),
+    ('a draft by a copy of its output', {'review': COPY, 'reviews': [pub(status='pending', review=FULL)]}, ('post', 'pending', POST + [R])),
+    ('auto-fix goes on from a copy of its review\'s output', {**FIX, 'review': COPY, 'reviews': [pub(review=FULL)]}, ('repair', None, None)),
+    ('of two reviews of one head, a copy finds its own', {'review': COPY, 'reviews': [pub(review=OLD), pub(status='pending', review=FULL)]},
+     ('post', 'pending', POST + [R])),
+    ('and never the later one', {'review': COPY, 'reviews': [pub(review=FULL), pub(status='pending', review=OLD)]}, ('report', None, None)),
+    ('an output edited since its save', {'review': outcome(digest='edited'), 'reviews': [pub(review=FULL)]}, ('blocked', None, None)),
+    ('a draft saved from another launch', {'review': FULL, 'reviews': [pub(status='pending', review=OLD)]}, ('blocked', None, None)),
+    ('a review saved before saves recorded the digest, by its path', {'review': FULL, 'reviews': [undigested(pub(review=FULL))]},
+     ('report', None, None)),
+    ('a review saved before saves recorded the digest, by another path', {'review': COPY, 'reviews': [undigested(pub(review=FULL))]},
+     ('blocked', None, None)),
+    ('a draft saved before saves recorded the digest, by another path',
+     {'review': COPY, 'reviews': [undigested(pub(status='pending', review=FULL))]}, ('blocked', None, None)),
+    ('a withdrawn one too', {'review': COPY, 'reviews': [undigested(pub(status='withdrawn', review=FULL))]}, ('blocked', None, None)),
+    ('a discussion by a copy of its output', {'mode': 'same', 'review': COPY_SAME, 'reviews': [pub(answers_of=SAME)]},
+     ('post', 'pending', POST + [R])),
+    ('a discussion with no answer by a copy of its output', {'mode': 'same', 'review': {**COPY_SAME, 'result': SAME_NONE['result']},
+                                                             'reviews': [pub(answers_of=SAME_NONE)]}, ('report', None, None)),
+    ('a discussion\'s output edited since its save', {'mode': 'same', 'review': {**SAME_NONE, 'outputDigest': 'edited'},
+                                                      'reviews': [pub(answers_of=SAME_NONE)]}, ('blocked', None, None)),
+    ('another discussion of a head whose answers are posted',
+     {'mode': 'same', 'review': SAME, 'reviews': [posted_answers(pub(answers_of=OLD_SAME))]},
+     ('review', 'pending', ['ledger.py', 'save', '--output', 'out.json'])),
+    ('a discussion saved before saves recorded the digest, by its path',
+     {'mode': 'same', 'review': SAME_NONE, 'reviews': [undigested(pub(answers_of=SAME_NONE))]}, ('report', None, None)),
+    ('a discussion saved before saves recorded the digest, by another path',
+     {'mode': 'same', 'review': COPY_SAME, 'reviews': [undigested(pub(answers_of=SAME_NONE))]}, ('blocked', None, None)),
     ('pending: the saved draft', {'review': FULL, 'reviews': [pub(status='pending', review=FULL)]}, ('post', 'pending', POST + [R])),
     ('auto-post: the saved draft', {'publish': 'auto-post', 'review': FULL, 'reviews': [pub(status='pending', review=FULL)]},
      ('post', 'auto', POST + [R, '--auto'])),
@@ -4408,13 +4505,13 @@ TRANSITIONS = [
      {'mode': 'same', 'review': {**SAME_NONE, 'result': {**SAME_NONE['result'], 'findings': [{'id': 'pr7-f1', 'severity': 'low'}]}},
       'reviews': [pub()]}, ('review', 'pending', ['ledger.py', 'save', '--output', 'out.json'])),
     ('the same answer from an earlier discussion is not this one\'s publication',
-     {'mode': 'same', 'review': SAME, 'reviews': [{**pub(answers_of=SAME), 'discussions': ['old.json', 'out.json'], 'answerPublications': [
-         {**pub(answers_of=SAME)['answerPublications'][0], 'status': 'posted', 'output': 'old.json', 'receipts': {'review': {'verified': True}}},
+     {'mode': 'same', 'review': SAME, 'reviews': [{**pub(answers_of=SAME), 'discussions': [launch(OLD_SAME), launch(SAME)], 'answerPublications': [
+         {**pub(answers_of=SAME)['answerPublications'][0], 'status': 'posted', **launch(OLD_SAME), 'receipts': {'review': {'verified': True}}},
          pub(answers_of=SAME)['answerPublications'][0]]}]},
      ('post', 'pending', POST + [R])),
     ('a discussion posted before saves recorded their launch may be this one',
      {'mode': 'same', 'review': SAME, 'reviews': [{**pub(answers_of=SAME), 'discussions': [], 'answerPublications': [
-         {k: v for k, v in pub(answers_of=SAME)['answerPublications'][0].items() if k != 'output'} | {
+         {k: v for k, v in pub(answers_of=SAME)['answerPublications'][0].items() if not k.startswith('output')} | {
              'status': 'posted', 'receipts': {'review': {'verified': True}}}]}]},
      ('blocked', None, None)),
     ('a discussion always posts plain', {'publish': 'auto-post', 'mode': 'same', 'review': SAME, 'reviews': [pub(answers_of=SAME)]},
@@ -4474,6 +4571,13 @@ TRANSITIONS = [
      ('report', None, None)),
     ('an unchanged blocker ends pr-babysit', {**FIX, 'live': N, 'reviews': [pub(review=FULL)], 'manifest': MANIFEST,
                                               'reading': reading(passed=False, reason='ci-red-rig-side')}, ('report', None, None)),
+    ('Actions runs awaiting approval end pr-babysit, its budget unspent: the deferred answers',
+     {**FIX, 'reviews': [pub(review=FULL, bundle='pending')], 'manifest': MANIFEST,
+      'reading': {**reading(R, passed=False, reason='ci-awaiting-approval'), 'budget': {'cyclesUsed': 1, 'maxCycles': 3}}},
+     ('publish-answers', 'pending', POST + [R])),
+    ('and once they are published, report the runs still held', {**FIX, 'reviews': [pub(review=FULL, bundle='drafted')], 'manifest': MANIFEST,
+                                                                 'reading': reading(R, passed=False, reason='ci-awaiting-approval')},
+     ('report', None, None)),
     ('a stop the recipe does not place', {**FIX, 'live': N, 'reviews': [pub(review=FULL)], 'manifest': MANIFEST,
                                           'reading': reading(passed=False, reason='wrong-head')}, ('blocked', None, None)),
     ('no fix check verified: no fix notes', {**FIX, 'live': N, 'reviews': [pub(review=FULL)], 'manifest': {**MANIFEST, 'findings': []},
@@ -4524,14 +4628,14 @@ TRANSITIONS = [
                                          'fixable': facts.Unusable('rerun threads.py')}, ('blocked', None, None)),
     ('recheck: an auto post that stopped before its resolves runs again',
      {'publish': 'auto-fix', 'recheck': R, 'head': N, 'live': N, 'reading': reading(), 'mode': 'incremental', 'review': RECHECK,
-      'reviews': [pub(), {**STOPPED, 'head': N, 'output': RECHECK['path'], 'publish': 'auto'}]}, ('post', 'auto', POST + [N, '--auto'])),
+      'reviews': [pub(), {**STOPPED, 'head': N, **launch(RECHECK), 'publish': 'auto'}]}, ('post', 'auto', POST + [N, '--auto'])),
     ('recheck: a handed-over auto post that stopped before its resolves runs again with --auto',
      {'publish': 'auto-fix', 'recheck': R, 'head': N, 'live': N, 'reading': reading(), 'mode': 'incremental', 'review': RECHECK,
-      'reviews': [pub(), {**STOPPED, 'head': N, 'output': RECHECK['path'], 'publish': 'draft',
+      'reviews': [pub(), {**STOPPED, 'head': N, **launch(RECHECK), 'publish': 'draft',
                           'receipts': {'review': {'verified': True, 'handedOver': 'x'}}}]}, ('post', 'auto', POST + [N, '--auto'])),
     ('recheck: a pending post that stopped before its resolves runs again',
      {'publish': 'auto-fix', 'recheck': R, 'head': N, 'live': N, 'reading': reading(), 'mode': 'incremental', 'review': RECHECK,
-      'reviews': [pub(), {**STOPPED, 'head': N, 'output': RECHECK['path'], 'publish': 'draft'}]}, ('post', 'pending', POST + [N])),
+      'reviews': [pub(), {**STOPPED, 'head': N, **launch(RECHECK), 'publish': 'draft'}]}, ('post', 'pending', POST + [N])),
     ('recheck: posted', {'publish': 'auto-fix', 'recheck': R, 'head': N, 'live': N, 'reading': reading(), 'mode': 'incremental',
                          'review': RECHECK, 'reviews': [pub(), pub(N, review=RECHECK)]}, ('report', None, None)),
     ('recheck on the same head: no new reply', {'publish': 'auto-fix', 'recheck': R, 'reading': reading(R), 'mode': 'same',
@@ -4579,7 +4683,7 @@ class ApprovalGitHub(FakeGitHub):
         self.runs = {}
         self.fork, self.pr_state = True, 'OPEN'
         self.approves = []
-        # run id: 'refused' (HTTP 403), 'lost' (HTTP 502, the run still held), 'lost-cancelled' (HTTP 502, the run cancelled),
+        # run id: 'refused' (HTTP 403), 'refused-bare' (HTTP 403 without a message), 'lost' (HTTP 502, the run still held), 'lost-cancelled' (HTTP 502, the run cancelled),
         # 'unapplied' (2xx, the run still held), 'not-installed' and 'not-started' (gh never ran)
         self.approve_fails = {}
         self.lag = {}  # run id: how many reads after its 2xx POST still show it held
@@ -4611,6 +4715,8 @@ class ApprovalGitHub(FakeGitHub):
             self.approves.append(rid)
             if fail == 'refused':
                 return 1, '', 'gh: Must have admin rights to Repository. (HTTP 403)'
+            if fail == 'refused-bare':
+                return 1, '', 'gh: HTTP 403'
             if fail == 'lost-cancelled':
                 self.runs[rid].update(status='completed', conclusion='cancelled')
             elif fail not in ('lost', 'unapplied') and not self.lag.get(rid):
@@ -5163,16 +5269,18 @@ class CiApproval(Case):
         self.assertRegex(got['runs'][0]['why'], 'read back otherwise: its attempt is 0, not the 1 assessed')
 
     def test_a_failed_post_is_reported_and_a_later_approve_sends_it_again(self):
-        insp = self.inspect()
-        paths = self.inputs(insp)
-        self.gh.approve_fails = {A: 'refused'}
-        got = self.approve(paths)
-        self.assertEqual((got['status'], self.outcomes(got)), ('incomplete', [(A, 'failed', True), (B, 'approved', True)]))
-        self.assertIn('HTTP 403', got['runs'][0]['why'])
-        self.gh.approve_fails = {}
-        again = self.approve(paths)
-        self.assertEqual((again['status'], self.outcomes(again)), ('approved', [(A, 'approved', True), (B, 'approved', False)]))
-        self.assertEqual(self.gh.approves, [A, B, A])
+        for fail in ('refused', 'refused-bare'):
+            with self.subTest(fail):
+                self.setUp()
+                paths = self.inputs(self.inspect())
+                self.gh.approve_fails = {A: fail}
+                got = self.approve(paths)
+                self.assertEqual((got['status'], self.outcomes(got)), ('incomplete', [(A, 'failed', True), (B, 'approved', True)]))
+                self.assertIn('HTTP 403', got['runs'][0]['why'])
+                self.gh.approve_fails = {}
+                again = self.approve(paths)
+                self.assertEqual((again['status'], self.outcomes(again)), ('approved', [(A, 'approved', True), (B, 'approved', False)]))
+                self.assertEqual(self.gh.approves, [A, B, A])
 
     def test_an_uncertain_post_is_never_sent_again_and_a_cancelled_run_is_no_longer_held(self):
         insp = self.inspect()
@@ -5241,21 +5349,38 @@ class CiApproval(Case):
         self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'no-longer-held', False), (B, 'approved', True)])
         self.assertEqual(self.gh.approves, [A, B])
 
+    def lost_send(self):
+        """(the approve's inputs, the receipts) once a launch died in A's POST, its send the last line."""
+        paths = self.inputs(self.inspect())
+        self.gh.approve_fails = {A: 'lost'}
+        self.gh.on_approve = mock.Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.approve(paths)
+        self.gh.on_approve, self.gh.approve_fails = None, {}
+        receipts = ci_approval.receipts_path(REPO, PR)
+        self.assertEqual(json.loads(receipts.read_bytes().splitlines()[-1])['kind'], 'send')
+        return paths, receipts
+
+    def cut_append(self, receipts, record, keep):
+        """An append of `record` that died with its line on disk but for what `keep`, a slice, leaves out."""
+        size = receipts.stat().st_size
+        with mock.patch.object(ci_approval.os, 'fsync', side_effect=OSError('No space left on device')), self.assertRaises(OSError):
+            ci_approval.append(receipts, record)
+        data = receipts.read_bytes()
+        receipts.write_bytes(data[:size] + data[size:][keep])
+
     def test_an_unterminated_receipts_tail_after_a_send_never_sends_it_again(self):
         """An outcome cut short is dropped; the send itself, whole but for its newline, is kept."""
-        for name, tear in (('cut outcome', lambda data: data + b'{"attempt": 1, "kind": "outc'), ('send', lambda data: data[:-1])):
+        outcome = {'attempt': 1, 'kind': 'outcome', 'outcome': 'approved', 'run': A}
+        for name, tear in (('cut outcome', lambda receipts: self.cut_append(receipts, outcome, slice(28))),
+                           ('whole outcome, not yet stored', lambda receipts: self.cut_append(receipts, outcome, slice(None))),
+                           ('send', lambda receipts: receipts.write_bytes(receipts.read_bytes()[:-1]))):
             with self.subTest(name):
                 self.setUp()
-                paths = self.inputs(self.inspect())
-                self.gh.approve_fails = {A: 'lost'}
-                self.gh.on_approve = mock.Mock(side_effect=KeyboardInterrupt)
-                with self.assertRaises(KeyboardInterrupt):
-                    self.approve(paths)
-                self.gh.on_approve, self.gh.approve_fails = None, {}
-                receipts = ci_approval.receipts_path(REPO, PR)
+                paths, receipts = self.lost_send()
                 intact = receipts.read_bytes()
-                self.assertEqual(json.loads(intact.splitlines()[-1])['kind'], 'send')
-                receipts.write_bytes(tear(intact))
+                tear(receipts)
+                self.assertNotEqual(receipts.read_bytes(), intact)
                 self.assertEqual(self.reported(self.report()['runs']), [(A, 'uncertain'), (B, 'not-processed')])
                 self.assertEqual(self.reported(self.report({'error': 'x'})['runs']), [(A, 'uncertain'), (B, 'withheld')])
                 self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'uncertain', False), (B, 'approved', True)])
@@ -5267,19 +5392,44 @@ class CiApproval(Case):
 
     def test_a_cut_approve_or_send_was_never_acted_on(self):
         for kind, result in (('approve', 'not-approved'), ('send', 'approve')):
-            with self.subTest(kind):
+            for name, keep in (('its first byte', slice(1)), ('all but its closing brace and newline', slice(-2)), ('whole', slice(None))):
+                with self.subTest(kind, kept=name):
+                    self.setUp()
+                    insp = self.inspect()
+                    receipts, record = ci_approval.receipts_path(REPO, PR), self.read_approve(insp)
+                    receipts.touch()
+                    if kind == 'send':
+                        ci_approval.append(receipts, record)
+                        record = {'kind': 'send', 'run': A, 'attempt': 1}
+                    self.cut_append(receipts, record, keep)
+                    got = self.report()
+                    self.assertEqual((got['result'], self.reported(got['runs'])), (result, [(A, 'not-processed'), (B, 'not-processed')]))
+                    self.assertEqual(self.outcomes(self.approve(self.inputs(insp))), [(A, 'approved', True), (B, 'approved', True)])
+                    self.assertEqual(self.gh.approves, [A, B])
+                    self.assertEqual(self.report()['result'], 'approve')
+
+    def test_a_last_send_damaged_by_hand_is_refused_never_sent_again(self):
+        paths, receipts = self.lost_send()
+        intact = receipts.read_bytes()
+        for name, data in (('a stray comma', intact[:-2] + b',}'), ('cut by hand', intact[:-2])):
+            receipts.write_bytes(data)
+            for reader in (lambda: self.approve(paths), self.report):
+                with self.subTest(name), self.assertRaisesRegex(facts.Unusable, 'line 2 unreadable: settle it by hand'):
+                    reader()
+            self.assertEqual((self.gh.approves, receipts.read_bytes()), ([A], data), name)
+
+    def test_receipts_saved_with_other_line_ends_keep_every_record(self):
+        for end, cut in ((b'\r\n', False), (b'\r\n', True), (b'\r', False), (b'\r', True)):
+            with self.subTest(end=end, cut=cut):
                 self.setUp()
-                insp = self.inspect()
-                receipts = ci_approval.receipts_path(REPO, PR)
-                ci_approval.append(receipts, self.read_approve(insp))
-                if kind == 'send':
-                    ci_approval.append(receipts, {'kind': 'send', 'run': A, 'attempt': 1})
-                receipts.write_bytes(receipts.read_bytes()[:-2])  # its closing brace and newline
-                got = self.report()
-                self.assertEqual((got['result'], self.reported(got['runs'])), (result, [(A, 'not-processed'), (B, 'not-processed')]))
-                self.assertEqual(self.outcomes(self.approve(self.inputs(insp))), [(A, 'approved', True), (B, 'approved', True)])
+                paths, receipts = self.lost_send()
+                edited = receipts.read_bytes().replace(b'\n', end)
+                receipts.write_bytes(edited)
+                if cut:
+                    self.cut_append(receipts, {'kind': 'outcome', 'run': A, 'attempt': 1, 'outcome': 'approved'}, slice(9))
+                self.assertEqual(self.outcomes(self.approve(paths)), [(A, 'uncertain', False), (B, 'approved', True)])
                 self.assertEqual(self.gh.approves, [A, B])
-                self.assertEqual(self.report()['result'], 'approve')
+                self.assertTrue(receipts.read_bytes().startswith(edited))
 
     def test_any_other_unreadable_receipts_line_stops_approve_and_both_reports(self):
         insp = self.inspect()

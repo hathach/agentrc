@@ -250,7 +250,10 @@ def mismatch(recorded, ident, commit=True, *, check_drift=True):
 
 def stage(ident, into, *, name=STAGED):
     """Copy `ident`'s closure into <into>/<name> (default .agentrc), with its manifest, checking each copy against
-    the frozen digest; {into-relative path: sha256}, the manifest included. `name` is one plain directory name."""
+    the frozen digest; {into-relative path: sha256}, the manifest included. Refuses a `name` that is not one plain
+    directory name."""
+    if not _safe_rel(name) or PurePosixPath(name).parts != (name,):
+        raise SourceError(f'{name!r} is not one plain directory name')
     dest = Path(into) / name
     if os.path.lexists(dest):
         raise SourceError(f'{dest} exists: a staged tree is written once')

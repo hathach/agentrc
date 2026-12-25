@@ -146,7 +146,8 @@ sudo <skill dir>/scripts/usb_recover.sh unshield <busport> $$  # restore the rec
 
 **Rung 1 — wedged DUT: reset it through its own probe.** The contract's Recovery
 names the board's recovery flasher (its `flasher_recover`, else its primary flasher, both
-from agentrc's board registry, `hil` skill) and the probe serial. A convoy-safe one (section 2) needs no shield; for openocd:
+from agentrc's board registry, `hil` skill) and the probe serial. A convoy-safe one (section 2) needs no shield, so a
+J-Link board with a `flasher_recover` goes there first, not to JLinkExe below; for openocd:
 
 ```bash
 openocd -c "tcl_port disabled" -c "gdb_port disabled" -c "telnet_port disabled" \
@@ -168,12 +169,14 @@ and blocks on a wedged one. Take the probe's bus-port from udev's record, never 
 `serial` attribute, which is read under the device lock:
 
 ```bash
-for d in /sys/bus/usb/devices/[0-9]*-*/; do
-  grep -qxF "E:ID_SERIAL_SHORT=<probe-sn>" "/run/udev/data/c$(cat $d/dev 2>/dev/null)" 2>/dev/null && basename $d
-done
+ports=$(for d in /sys/bus/usb/devices/[0-9]*-*/; do
+  [ -e "$d/dev" ] || continue          # an interface directory: no device node
+  if grep -sqxF "E:ID_SERIAL_SHORT=<probe-sn>" "/run/udev/data/c$(cat "$d/dev")"; then basename "$d"; fi
+done)
+echo "${ports:-none}"; [ "$(wc -w <<< "$ports")" -eq 1 ]
 ```
 
-Exactly one bus-port of at most 15 characters, else stop: a longer one does not fit
+It fails unless exactly one bus-port matches: then stop. Stop too at one over 15 characters: it does not fit
 `adapter usb location` (`usb_observe.usb_location_ok`); udev records no serial with a
 byte outside 0x20-0x7f (an old ST-LINK/V2's raw one), and normalizes others
 (`usb_observe.udev_serial`); `hil_flash._probe_busport` matches those as openocd does.
@@ -188,18 +191,26 @@ openocd -c "tcl_port disabled" -c "gdb_port disabled" -c "telnet_port disabled" 
         -c "init; reset run; shutdown"
 ```
 
-For an ST-LINK, the openocd command above with `-f interface/stlink.cfg`, never `STM32_Programmer_CLI
-sn=`, which can reset another ST-LINK's board (`hil` skill, Flashers).
+For an ST-LINK, this rung's first openocd command (not the `catch halt` one, which is the RP2350's) with
+`-f interface/stlink.cfg` in its `<flasher args>`, never `STM32_Programmer_CLI sn=`, which can reset another
+ST-LINK's board. The exception is a board whose recovery flasher is `stlink` (`hil` skill, Flashers): it resets
+through `STM32_Programmer_CLI`.
 
-Any other runs only behind the shield (section 2), then unshield; for JLink:
+Any other runs only behind the shield (section 2), then unshield. For a J-Link board without a `flasher_recover`,
+one script shields, runs JLinkExe only if that took, and unshields on every way out, an interrupt's included:
 
 ```bash
-sudo <skill dir>/scripts/usb_recover.sh shield <busport> $$
-printf "r\ng\nq\n" > /tmp/rec.jlink
-JLinkExe -device <DEV> -if SWD -speed 4000 -SelectEmuBySN <probe-sn> \
-         -autoconnect 1 -nogui 1 -CommandFile /tmp/rec.jlink
-sudo <skill dir>/scripts/usb_recover.sh unshield <busport> $$
+<skill dir>/scripts/jlink_reset.py <DUT busport> <probe-sn> <flasher args>     # as the user, not under sudo
 ```
+
+- `<DUT busport>` is the wedged DUT's own (section 1 maps it), not its probe's or its hub's. A parked or silent DUT has
+  no sysfs node, so it is no kernel wedge and needs no shield (section 1's no-holder case). The script refuses it, and a
+  hub: never shield the hub in the DUT's place, other boards share it.
+- `<flasher args>` are the board's registry `args` as they stand (`-device <DEV>`).
+- Exit 0 is the reset itself, read from JLinkExe's output (`Reset: Reset device via AIRCR.SYSRESETREQ.`, or the
+  device's own reset script ending; `hil_flash.jlink_problem`), since JLinkExe can exit 0 with every command failed.
+  Exit 1 prints that output with the reason: an output shape it does not know counts as not shown, so read it before
+  calling the reset missing. `STILL SHIELDED` names the unshield to run by hand. Exit 3: nothing was reset.
 
 Reset **before** park-flash: non-destructive (the firmware under test survives
 for autopsy), no flash wear, and no bad park image — a `wfe`/`wfi` park has
@@ -220,15 +231,17 @@ DWC2** — measured 2026-08-16 on stm32f407disco: `r; g` gave
 **Park-flash** is the fallback where the reset cannot reach the peripheral; the
 project's harness automates it (the contract's Recovery names the flags). Delivery
 must be convoy-safe: **openocd pinned with `vid_pid`** or over `interface/jlink.cfg` or
-`interface/stlink.cfg` (as in Reset above), or esptool (`-p <ttyACM>`), never `STM32_Programmer_CLI`.
+`interface/stlink.cfg` (as in Reset above), or esptool (`-p <ttyACM>`); `STM32_Programmer_CLI`
+only for the `stlink` boards excepted there.
 JLinkExe needs the shield (section 2).
 A harness may also send Reset_TT to a full- or low-speed device's hub before a flash;
 that is the harness's own pre-flash lever, not a rung here.
 
 **Rung 2 — wedged PROBE: `root-cycle`.** A probe has no probe to reset it, so the
 port-side drop is the only lever left. `scripts/root_port_cycle.py` sends
-ClearPortFeature(PORT_POWER), then SetPortFeature after 5 s, to the one root port
-feeding the target, over that root hub's own usbfs node: it opens no child, no other
+ClearPortFeature(PORT_POWER), then SetPortFeature(PORT_POWER) 5 s later, to the one root port
+feeding the target, over that root hub's own usbfs node. The kernel may power the port again within those
+5 s (`ROOT_OFF_SECS` in `usb_recover.sh` has the measurement). The script opens no child, no other
 hub and no USB 3 companion bus (uhubctl opened every hub and the root port's children
 first, agentrc#149). Its sysfs checks are lock-free, and a check run validates the
 root hub and its per-port power switching before the power-off; off and on only
@@ -260,16 +273,16 @@ survives (above) or its host fence cannot be cleared. Read its BLOCKER line: `ho
 means the host is kept and its token is the one `hil_lock.py release --token` takes;
 `released` means the locks are gone and the failure is only logged. A refusal
 naming a runner's holder (`hil_test.py`) means CI is mid-test — wait, do not force.
-Give it the wedged probe's own busport (e.g. `13-1.6`), not the `13-1` hub path: the
-script derives the root port itself, and the serial guard and the success check both
-read the path you pass.
+Give it the wedged probe's own busport (e.g. `13-1.6`), not the hub or root port above it (`13-1`):
+the script derives the root port itself, the serial guard and the success check both
+read the path you pass, and `run` refuses one with no serial, as most hubs have.
 
 What a root-port cycle reaches is the hub's business: a hub declares ganged or per-port
 power switching in `wHubCharacteristics` (USB 2.0 §11.11, Table 11-13), and a host
 controller may advertise `ppps` yet never drop VBUS, so unless the contract's Limits
-say this host cuts power, treat it as a forced re-enumeration, never a power cycle — a
-device whose firmware is wedged can ride it out. Success is the sysfs inode changing,
-not the requests' exit status.
+say this host cuts power, and since the kernel may end the off time early (above), treat it as a
+forced re-enumeration, never a power cycle — a device whose firmware is wedged can ride it out. Success is the
+sysfs inode changing, not the requests' exit status.
 
 **Not a rung — a healthy leaf's port power-off/on: `hub-cycle`.** For a device that
 still answers, `hil_reserve.py run hub-cycle <busport>`, under the same reservation.
@@ -435,7 +448,9 @@ its busport with a readable serial, and the kernel log quiet of new enumeration 
   the device was added and read without touching it, refuses one with neither, and
   counts the subtree restored only from sysfs reads afterwards, never from that record.
 - `hil_reserve.py run root-cycle` has not been run against a real wedge; its
-  hardware trial is agentrc#149.
+  hardware trial is agentrc#149. The off time above is from a healthy port.
+- `jlink_reset.py` has run on a healthy target only: ci.lan's stm32f407disco, 2026-12-25. It has not met a wedged
+  target or run on stm32f769disco or ra8m1_ek, the boards it is for.
 - `hil_reserve.py run hub-authorize` has run once on hardware, on a healthy hub: ci.lan's 11-2,
   2026-12-18, its four declared probes back within 3 s. It has not met a stuck hub; section 3a's
   recovery was the bare verb under a full hold.

@@ -114,7 +114,8 @@ esac
 [ "$1" = check ] && echo 189:1536:4242
 exit 0
 '''
-SLEEP = f'#!/bin/sh\nexec {shutil.which("sleep")} 0.05\n'   # usb_recover.sh's polls and delays, shrunk
+# usb_recover.sh's delays, shrunk but for supervised's 0.2 s poll: it counts those to its write bound
+SLEEP = f'#!/bin/sh\n[ "$1" = 0.2 ] || set -- 0.05\nexec {shutil.which("sleep")} "$1"\n'
 # `run` in a fresh interpreter, which starts with sys.stdin/stdout/stderr None for each fd closed at its exec;
 # exit 99 when one is not
 FRESH_RUN = '''import importlib.util, sys
@@ -644,6 +645,25 @@ class Check(Fixture):
         self.assertIn('3-1.3: serial 000725299165 -> mimxrt1064_evk', out)
         self.assertNotIn('3-2', out)
 
+    def test_it_says_whether_run_takes_the_busport_and_which_to_pass_instead(self):
+        self.dev('3-1.4', cls='09', serial='hub-sn')
+        self.dev('3-1.4.1', serial='stlink-f303')         # tinyuf2 stm32f303disco probe
+        self.dev('3-1.4.2', udev='shared-probe-serial')  # wedged: its serial from udev alone
+        for argv, says in ((('3-1.1',), 'run root-cycle 3-1.1: a valid target'),
+                           (('3-1.4.2',), 'run root-cycle 3-1.4.2: a valid target'),
+                           (('3-1',), 'run root-cycle 3-1: refused, 3-1 has no serial, in sysfs or recorded by udev, to '
+                                      "bind the command to; pass the probe's own busport (3-1.1, 3-1.3, 3-1.4.1, "
+                                      '3-1.4.2)'),
+                           (('3-1.4.1', '--scope', 'hub'), 'run hub-cycle 3-1.4.1: a valid target'),
+                           (('3-1.4.2', '--scope', 'hub'), 'run hub-cycle 3-1.4.2: refused, its serial does not answer '
+                                                           'in sysfs'),
+                           (('3-1.4', '--scope', 'hub'), 'run hub-cycle 3-1.4: refused, 3-1.4 is a hub: hub-cycle '
+                                                         "cycles a leaf only; pass the probe's own busport (3-1.4.1, "
+                                                         '3-1.4.2)')):
+            with self.subTest(argv=argv):
+                rc, out = main('check', *argv, *self.rosters())
+                self.assertEqual((rc, out.splitlines()[-1]), (0, says), out)
+
     def test_the_target_busport_must_exist(self):
         rc, out = main('check', '3-1.9', *self.rosters())
         self.assertEqual((rc, 'no device at 3-1.9' in out), (1, True), out)
@@ -982,7 +1002,7 @@ class Run(Fixture):
     def test_a_survivor_keeps_every_lock_admission_and_the_fence_until_its_token_release(self):
         for action in ('survivor', 'survivor-same-group'):
             with self.subTest(action=action):
-                p = self.run_run(action=action, budget='0.3')
+                p = self.run_run(action=action)
                 line = p.blocker()
                 orphan = self.orphan()
                 token, keeper = self.assert_retained(p, line)
@@ -1001,7 +1021,7 @@ class Run(Fixture):
 
     def test_a_descendant_forked_after_the_budget_keeps_the_host_until_it_ends(self):
         gate = self.gate()
-        p = self.run_run(action='late-fork', budget='0.3')
+        p = self.run_run(action='late-fork')
         line = p.blocker()
         first = self.orphan()
         token, keeper = self.assert_retained(p, line)
@@ -1024,7 +1044,7 @@ class Run(Fixture):
         os.environ['REAL_SUDO'] = sudo
         self.addCleanup(os.environ.pop, 'REAL_SUDO', None)
         gate = self.gate()
-        p = self.run_run(action='sudo-survivor', budget='0.3')
+        p = self.run_run(action='sudo-survivor')
         line = p.blocker()
         root = int(Path(str(self.argv_out) + '.pid').read_text())     # sudo itself, its root sh its child
         token, keeper = self.assert_retained(p, line)
@@ -1035,9 +1055,10 @@ class Run(Fixture):
         self.assert_released(token, keeper)
 
     def test_a_survivors_logged_failure_stays_open_after_a_later_restore(self):
-        p = self.run_run(action='survivor', budget='0.3')
+        p = self.run_run(action='survivor')
         line = p.blocker()
         orphan = self.orphan()
+        start = self.started[orphan]
         token, keeper = self.assert_retained(p, line)
         self.kill(orphan)
         self.wait_ended()
@@ -1045,10 +1066,31 @@ class Run(Fixture):
         for lock in BOARDS:
             f = latest_failure(hr.hil_lock, lock)
             [marker] = f['receipts']
-            self.assertEqual((marker['unrecheckable'][-3:], marker['survivors']), (['root-cycle', '3-1.1', 'E6633861A3978538'], [orphan]))
+            self.assertEqual((marker['unrecheckable'][-3:], marker['survivors']),
+                             (['root-cycle', '3-1.1', 'E6633861A3978538'], [{'pid': orphan, 'start': start}]))
             self.assertRegex(hr.hil_lock.resolve_restored(lock, [f], evidence='a later restore')[0],
                              f'{f["id"]} stays open')
             self.assertEqual(latest_failure(hr.hil_lock, lock)['id'], f['id'], lock)
+            # the orphan's pid reused by an unrelated process does not keep the failure from its operator
+            with mock.patch.object(hr.hil_lock, 'proc_start', lambda pid: '1'):
+                hr.hil_lock.acknowledge_failure(lock, f['id'], 'checked by hand')
+
+    def test_the_fence_names_the_survivors_as_confirmed_without_a_second_look(self):
+        def patch(m):
+            real, start = m.survivors, m.hil_lock.proc_start
+
+            def survivors(pgid):
+                m.hil_lock.proc_start = lambda pid: start(pid) if pid == os.getpid() else None    # gone by now
+                return real(pgid)
+            m.survivors = survivors
+        p = self.run_run(action='survivor', budget='0.3', patch=patch)
+        line = p.blocker()
+        orphan = self.orphan()
+        token, keeper = self.assert_retained(p, line)
+        self.assertEqual(hr.hil_lock.fence_state()['survivors'], [{'pid': orphan, 'start': self.started[orphan]}])
+        self.kill(orphan)
+        self.wait_ended()
+        self.assert_released(token, keeper)
 
     def test_sigterm_during_the_command_is_forwarded_and_ends_as_a_blocker(self):
         p = self.run_run(action='hang')
@@ -1336,7 +1378,7 @@ class Keeper(Fixture):
         self.assertIn('raspberry_pi_pico2', self.held())                    # its record, for the next take to log
 
     def test_a_keeper_killed_once_its_subtree_ended_is_cleared_by_its_token(self):
-        p = self.run_run(action='survivor', budget='0.3')
+        p = self.run_run(action='survivor')
         line = p.blocker()
         orphan = self.orphan()
         token, keeper = self.assert_retained(p, line)
@@ -1442,7 +1484,7 @@ class Keeper(Fixture):
                     raise OSError(5, 'Input/output error')
                 return real(fence)
             m.hil_lock.arm_fence = arm_fence
-        p = self.run_run(action='survivor', patch=patch, budget='0.3')
+        p = self.run_run(action='survivor', patch=patch)
         line = p.blocker()
         orphan = self.orphan()
         token, keeper = self.assert_retained(p, line)
@@ -1464,7 +1506,7 @@ class Keeper(Fixture):
         def patch(m):
             m.PUBLISH_RETRY = (0.05, 0.1)
             case(m, faulty, tried)
-        p = self.run_run(action='survivor', patch=patch, budget='0.3')
+        p = self.run_run(action='survivor', patch=patch)
         line = p.blocker()
         orphan = self.orphan()
         token, keeper = self.assert_retained(p, line)
@@ -1844,7 +1886,7 @@ class HubAuthorize(HubTargetFixture):
         self.assert_ended_blocked(p, token_of(line))
 
     def test_a_survivor_keeps_the_host_until_its_token_release(self):
-        p = self.run_hub('survivor', budget='0.3')
+        p = self.run_hub('survivor', budget='2')
         line = p.blocker()
         orphan = self.orphan()
         token, keeper = self.assert_retained(p, line)
@@ -2012,7 +2054,7 @@ class HubAuthorizeScript(HubTargetFixture):
         (self.bin / 'sleep').write_text(SLEEP)
         (self.bin / 'sleep').chmod(0o755)
         hr.RECOVER_SCRIPT = str(USB_RECOVER)
-        env = {'USB_RECOVER_SYSFS': str(root / 'sysroot'), 'USB_RECOVER_PORT_WRITE_TIMEOUT': '1',
+        env = {'USB_RECOVER_SYSFS': str(root / 'sysroot'), 'USB_RECOVER_PORT_WRITE_TIMEOUT': '2',
                'USB_RECOVER_TEST_KILL_SIG': 'USR2'}
         for k in env:
             self.addCleanup(os.environ.pop, k, None)
@@ -2114,10 +2156,21 @@ class RootCycleScript(Fixture):
             path.chmod(0o755)
         hr.RECOVER_SCRIPT = str(USB_RECOVER)
         env = {'USB_RECOVER_SYSFS': str(root / 'sysroot'), 'USB_RECOVER_ROOT_PORT_CYCLE': str(stub),
-               'USB_RECOVER_PORT_WRITE_TIMEOUT': '1', 'USB_RECOVER_TEST_KILL_SIG': 'USR2'}
+               'USB_RECOVER_PORT_WRITE_TIMEOUT': '2', 'USB_RECOVER_TEST_KILL_SIG': 'USR2'}
         for k in env:
             self.addCleanup(os.environ.pop, k, None)
         os.environ.update(env)
+
+    def xtrace(self):
+        """The file the script's bash traces itself into from the next run on."""
+        root = Path(self.td.name)
+        trace, rc = root / 'xtrace', root / 'xtrace.rc'
+        trace.touch()
+        rc.write_text(f'exec {{xtrace_fd}}>>"{trace}"\nBASH_XTRACEFD=$xtrace_fd\n'
+                      "PS4='+ ${EPOCHREALTIME-} $BASHPID:$LINENO '\nset -x\n")
+        self.addCleanup(os.environ.pop, 'BASH_ENV', None)
+        os.environ['BASH_ENV'] = str(rc)
+        return trace
 
     def runs(self):
         rpc = Path(str(self.argv_out) + '.rpc')
@@ -2131,7 +2184,7 @@ class RootCycleScript(Fixture):
         self.assertEqual(self.held(), set())
 
     def test_a_surviving_off_keeps_the_host_until_its_token_release(self):
-        p = self.run_run(action='off=survive', budget='0.3')
+        p = self.run_run(action='off=survive')
         line = p.blocker()
         orphan = self.orphan()
         self.assertIn('command exited 1', line)
@@ -2144,15 +2197,19 @@ class RootCycleScript(Fixture):
 
     def test_a_sigterm_during_a_hung_off_powers_on_and_is_a_blocker_on_every_board(self):
         # the forwarded SIGTERM ends the off request and fires the script's trap, well before the bound
+        trace = self.xtrace()
         p = self.run_run(action='off=hang')
         self.wait_for(lambda: 'off' in self.runs(), 'the power-off run')
         p.send_signal(signal.SIGTERM)
         out = p.through_blocker()
         line = out.splitlines()[-1]
-        self.assertIn('failed (off 143, on 0, interrupted); power-on restored', out)
+        # agentrc#716: CI once saw the script exit 1 here without its own message
+        seen = f'runs {self.runs()}\n--- output\n{out}\n--- xtrace\n{trace.read_text()}'
+        self.assertIn('failed (off 143, on 0, interrupted); power-on restored', out, seen)
         self.assertIn('SIGTERM forwarded', line)
         self.assertIn('command exited 1', line)
-        self.assertEqual(self.runs(), ['check', 'off', 'on'])
+        self.assertEqual(self.runs(), ['check', 'off', 'on'], seen)
+        self.assertIn(' cycle_port ', seen)
         self.assert_ended_blocked(p, token_of(line))
 
 
@@ -2412,7 +2469,8 @@ class Controller(ControllerFixture):
         self.assertTrue(all(hr.hil_lock.proc_start(x) for x in pids), 'a controller command was signalled')
         f = latest_failure(hr.hil_lock, 'raspberry_pi_pico2')
         [marker] = f['receipts']
-        self.assertEqual((marker['unrecheckable'][-2:], marker['survivors']), (['pci-rebind', self.ADDR], pids))
+        self.assertEqual((marker['unrecheckable'][-2:], marker['survivors']),
+                         (['pci-rebind', self.ADDR], [{'pid': x, 'start': self.started[x]} for x in pids]))
         for x in pids:
             self.kill(x)
         self.wait_ended()

@@ -1059,6 +1059,9 @@ class RunRules(unittest.TestCase):
                      [row('b1', 'pass'), row('b1', 'fail')], [row('b1', 'pass', evidence=[1])]):
             with self.subTest(rows), self.assertRaises(ValueError):
                 self.rules(['b1'], rows)
+        for cells in ({'t': 'ok'}, {1: 'pass'}, ['t']):
+            with self.subTest(cells), self.assertRaises(ValueError):
+                self.rules(['b1'], [dict(row('b1', 'pass'), cells=cells)])
         with self.assertRaises(ValueError):
             self.rules(['b1'], [], termination='done')
 
@@ -1085,6 +1088,10 @@ class RunRules(unittest.TestCase):
         run = self.rules(['b1', 'b2'], [row('b1', 'pass'), row('b2', 'fail')], caveat='partial roster\n')
         self.assertEqual(self.verdicts(run), {'b1': 'blocker', 'b2': 'fail'})
 
+    def test_a_rows_cells_are_kept(self):
+        cells = {'t': 'pass', 's': 'skip', 'f': 'fail'}
+        self.assertEqual(self.rules(['b1'], [dict(row('b1', 'fail'), cells=cells)])['rows'][0]['cells'], cells)
+
     def test_empty_coverage_never_passes(self):
         self.assertEqual(self.rules([], [])['verdict'], 'not-run')
 
@@ -1109,6 +1116,10 @@ class Sequences(Dir):
         chain = []
         for c in core.read_chain(self.d, TINYUSB):
             run = models.tinyusb_run(c.reading, list(requested)) if c.outcome in core.READABLE else None
+            cells = {r['board']: r['cells'] for r in c.reading.body['rows']} if run else {}
+            for r in run['rows'] if run else ():
+                r['cells'] = {k: models.cell_state(v) for k, v in cells.get(r['board'], {}).items()
+                              if k != 'board-locked'}
             chain.append(c._replace(run=run, retry=c.attempt_id in retry,
                                     final=frozenset((final or {}).get(c.attempt_id, ()))))
         return core.sequence_verdict(TINYUSB, list(requested), chain)
@@ -1129,6 +1140,37 @@ class Sequences(Dir):
         # the current view is the last attempt alone, kept apart
         self.assertEqual(res['current']['verdict'], 'pass')
         self.assertEqual(res['sequence']['attempts'], ['a1', 'a2'])
+
+    def test_a_flaky_pass_owes_the_skips_its_retry_did_not_run(self):
+        """#704: hydrausb3_v1 failed one test and skipped two; retrying the failed one alone read as a pass."""
+        failed = {'t': 'fail', 's1': 'skip', 's2': 'skip'}
+        for name, later, want, owed in (
+                ('targeted', [{'t': 'pass'}], ('not-run', False), 's1, s2'),
+                ('one skip run', [{'t': 'pass', 's1': 'pass'}], ('not-run', False), 's2'),
+                ('all run', [{'t': 'pass', 's1': 'pass', 's2': 'pass'}], ('pass', True), None),
+                ('locked between', [{'board-locked': 'held'}, {'t': 'pass'}], ('not-run', False), 's1, s2'),
+                ('run between',
+                 [{'board-locked': 'held', 's1': 'pass', 's2': 'pass'}, {'t': 'pass'}], ('pass', True), None),
+                ('run later', [{'t': 'pass'}, {'s1': 'pass', 's2': 'pass'}], ('pass', True), None),
+                ('another pass', [{'t': 'pass'}, {'t': 'pass'}], ('not-run', False), 's1, s2'),
+                ('a later fail', [{'t': 'pass'}, {'t': 'fail'}], ('fail', False), None)):
+            with self.subTest(name):
+                shutil.rmtree(self.d, ignore_errors=True)
+                for n, cells in enumerate([failed, *later], 1):
+                    self.attempt([cells], n > 1, f'a{n}')
+                res = self.verdict(retry={'a2', 'a3'})
+                self.assertEqual(self.board(res), want)
+                detail = res['sequence']['rows'][0]['detail']
+                self.assertEqual('not run since' in detail, owed is not None, detail)
+                if owed:
+                    self.assertIn(f'skipped in a1 and not run since: {owed}', detail)
+
+    def test_a_missing_attempt_still_blocks_a_flaky_pass_that_owes_skips(self):
+        self.attempt([{'t': 'pass'}], False, 'a0')
+        self.attempt([{'t': 'fail', 's1': 'skip'}], True, 'a1')
+        self.attempt([{'t': 'pass'}], True, 'a2')
+        shutil.rmtree(core.paths(self.d, TINYUSB)[2] / 'a0')
+        self.assertEqual(self.board(self.verdict(retry={'a2'})), ('blocker', False))
 
     def test_accumulation_alone_is_not_a_retry(self):
         self.attempt([{'t': 'fail'}], False, 'a1')

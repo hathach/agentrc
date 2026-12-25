@@ -319,6 +319,12 @@ class AgentFiles(unittest.TestCase):
         default = chief.split('Interactive default:')[1].split('Exception for a headless PR launch:')[0]
         self.assertIn('marking false positive the SonarCloud issues behind its code-scanning comments', default)
 
+    def test_chief_takes_no_coworker_result_without_its_receipt(self):
+        """agentrc#640: a coworker answered `findings: none` itself, having sent nothing."""
+        lanes = ' '.join((AGENTS / 'chief.md').read_text().split('## Coworker lanes')[1].split('## Authorization')[0].split())
+        self.assertIn('Accept a result only with a `cowork result <id>` receipt line for the id `send` printed', lanes)
+        self.assertIn('one without it is discarded, never read as an empty review', lanes)
+
     def test_hil_operator_refuses_hardware_work_without_the_project_contract(self):
         body = ' '.join((AGENTS / 'hil-operator.md').read_text().split())
         self.assertIn('`"${AGENTRC_DIR:-$HOME/.claude}/skills/hil/SKILL.md"`', body)
@@ -338,6 +344,28 @@ class AgentFiles(unittest.TestCase):
         body = (AGENTS / 'chief.md').read_text()
         self.assertIn(f'`{chief_run.MARKER}<event> · <fields>`', body)
         self.assertIn('one status line, its first line', body)
+
+
+class ProtectedPaths(unittest.TestCase):
+    def test_this_repos_pr_babysit_args_protect_every_gate_and_its_test(self):
+        root = AGENTS.parent
+        args = re.search(r'`(\{"pr": <num>, .*?\})`;', (root / 'CLAUDE.md').read_text(encoding='utf-8'), re.S)
+        self.assertTrue(args, 'CLAUDE.md no longer gives the pr-babysit args')
+        protected = re.compile(json.loads(args[1].replace('<num>', '0'))['protected'])
+        # a gate is a script a hook runs; its test and that of the rule it shares are named after them
+        gates = [p for d in ('hooks/*/*.py', 'skills/*/scripts/*_guard.py') for p in root.glob(d)]
+        paths = {p.relative_to(root).as_posix() for p in gates} | {f'tests/test_{p.stem}.py' for p in gates}
+        paths |= {'lib/attribution.py', 'tests/test_attribution.py', 'lib/waiting_person.py',
+                  'tests/test_waiting_person.py', 'tests/conftest.py', 'tests/test_pytest_isolation.py',
+                  *(f'tests/test_{n}.py' for n in ('pr_babysit', 'pr_reply', 'pr_review', 'followup_issue', 'ci_collect',
+                                                   'ci_rerun', 'gh_pr_comment', 'check_runs'))}
+        self.assertLessEqual({'skills/cowork/scripts/coworker_guard.py', 'tests/test_attribution_guard.py',
+                              'tests/test_coworker_guard.py'}, paths)
+        for path in sorted(paths):
+            with self.subTest(path):
+                self.assertTrue((root / path).is_file() or list(root.glob(path[:-3] + '_*.py')), 'a gate that moved')
+                self.assertTrue(protected.search(path), 'not in `protected`')
+        self.assertFalse(protected.search('tests/test_hil_lock.py'), 'it does not match everything')
 
 
 class SkillFiles(unittest.TestCase):

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Commit by path, and read back what commits hold, for pr-babysit to audit before it publishes.
 
-  commits.py commit [--skip-hooks IDS] [--receipt FILE --request R] PATH...  commit exactly PATH, with the message
-    on stdin
+  commits.py commit [--evidence FILE] [--env NAME=VALUE ...] [--receipt FILE --request R] PATH...
+    commit exactly PATH, with the message on stdin
   commits.py receipt FILE --request R --parent P PATH...  read back what a `commit --receipt FILE` printed
   commits.py head --parent P PATH...  audit the commit at HEAD, made on P from PATH
   commits.py chain FROM TO --published P --base B --tip T  audit FROM..TO for adoption (full SHAs), P the PR's head,
@@ -13,9 +13,17 @@
 it is taken, each PATH as `:(literal)PATH` and the hooks' environment without
 PATHSPEC_ENV, as hooks.py runs them; it prints {committed, detail}: committed false, with git's last
 lines, when git made no commit (a hook that fails or modifies a file stops it),
-or before staging anything when the message is blank. --skip-hooks adds the
-comma-separated pre-commit hook ids IDS to the SKIP the commit's hooks see: the
-ones hooks.py found failing on HEAD in the same words (baselineFailed). detail
+when `git add` fails, or before staging anything when the message is blank,
+when a PATH is neither in the tree nor tracked (all of it stays uncommitted,
+never the rest alone; a deleted tracked PATH is committed as a deletion), or
+when the evidence is refused. --evidence adds to the SKIP the commit's hooks see
+the ids of the hooks that FILE, which `hooks.py --evidence` (or its --job) wrote,
+shows passed on this very content or excused as failing on HEAD, once hooks.py's
+covered() finds HEAD, PATH, the content, the hook configuration, pre-commit and
+the hook environment as they were; any difference refuses the evidence, naming
+it, and nothing is committed. Every other hook runs, a commit-msg stage one included. --env adds NAME=VALUE to the
+environment of the commit and its hooks, as the same option gave it to hooks.py
+(given_env()). detail
 is bounded to DETAIL_MAX characters, terminal escapes and control characters
 dropped, so a relay can copy it. With --receipt, FILE must not exist yet; the
 line, with R, the parent P (HEAD before) and PATH, is saved there for a caller
@@ -69,12 +77,17 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from facts import FULL_SHA, Unusable, attempt, attribution_in, git, report, run, sealed, status, stdin_bytes  # noqa: E402
+from facts import FULL_SHA, Parser, Unusable, attempt, attribution_in, git, report, run, sealed, status, stdin_bytes  # noqa: E402
 
+USAGE = ('usage: commits.py commit [--evidence FILE] [--env NAME=VALUE ...] [--receipt FILE --request R] PATH... | '
+         'commits.py receipt FILE --request R --parent P PATH... | commits.py head --parent P PATH... | '
+         'commits.py chain FROM TO --published P --base B --tip T | commits.py cited HEAD SHA...')
+COMMIT_OPTIONS = ('--evidence', '--env', '--receipt', '--request')
 DETAIL_MAX = 500
 # What a git command exports to the hooks it runs and that changes how their own git commands read pathspecs: git
 # --literal-pathspecs sets the first, and a hook running `git ls-files ':(glob)...'` then matches nothing (#415).
 PATHSPEC_ENV = ('GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS')
+ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
 ESCAPE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|.)')
 
 
@@ -182,13 +195,11 @@ def bounded(text):
 
 def skip_env(ids):
     """The environment with ids added to pre-commit's SKIP, which splits at commas and strips each id: an empty or
-    padded id there names no hook."""
-    if not ids:
-        return None
+    padded id there names no hook, one with a comma others."""
     for i in ids:
-        if not i or i != i.strip():
-            raise Unusable(f'--skip-hooks {i!r} names no hook SKIP can skip')
-    return with_skip(os.environ, ids)
+        if not i or i != i.strip() or ',' in i:
+            raise Unusable(f'{i!r} names no hook SKIP can skip')
+    return with_skip(os.environ, ids) if ids else os.environ
 
 
 def with_skip(env, ids):
@@ -201,8 +212,47 @@ def hook_env(env):
     return {k: v for k, v in env.items() if k not in PATHSPEC_ENV}
 
 
-def outcome(paths, skip=()):
-    env = hook_env(skip_env(skip) or os.environ)  # before anything is staged
+def given_env(pairs):
+    """The --env NAME=VALUE pairs as a dict, set in this process's environment, so all it runs has them: the hooks on
+    the change, on HEAD and in the commit alike. Values are literal, never expanded by a shell."""
+    env = {}
+    for pair in pairs:
+        name, equals, value = pair.partition('=')
+        if os.name == 'nt':
+            name = name.upper()  # as os.environ holds it: Windows' names ignore case
+        if not equals or not ENV_NAME.match(name):
+            raise Unusable(f'--env {name!r} is no NAME=VALUE with a variable name')
+        if name.startswith(('GIT_', 'AGENTRC_EMIT', 'AGENTRC_STDIN')) or name == 'SKIP':
+            raise Unusable(f'--env cannot set {name}: it changes which repository, hooks or files the scripts use')
+        if name in env:
+            raise Unusable(f'--env names {name} twice')
+        env[name] = value
+    os.environ.update(env)
+    return env
+
+
+def leading(argv, options):
+    """(argv's leading options, each with its value, the paths after them, past a `--`): a path may look like any
+    option but one of these."""
+    i = 0
+    while i < len(argv) and argv[i].split('=', 1)[0] in options:
+        i += 1 if '=' in argv[i] else 2
+    return argv[:i], argv[i + 1:] if argv[i:i + 1] == ['--'] else argv[i:]
+
+
+def holds(*argv):
+    """Whether a git listing names anything."""
+    return bool(git('--literal-pathspecs', *argv))
+
+
+def evidence_skip(file, paths, env):
+    import hooks  # hooks.py imports this module
+    skip = hooks.covered(file, paths, env)
+    print(f"commits.py: hooks not run again, {file} covers them: {', '.join(skip) or 'none'}", file=sys.stderr)
+    return skip
+
+
+def outcome(paths, env=None, evidence=None):
     try:
         # -sig: a leading BOM would hide an attribution first line from attribution_in
         message = stdin_bytes().decode('utf-8-sig')
@@ -212,12 +262,28 @@ def outcome(paths, skip=()):
         raise Unusable(f'the message file AGENTRC_STDIN names is unreadable: {e}')
     if not message.strip():
         return {'committed': False, 'detail': 'the commit message is blank'}
+    gone = [p for p in paths if not os.path.lexists(p)]
+    unstaged = [p for p in gone if not holds('ls-files', '-z', '--', p)]
+    # A deletion already staged is in neither, yet HEAD tracks it: git add would refuse it, git commit --only takes it.
+    unknown = [p for p in unstaged if not holds('ls-tree', '-z', 'HEAD', '--', p)]
+    if unknown:
+        return {'committed': False, 'detail': bounded('nothing staged or committed: declared path(s) neither in the tree '
+                                                      f"nor tracked: {', '.join(unknown)}")}
+    hooks_env = os.environ
+    if evidence is not None:
+        try:
+            hooks_env = skip_env(evidence_skip(evidence, paths, env or {}))
+        except Unusable as e:
+            return {'committed': False, 'detail': bounded(f'nothing staged or committed: the hook evidence is refused: {e}')}
     # Literal: a file named like pathspec magic, such as `:(top)*`, is that file only. The commit takes each path's own
     # :(literal) magic, never --literal-pathspecs, which git would hand its hooks as GIT_LITERAL_PATHSPECS.
     before = git('rev-parse', 'HEAD').strip()
-    git('--literal-pathspecs', 'add', '--', *paths)
+    if to_add := [p for p in paths if p not in unstaged]:
+        code, _, err = attempt('git', '--literal-pathspecs', 'add', '--', *to_add)
+        if code:
+            return {'committed': False, 'detail': bounded(f"nothing committed: git add: {' / '.join(err.strip().splitlines())}")}
     code, out, err = attempt('git', 'commit', '--only', '-F', '-', '--', *(f':(literal){p}' for p in paths), input=message,
-                             env=env)
+                             env=hook_env(hooks_env))
     said = (out + err).strip().splitlines()
     tail = ' / '.join(said[-5:])
     after = git('rev-parse', 'HEAD').strip()
@@ -228,13 +294,13 @@ def outcome(paths, skip=()):
     return {'committed': True, 'detail': bounded(said[0] if said else 'committed')}
 
 
-def make(paths, receipt=None, request=None, skip=()):
+def make(paths, receipt=None, request=None, **how):
     if receipt is None:
-        return outcome(paths, skip)
+        return outcome(paths, **how)
     if os.path.lexists(receipt):
         raise Unusable(f'receipt {receipt} already exists: a receipt names one commit attempt')
     parent = git('rev-parse', 'HEAD').strip()
-    line = outcome(paths, skip)
+    line = outcome(paths, **how)
     sha = git('rev-parse', 'HEAD').strip() if line['committed'] else ''
     saved = {'request': request, 'parent': parent, 'scope': paths, 'line': sealed({**line, 'sha': sha})}
     try:
@@ -292,14 +358,23 @@ def cited(head, shas):
     return {'head': head, 'cited': found}
 
 
+def commit_paths(argv):
+    p = Parser(prog='commits.py commit')
+    # append: a second one would otherwise silently replace the first
+    for option in COMMIT_OPTIONS:
+        p.add_argument(option, action='append', default=[])
+    options, paths = leading(argv, COMMIT_OPTIONS)
+    a = p.parse_args(options)
+    single = (a.evidence, a.receipt, a.request)
+    if not paths or any(len(v) > 1 for v in single) or len(a.receipt) != len(a.request):
+        raise Unusable(USAGE)
+    evidence, receipt, request = (v[0] if v else None for v in single)
+    return make(paths, receipt, request, env=given_env(a.env), evidence=evidence)
+
+
 def collect(argv):
-    skip = ()
-    if len(argv) > 2 and argv[:2] == ['commit', '--skip-hooks']:
-        skip, argv = tuple(argv[2].split(',')), ['commit', *argv[3:]]
-    if len(argv) > 5 and argv[:2] == ['commit', '--receipt'] and argv[3] == '--request':
-        return make(argv[5:], argv[2], argv[4], skip)
-    if len(argv) > 1 and argv[0] == 'commit':
-        return make(argv[1:], skip=skip)
+    if argv[:1] == ['commit']:
+        return commit_paths(argv[1:])
     if len(argv) > 6 and argv[0] == 'receipt' and argv[2] == '--request' and argv[4] == '--parent':
         return read_receipt(argv[1], argv[3], full(argv[5]), argv[6:])
     if len(argv) > 3 and argv[:2] == ['head', '--parent']:
@@ -308,7 +383,7 @@ def collect(argv):
         return chain(argv[1], argv[2], argv[4], argv[6], argv[8])
     if len(argv) > 2 and argv[0] == 'cited':
         return cited(argv[1], argv[2:])
-    raise Unusable('usage: commits.py commit [--skip-hooks IDS] [--receipt FILE --request R] PATH... | commits.py receipt FILE --request R --parent P PATH... | commits.py head --parent P PATH... | commits.py chain FROM TO --published P --base B --tip T | commits.py cited HEAD SHA...')
+    raise Unusable(USAGE)
 
 
 if __name__ == '__main__':

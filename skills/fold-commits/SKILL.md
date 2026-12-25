@@ -12,7 +12,23 @@ defines the checks, the groups file, the receipt and the exit codes.
 F="${AGENTRC_DIR:-$HOME/.claude}/skills/fold-commits/scripts/fold.py"
 python3 "$F" plan --base <sha>       # what may be folded, read against every remote
 python3 "$F" apply --groups <file>   # {"base", "head", "groups": [{"commits": [...], "message"}]}
+python3 "$F" recover --head <sha>    # what that apply did, when no JSON line came back; <sha> the plan's head
 ```
+
+`apply` runs the commit hooks once per group, often a whole test suite: run
+it in the background and wait for its exit, or give the call a timeout
+above the hooks' time times the groups. A Bash call's default is too short.
+
+No JSON line came back (a timeout, a kill, a lost shell): do not run `apply`
+again or remove anything by hand. Run `recover` with the plan's `head`. It
+prints the receipt if the branch moved, else refuses saying where the branch
+is, and removes the temporary worktree that run left. While it says an apply
+is still running, wait and run it again; when that does not end,
+`fuser -v` on the lock file it names shows what a hook left running: report
+it. On Windows only the apply and its git command hold the file it names:
+where a timeout or a kill ended that git too, see that no hook it started
+still runs before `recover`. `left` names what could not be removed. Only
+once it says the branch holds the old tip, plan again.
 
 ## Judgment
 
@@ -22,10 +38,12 @@ python3 "$F" apply --groups <file>   # {"base", "head", "groups": [{"commits": [
   this script.
 - **`--base` is your word.** The newest commit you know was ever published
   or is not the task's, usually the task base. A fork a PR is pushed to
-  must be among the plan's `remotes`; what no fetch brings is protected by
-  `--base` alone. A refusal about a remote's refspecs means nothing here
-  records what that remote holds: fix the remote's config, or plan again
-  when a ref moved under it.
+  must be among the plan's `remotes`, or be where a push of the branch goes
+  by its config (a push URL, `pushRemote`, `pushDefault`), which the script
+  reads too; what neither brings is protected by `--base` alone. A refusal
+  about a remote's refspecs, or about where a push goes, means nothing here
+  records what that place holds: fix the config or the access, or plan
+  again when a ref moved under it.
 - **Grouping is the user rules' Coding style rule:** as few commits as
   leave each one related unit a reviewer judges whole. Read each commit's
   diff before placing it; `paths` alone do not say what it repairs.
@@ -45,6 +63,10 @@ python3 "$F" apply --groups <file>   # {"base", "head", "groups": [{"commits": [
   refusal means the script cannot prove the rebuilt commits run the
   checkout's hooks: leave the series and report it. Never bypass a hook,
   and never finish a refused fold by hand.
+- **A person's credit survives the fold.** The group's message must carry
+  every `Co-authored-by` line its commits give a person; a refusal names the
+  missing one: give the group a message that has it. An agent's line is
+  refused, so leave it out.
 - **`alsoOn`** names local branches that still hold the old commits, a
   cowork lane's say: merge or finish them first, or they diverge.
 - **The receipt, verbatim.** Report `old` and `new`, and never relabel a

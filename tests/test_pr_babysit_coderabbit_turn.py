@@ -98,6 +98,31 @@ class Load(unittest.TestCase):
         with self.assertRaises(PermissionError):
             turn.load(path)
 
+    @unittest.skipIf(os.name == 'nt', 'Windows has no directory fsync')
+    def test_an_ancestor_whose_file_system_syncs_no_directory_is_passed_over(self):
+        root, real = tmpdir(self), os.fsync
+        state = root / 'home' / 'state'
+        state.parent.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(state)}):
+            path = turn.record_path('o/r')
+
+        def refusing(directory, code):
+            def fsync(fd):
+                if os.path.samestat(os.fstat(fd), os.stat(directory)):
+                    raise OSError(code, os.strerror(code))
+                real(fd)
+            return mock.patch.object(os, 'fsync', fsync)
+        with facts.locked(path):
+            for code in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                with self.subTest(errno.errorcode[code]):
+                    for ancestor in (root, state.parent, state, state / 'agentrc'):  # an entry made in it or not
+                        with refusing(ancestor, code):
+                            self.assertEqual(turn.load(path), empty(), ancestor)
+                    with refusing(path.parents[1], code), self.assertRaises(OSError, msg='the directory itself'):
+                        turn.load(path)
+            with refusing(root, errno.EIO), self.assertRaises(OSError):
+                turn.load(path)
+
     def test_a_record_of_another_shape_is_refused_never_emptied(self):
         entry = {'head': HEAD, 'joined': turn.iso(at(0)), 'seen': turn.iso(at(0)), 'due': turn.iso(at(1)), 'again': turn.iso(at(1))}
         good = {'version': 1, 'asked': {'at': turn.iso(at(0)), 'key': A, 'head': HEAD, 'commentId': None}, 'entries': {A: entry}}
@@ -109,7 +134,7 @@ class Load(unittest.TestCase):
                     {**good, 'asked': {**asked, 'head': None}},
                     {**good, 'entries': {A: {**entry, 'again': '2026-13-01T00:00:00Z'}}}, {**good, 'entries': {A: {**entry, 'head': None}}},
                     {**good, 'entries': {A: {k: v for k, v in entry.items() if k != 'due'}}}, {**good, 'entries': {A: None}},
-                    {**good, 'entries': {A: {**entry, 'limited': 0}}}):
+                    {**good, 'entries': {A: {**entry, 'limited': 0}}}, {**good, 'entries': {A: {**entry, 'done': 1}}}):
             self.path.write_text(json.dumps(bad))
             with self.assertRaisesRegex(facts.Unusable, 'does not read as a CodeRabbit turn record', msg=bad):
                 turn.load(self.path)
@@ -222,14 +247,37 @@ class Take(unittest.TestCase):
         self.assertEqual(record['entries'][A]['again'], turn.iso(at(2)))
         self.assertEqual(turn.take(record, B, HEAD, at(20), at(20), limited=False), at(20), 'another free ask is not held')
         turn.claim(record, B, HEAD, at(20), 6)
-        turn.take(record, B, HEAD, turn.spent_until(record['asked']), at(20), limited=False)
+        turn.take(record, B, HEAD, turn.spent_until(record['asked']), at(20), limited=False, done=True)
         turn.take(record, C, HEAD, at(50), at(25))
         self.assertIn(A, record['entries'], 'kept to the end of the window it spent, not a grace past its last call')
         # Past the 30-minute review cap A reads limited, with a reset at 50: ahead of C, which joined after it.
         self.assertEqual(turn.take(record, A, HEAD, at(50), at(40)), at(81), "an hour and the margin after B's ask")
         self.assertEqual(record['entries'][A]['joined'], turn.iso(at(0)))
         self.assertNotIn('limited', record['entries'][A])
-        self.assertEqual(turn.take(record, C, HEAD, at(50), at(41)), at(91), 'behind A and B')
+        self.assertEqual(turn.take(record, C, HEAD, at(50), at(41)), at(86), "behind A; B's ask is made")
+        self.assertIn(B, record['entries'], 'its place is kept for a limit that answers it')
+        self.assertEqual(turn.take(record, B, HEAD, at(50), at(42)), at(86), 'which it now waits out, ahead of C')
+        self.assertEqual(turn.take(record, C, HEAD, at(50), at(43)), at(91))
+
+    def test_a_done_ask_is_dropped_a_grace_after_its_window_whoever_asked_last(self):
+        record = empty()
+        for key, t in ((A, 0), (B, 10)):
+            turn.take(record, key, HEAD, at(t), at(t), limited=False)
+            turn.claim(record, key, HEAD, at(t), 5)
+            turn.take(record, key, HEAD, turn.spent_until(record['asked']), at(t), limited=False, done=True)
+        turn.take(record, C, HEAD, at(65), at(65), limited=False)
+        self.assertEqual(sorted(record['entries']), [A, B, C])
+        turn.take(record, C, HEAD, at(66), at(66), limited=False)
+        self.assertEqual(sorted(record['entries']), [B, C])
+
+    def test_a_limited_entry_that_missed_its_time_by_a_grace_binds_only_other_limited_heads(self):
+        record = empty()
+        turn.take(record, A, HEAD, at(56), at(10))
+        self.assertEqual(turn.take(record, B, HEAD, at(20), at(20), limited=False), at(61))
+        self.assertEqual(turn.take(record, B, HEAD, at(60), at(60), limited=False), at(61), 'A may be a moment late')
+        turn.claim(record, B, HEAD, at(61), 5)
+        self.assertEqual(turn.take(record, C, HEAD, at(70), at(70), limited=False), at(70), 'no limit is in evidence any more')
+        self.assertEqual(turn.take(record, A, HEAD, at(56), at(71)), at(122), 'it kept its place, and the spent window binds it')
 
     def test_a_new_head_joins_at_the_back(self):
         record = empty()

@@ -31,7 +31,7 @@ import warnings
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import cut_comm_stat, guard_survivors, proc_open  # noqa: E402
+from helpers import cut_comm_stat, guard_survivors, proc_open, wait_for  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'skills' / 'hil' / 'scripts'
@@ -753,6 +753,11 @@ class SessionCase(unittest.TestCase):
         filters.start()
         self.addCleanup(filters.stop)
         warnings.filterwarnings('ignore', r'subprocess \d+ is still running', ResourceWarning)
+
+    def child_cfg(self, **kw):
+        """The argument of a CHILD script on this test's fakes."""
+        return {'module': str(SCRIPTS / 'hil_openocd_esp.py'), 'sys': str(self.bus.sys), 'udev': str(self.bus.udev),
+                'locks': self.locks, 'board': BOARD, 'work': str(self.work), 'openocd': str(self.exe), **kw}
 
     def reap(self):
         receipts = [json.loads(r.read_text())['pid'] for r in self.work.glob('*/receipt.json')]
@@ -2154,6 +2159,16 @@ class PendingRegistry(SessionCase):
         self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': receipt, 'uid': os.geteuid()}])
         self.reap()
 
+    def test_a_server_that_exited_with_its_receipt_unwritten_is_listed_once(self):
+        def write(path, rec):
+            os.waitid(os.P_PID, rec['pid'], os.WEXITED | os.WNOWAIT)
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        with mock.patch.object(oe.esp_session, 'write_receipt', write), self.assertRaises(OSError) as cm:
+            self.reset(FAKE_EXIT_AT_START='1')
+        self.assertEqual(cm.exception.operation.cleanup, 'unknown')
+        self.assertEqual(oe.pending(SERIAL).read(), [
+            {'receipt': {'unreceipted': f'openocd_esp on probe {SERIAL}: cleanup unknown', 'serial': SERIAL}}])
+
     def test_a_server_that_never_spawned_withdraws_its_entry(self):
         real = oe.subprocess.Popen
 
@@ -2710,22 +2725,50 @@ class ReceiptKind(unittest.TestCase):
             oe.pending('../x')
 
 
-# An owner process for End's SIGKILL cases: one `_latched` session on the test's fake bus, locks and
-# openocd, whose work runs `cmds` and then touches `ready` and waits to be killed.
-OWNER = r'''
-import importlib.util, json, sys, time
+# A process of its own on the test's fake bus, locks and openocd, to be SIGKILLed.
+CHILD = r'''
+import importlib.util, json, os, signal, sys, time
 cfg = json.loads(sys.argv[1])
 spec = importlib.util.spec_from_file_location('agentrc_hil_openocd_esp', cfg['module'])
 oe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(oe)
 oe.usb_observe.SYS_USB_DEVICES, oe.usb_observe.UDEV_DATA, oe.hil_lock.BOARD_LOCK_DIR = cfg['sys'], cfg['udev'], cfg['locks']
 oe.BOOT_SETTLE = 0
+'''
+
+# An owner for End's SIGKILL cases: one `_latched` session, whose work runs `cmds` and then touches
+# `ready` and waits to be killed.
+OWNER = CHILD + r'''
 def work(s):
     for cmd in cfg['cmds']:
         s.check(cmd)
     open(cfg['ready'], 'w').close()
     time.sleep(60)
 oe._latched(cfg['board'], work, workdir=cfg['work'], timeout=60, openocd=cfg['openocd'])
+'''
+
+# One that SIGKILLs itself at the point `at` names: kill_at(owner, name) dies as that function is called
+# (`after`: as it returns), the first time `when` holds for its arguments.
+CRASH = CHILD + r'''
+def kill_at(owner, name, when=lambda *a, **k: True, after=False):
+    real = getattr(owner, name)
+    def wrapped(*a, **k):
+        if not (hit := when(*a, **k)) or after:
+            result = real(*a, **k)
+        if hit:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return result
+    setattr(owner, name, wrapped)
+def wait_until(ready):
+    while not ready():
+        time.sleep(0.01)
+    return True
+def server(argv, *a, **k):
+    return '--version' not in argv
+def session(work):
+    oe._latched(cfg['board'], work, workdir=cfg['work'], timeout=60, openocd=cfg['openocd'])
+exec(cfg['at'])
+exec(cfg['call'])
 '''
 
 
@@ -3066,9 +3109,7 @@ class End(SessionCase):
         receipt was written, before the startup init answered (the gate then opens)."""
         ready, gate = self.root / 'ready', (script or {}).get('init', '').removeprefix('gate:')
         ready.unlink(missing_ok=True)
-        cfg = {'module': str(SCRIPTS / 'hil_openocd_esp.py'), 'sys': str(self.bus.sys), 'udev': str(self.bus.udev),
-               'locks': self.locks, 'board': BOARD, 'work': str(self.work), 'openocd': str(self.exe),
-               'cmds': list(cmds), 'ready': str(ready)}
+        cfg = self.child_cfg(cmds=list(cmds), ready=str(ready))
         env = {**os.environ, 'FAKE_SCRIPT': json.dumps(script or {})}
         owner = subprocess.Popen([sys.executable, '-c', OWNER, json.dumps(cfg)], env=env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3429,6 +3470,141 @@ class End(SessionCase):
         r = subprocess.run(cli[:-4] + ['--receipt', str(self.work / 'none.json')], capture_output=True, text=True,
                            timeout=60)
         self.assertEqual(r.returncode, 2)
+
+
+class CrashPoints(SessionCase):
+    """#671: a process SIGKILLed where what it leaves on disk or running differs. The next take or `end` reconciles
+    it or refuses naming it. test_a_sigkilled_owner_is_ended_by_reset_run_wherever_it_stopped has the points where a
+    served session's last command had run."""
+    reset, end, receipt, assertKept = PendingRegistry.reset, End.end, End.receipt, End.assertKept
+    SPAWN = "kill_at(oe.subprocess, 'Popen', server{})"
+
+    def crash(self, at, call="session(lambda s: s.check('work'))", script=None, **env):
+        """Run `call` in a process that SIGKILLs itself at `at`; the session's receipt path."""
+        r = subprocess.run([sys.executable, '-c', CRASH, json.dumps(self.child_cfg(at=at, call=call))],
+                           env={**os.environ, 'FAKE_SCRIPT': json.dumps(script or {}), **env}, capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, -signal.SIGKILL, r.stderr)
+        return str(next(self.work.glob('hil_openocd_esp_*'), self.work) / 'receipt.json')
+
+    def assertRefused(self, *named):
+        """The next take starts nothing, naming what is left."""
+        servers = self.pids()
+        with self.assertRaisesRegex(RuntimeError, 'not proven ended') as cm:
+            self.reset()
+        for text in named:
+            self.assertIn(text, str(cm.exception))
+        self.assertEqual(self.pids(), servers)
+
+    def test_listed_with_no_server_refuses(self):
+        path = self.crash(self.SPAWN.format(''))
+        self.assertRefused(path)
+        with self.assertRaises(FileNotFoundError):
+            self.end(path)
+        self.assertEqual(self.pids(), [])
+
+    def test_a_server_with_no_receipt_yet_refuses_and_its_argv_names_the_listed_dir(self):
+        path = self.crash(self.SPAWN.format(', after=True'))
+        wait_for(self, self.pids, 'the server never ran', 20)
+        self.assertRefused(path)
+        with self.assertRaises(FileNotFoundError):
+            self.end(path)
+        pid, = self.pids()
+        self.assertIn(str(Path(path).with_name('openocd.log')), oe.esp_session.cmdline(pid))
+        self.assertTrue(self.alive(pid))
+        self.assertEqual(self.signals(), [])
+
+    def test_a_command_submitted_but_never_sent_refuses(self):
+        path = self.crash("kill_at(oe, '_wrap')")
+        self.assertRefused(path)
+        rc, result = self.end(path)
+        self.assertIn('#1 is not known to have run (the server has run #none)', result['error'])
+        self.assertKept(path, rc)
+        self.assertRefused(path)
+
+    def test_a_command_still_running_refuses_until_it_has_run_then_ends(self):
+        gate = self.root / 'gate'
+        path = self.crash("events = lambda: open(os.environ['FAKE_EVENTS']).read()\n"
+                          "kill_at(oe.esp_session.Tcl, '_receive', lambda tcl: tcl.seq and wait_until(lambda: 'gated' in events()))",
+                          script={'work': f'gate:{gate}'})
+        self.assertRefused(path)
+        rc, result = self.end(path, timeout=0.5)
+        self.assertEqual(result['outcome'], 'failed')
+        self.assertKept(path, rc)
+        gate.touch()
+        rc, result = self.end(path)
+        self.assertEqual((rc, result['outcome'], result['withdrawn']), (0, 'ended', True), result)
+        self.assertEqual(oe.pending(SERIAL).read(), [])
+
+    def test_a_server_that_shut_down_before_its_receipt_closed_refuses(self):
+        path = self.crash("kill_at(oe.esp_session, 'write_receipt', lambda path, rec: rec['closed'])")
+        self.assertEqual(self.tcl()[-1], 'shutdown')
+        self.assertRefused(path)
+        rc, result = self.end(path)
+        self.assertEqual((rc, result['outcome']), (1, 'refused'))
+        self.assertIn('gone', result['error'])
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': path, 'uid': os.geteuid()}])
+
+    def test_a_closed_receipt_still_listed_clears_at_the_next_take(self):
+        path = self.crash("kill_at(oe, '_withdraw_own')")
+        self.assertEqual(oe.pending(SERIAL).read(), [{'receipt': path, 'uid': os.geteuid()}])
+        self.assertEnded(self.reset())
+        self.assertEqual(oe.pending(SERIAL).read(), [])
+
+    def test_a_session_whose_receipt_could_not_be_written_refuses(self):
+        """Killed before its latch, the server running or exited on its own: the write-ahead path goes only once
+        what stands for the session is listed."""
+        for name, env, wait, named in (('running', {}, '', 'receipt file unwritten'),
+                                       ('exited', {'FAKE_EXIT_AT_START': '1'},
+                                        "os.waitid(os.P_PID, rec['pid'], os.WEXITED | os.WNOWAIT)", 'cleanup unknown')):
+            with self.subTest(name):
+                self.locks = fresh_locks(self)
+                self.crash(f"def write(path, rec):\n    {wait}\n    raise OSError(28, 'No space left on device')\n"
+                           "oe.esp_session.write_receipt = write\n"
+                           "kill_at(oe, 'latch', lambda serial, op, what: op is not None)", **env)
+                wait_for(self, self.pids, 'the server never ran', 20)
+                self.assertRefused(named)
+                self.reap()
+                self.events_file.unlink()
+
+    def test_an_end_killed_with_its_reset_run_submitted_but_never_sent_refuses(self):
+        path = self.crash('', call="session(lambda s: os.kill(os.getpid(), signal.SIGKILL))")
+        self.crash("kill_at(oe, '_wrap')", call=f'oe.end_session({path!r}, timeout=10)')
+        rc, result = self.end(path)
+        self.assertIn('#1 is not known to have run (the server has run #none)', result['error'])
+        self.assertKept(path, rc)
+        self.assertRefused(path)
+
+    def read_crash(self, at):
+        """read_security's owner killed at `at`, its esptool child a script that touches `started`, then waits for
+        `gate`."""
+        esptool, self.started, self.gate = (self.root / n for n in ('esptool.py', 'started', 'gate'))
+        esptool.write_text(f'import os, time\nopen({str(self.started)!r}, "w").close()\n'
+                           f'while not os.path.exists({str(self.gate)!r}):\n    time.sleep(0.01)\n')
+        self.addCleanup(self.gate.touch)
+        self.crash(f"oe.usj_tty, oe.hil_flash.tool_python = lambda s: '/dev/ttyACM3', lambda t: sys.executable\n"
+                   f'oe.ESPTOOL_SESSION, started = {str(esptool)!r}, {str(self.started)!r}\n' + at,
+                   call=f"oe.read_security({SERIAL!r}, chip='esp32p4', workdir=cfg['work'], timeout=60, retains_lock=True)")
+        return str(self.work / oe.SECURITY_STATE)
+
+    def test_a_security_read_listed_with_no_child_clears_at_the_next_take(self):
+        state = self.read_crash("kill_at(oe.hil_process, 'run_tracked')")
+        entry, = oe.pending(SERIAL).read()
+        self.assertEqual(entry['receipt']['stateDir'], state)
+        self.assertEnded(self.reset())
+        self.assertEqual(oe.pending(SERIAL).read(), [])
+
+    def test_a_security_read_killed_before_its_supervisor_started_refuses(self):
+        state = self.read_crash("kill_at(oe.hil_process.subprocess, 'Popen')")
+        self.assertRefused(f'esptool children in state dir {state}')
+        self.assertFalse(self.started.exists())
+
+    def test_a_security_read_whose_child_runs_on_refuses_until_it_ends(self):
+        state = self.read_crash("kill_at(oe.hil_process, '_follow', lambda *a: wait_until(lambda: os.path.exists(started)))")
+        self.assertRefused(f'esptool children in state dir {state}')
+        self.gate.touch()
+        wait_for(self, lambda: not oe.pending_refusal(SERIAL), 'the ended child still refuses', 20)
+        self.assertEqual(oe.pending(SERIAL).read(), [])
 
 
 class Segments(unittest.TestCase):

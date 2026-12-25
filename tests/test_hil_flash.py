@@ -1373,7 +1373,7 @@ class ProbeUsers(unittest.TestCase):
         self.node = os.path.realpath(self.proc / 'node')      # stands in for /dev/bus/usb/BBB/DDD
         self.enterContext(mock.patch.object(hf.usb_observe, 'PROC_ROOT', str(self.proc)))
         self.enterContext(mock.patch.object(hf.hil_process, '_proc_hides_others', lambda: False))
-        self.enterContext(mock.patch.object(hf, '_probe_nodes', lambda uid, filters: {self.node}))
+        self.enterContext(mock.patch.object(hf, '_probe_nodes', lambda uid, filters, match: {self.node}))
         self.pid = 100
 
     def entry(self, argv, fds=(), readable=True, pid=None, ppid=1):
@@ -1452,11 +1452,15 @@ class ProbeUsers(unittest.TestCase):
                      # the interpreter's own -X takes -p as its value: esptool gets no port
                      ['/usr/bin/python3', '-X', '-p', '-m', 'esptool', 'chip_id']):
             with self.subTest(argv=argv):
-                pid = self.entry(argv, readable=False)
-                with self.assertRaisesRegex(hf.ProbeCheckInconclusive, rf'pid {pid} \('):
-                    self.users()
-                (self.proc / str(pid) / 'fd').chmod(0o755)
-                shutil.rmtree(self.proc / str(pid))
+                self.assert_inconclusive(argv)
+
+    def assert_inconclusive(self, argv):
+        """A process running `argv` whose fds are unreadable may hold our probe; it is gone afterwards."""
+        pid = self.entry(argv, readable=False)
+        with self.assertRaisesRegex(hf.ProbeCheckInconclusive, rf'pid {pid} \('):
+            self.users()
+        (self.proc / str(pid) / 'fd').chmod(0o755)
+        shutil.rmtree(self.proc / str(pid))
 
     def test_a_probe_tool_selecting_another_probe_exactly_is_not_ours(self):
         for argv in (['JLinkExe', '-usb', '999', '-CommandFile', 'x'],
@@ -1472,6 +1476,142 @@ class ProbeUsers(unittest.TestCase):
         self.entry(['sshd: user'], readable=False)
         self.entry([], readable=False)                  # a kernel thread
         self.assertEqual(self.users(), [])
+
+    KALUGA = ['openocd-esp32', '-f', 'board/esp32s2-kaluga-1.cfg', '-c']
+
+    def test_a_port_selected_openocd_uses_the_probe_at_that_port_alone(self):
+        """#629: tinyusb CI's Kaluga session, by bus-port as it has no serial, blocked every other probe's check."""
+        self.entry([*self.KALUGA, 'adapter usb location 21-1.3', '-c', 'init'], readable=False)
+        braced = self.entry(['openocd', '-d3', '--debug', '--log_output=x.log', '--file=interface/ftdi/esp_ftdi.cfg',
+                             '--command=adapter usb location {21-1.4};', '-f', 'target/esp32s3.cfg'], readable=False)
+        for port, want in (('21-2.5', []), ('21-1', []), ('21-1.4', [braced])):
+            with self.subTest(port), mock.patch.object(hf, '_node_busport', lambda node: port):
+                self.assertEqual(self.users(), want)
+
+    def test_a_port_named_beside_another_serial_is_a_user_at_our_port_only(self):
+        pid = self.entry([*self.KALUGA, 'adapter usb location 21-1.3', '-c', 'adapter serial OTHER'], readable=False)
+        for port, want in (('21-1.3', [pid]), ('21-2.5', []), (None, [])):
+            with self.subTest(port), mock.patch.object(hf, '_node_busport', lambda node: port):
+                self.assertEqual(self.users(), want)
+
+    def install(self, name):
+        """(its openocd as a PATH link names it, its scripts dir) of an openocd-esp32 install."""
+        exe = Path(os.path.realpath(self.proc)) / name / 'bin/openocd'
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        link = self.proc / f'{name}-path/openocd-esp32'
+        link.parent.mkdir()
+        link.symlink_to(exe)
+        return str(link), str(exe.parents[1] / 'share/openocd/scripts')
+
+    def test_our_own_sessions_absolute_cfgs_are_its_openocds(self):
+        """#629's session: hil_openocd_esp's server_argv, then without `adapter serial` for a serial-less adapter."""
+        exe, scripts = self.install('tools')
+        other_exe, _ = self.install('other')
+        esp = hf.hil_load.load_file('skills/hil/scripts/hil_openocd_esp.py')
+
+        def session(cfgs, exe=exe):
+            argv = esp.server_argv({'exe': exe, 'scripts': scripts}, cfgs, '21-1.3', 'OTHER', tcl_port=1, token='t',
+                                   log='/x/openocd.log')
+            at = argv.index('adapter serial OTHER')
+            return argv, argv[:at - 1] + argv[at + 1:]
+        kaluga = ['board/esp32s2-kaluga-1.cfg']
+        for cfgs in (kaluga, ['interface/ftdi/esp_ftdi.cfg', 'target/esp32s3.cfg']):
+            for argv in session(cfgs):
+                for port, used in (('21-2.5', False), ('21-1.3', True)):
+                    with self.subTest(argv=argv, port=port), mock.patch.object(hf, '_node_busport', lambda node: port):
+                        pid = self.entry(argv, readable=False)
+                        self.assertEqual(self.users(), [pid] if used else [])
+                        (self.proc / str(pid) / 'fd').chmod(0o755)
+                        shutil.rmtree(self.proc / str(pid))
+        for argv in (session(kaluga, other_exe)[1], session(kaluga, 'openocd-esp32')[1]):   # not that install's scripts
+            with self.subTest(argv=argv), mock.patch.object(hf, '_node_busport', lambda node: '21-2.5'):
+                self.assert_inconclusive(argv)
+
+    def test_a_cfg_that_may_not_be_openocds_own_is_inconclusive(self):
+        """A file of the same name may set a driver that ignores the location."""
+        name, location = 'board/esp32s2-kaluga-1.cfg', ['-c', 'adapter usb location 21-1.3']
+        mine = ['openocd-esp32', '-f', name, *location]
+        cases = [['openocd-esp32', '-f', f'{prefix}{name}', *location]
+                 for prefix in ('/home/another-user/', '../', './', 'mine/', '~/', 'board/../')]
+        cases += [[*mine, '-f', f] for f in ('/home/another-user/target/esp32s2.cfg', 'target/../esp32s2.cfg')]
+        cases += [[mine[0], *search, *mine[1:]] for search in (
+            ['-s', '/home/u'], ['-s/home/u'], ['--search', '/home/u'], ['--search=/home/u'], ['--sea=/home/u'],
+            ['--s', '/home/u'], ['-hs', '/home/u'], ['-c', 'add_script_search_dir /home/u'], ['-c', 'cd /home/u'],
+            ['--unknown'], ['stray'], ['--'], ['--fil=interface/cmsis-dap.cfg'], ['-f=interface/cmsis-dap.cfg'])]
+        cases += [[*mine, '-c']]
+        for argv in cases:
+            with self.subTest(argv=argv), mock.patch.object(hf, '_node_busport', lambda node: '21-2.5'):
+                self.assert_inconclusive(argv)
+
+    def test_a_port_selection_that_cannot_be_compared_is_inconclusive(self):
+        here, elsewhere = '21-2.5', 'adapter usb location 21-1.3'
+        for argv, port in (([*self.KALUGA, elsewhere], None),                       # our port unknown
+                           ([*self.KALUGA, 'adapter usb location $port'], here),
+                           ([*self.KALUGA, 'adapter usb location [exec cat port]'], here),
+                           ([*self.KALUGA, 'adapter usb location 21-1.3; init'], here),
+                           ([*self.KALUGA, 'adapter usb location 21:1,3'], here),    # mpsse's other separators
+                           ([*self.KALUGA, 'adapter usb location 21-02.5'], here),   # atoi reads it as ours
+                           ([*self.KALUGA, 'adapter usb location 21-1.3.4.2.1.1.7'], here),        # cut at 16
+                           ([*self.KALUGA, 'adapter usb location'], here),                         # only prints it
+                           # the last one wins: one that cannot be read may name our port
+                           ([*self.KALUGA, elsewhere, '-c', 'adapter usb location $port'], here),
+                           ([*self.KALUGA, elsewhere, '-c', 'ftdi_location 21-2.5'], here),
+                           ([*self.KALUGA, elsewhere, '-cadapter usb location 21-2.5'], here),
+                           # no driver known to compare it: cmsis-dap opens any probe of its kind
+                           (['openocd', '-c', elsewhere, '-f', 'interface/cmsis-dap.cfg'], here),
+                           (['openocd', '-f', 'interface/cmsis-dap.cfg', '-f', 'interface/ftdi/esp_ftdi.cfg', '-c',
+                             elsewhere], here),
+                           (['openocd', '-c', 'adapter driver cmsis-dap', *self.KALUGA[1:], elsewhere], here),
+                           (['openocd', '-c', 'source [find interface/cmsis-dap.cfg]', *self.KALUGA[1:], elsewhere],
+                            here),
+                           ([*self.KALUGA, elsewhere, '-f', '/home/x/mine.cfg'], here),    # may set its own
+                           (['openocd-esp32', *self.KALUGA[1:3], '-l', elsewhere], here),  # no command
+                           (['openocd', '-c', elsewhere], here),
+                           # init opened a probe before the location was read
+                           ([*self.KALUGA, 'init', '-c', elsewhere], here),
+                           ([*self.KALUGA, 'catch {init}', '-c', elsewhere], here),
+                           ([*self.KALUGA, 'program_esp x.bin 0x0', '-c', elsewhere], here),
+                           ([*self.KALUGA, elsewhere, '-c', 'init', '-c', elsewhere], here)):
+            with self.subTest(argv=argv), mock.patch.object(hf, '_node_busport', lambda node: port):
+                self.assert_inconclusive(argv)
+
+    def test_a_selection_is_matched_in_linear_time(self):
+        for pattern, selection in ((hf._OPENOCD_LOCATION, 'adapter usb location 21-1.3'),
+                                   (hf._OPENOCD_SERIAL, 'adapter serial OTHER')):
+            for end in ('', ' ', ';', ' ;', '; ', ' ; '):
+                with self.subTest(selection=selection, end=end):
+                    self.assertTrue(pattern.fullmatch(selection + end))
+            with self.subTest(selection=selection):
+                start = time.process_time()
+                self.assertIsNone(pattern.fullmatch(selection + ' ' * 40000 + 'x'))     # quadratic: about 10 s
+                self.assertLess(time.process_time() - start, 1)
+
+    def test_a_port_selection_is_inconclusive_while_our_probe_is_not_enumerated(self):
+        self.entry([*self.KALUGA, 'adapter usb location 21-1.3'], readable=False)
+        with mock.patch.object(hf, '_probe_nodes', lambda uid, filters, match: set()), \
+                self.assertRaisesRegex(hf.ProbeCheckInconclusive, 'may hold 681295394'):
+            self.users()
+
+    def test_a_nodes_bus_port_is_its_devices_in_sysfs(self):
+        dev = self.proc / 'devices/pci0/usb21/21-1/21-1.3'
+        tty = dev / '21-1.3:1.1/ttyUSB0/tty/ttyUSB0'
+        tty.mkdir(parents=True)
+        (self.proc / 'virtual/null').mkdir(parents=True)
+        char = self.proc / 'char'
+        char.mkdir()
+        for devt, target in (('189:2561', dev), ('188:0', tty), ('1:3', self.proc / 'virtual/null')):
+            (char / devt).symlink_to(target)
+        rdev = {'node': os.makedev(189, 2561), 'ttyUSB0': os.makedev(188, 0), 'null': os.makedev(1, 3),
+                'unlisted': os.makedev(9, 9)}
+
+        def stat(path):
+            if path not in rdev:
+                raise FileNotFoundError(2, 'No such file or directory', path)
+            return types.SimpleNamespace(st_rdev=rdev[path])
+        with mock.patch.object(hf.usb_observe, 'SYS_DEV_CHAR', str(char)), mock.patch.object(hf.os, 'stat', stat):
+            self.assertEqual([hf._node_busport(n) for n in ('node', 'ttyUSB0', 'null', 'unlisted', 'gone')],
+                             ['21-1.3', '21-1.3', None, None, None])
 
     def test_any_stm32_programmer_uses_an_stlink_flashers_probe(self):
         cli = self.entry(['STM32_Programmer_CLI', '-script', 'x.prg'])
@@ -1593,17 +1733,28 @@ class ProbeNodes(unittest.TestCase):
             d.mkdir()
             if sn is not None:
                 (d / 'serial').write_text(sn)
+            (d / 'descriptors').write_bytes(bytes(16) + bytes([0 if sn is None else 3, 1]))    # iSerialNumber
             devs.append({'busport': busport, 'dir': str(d), 'ino': 1, 'busnum': 1, 'devnum': len(devs) + 2})
         sysfs = {str(root / '1-1' / 'serial'): '000681295394'}
         self.enterContext(mock.patch.object(hf.usb_observe, 'usb_devices', lambda **kw: devs))
         self.enterContext(mock.patch.object(hf.usb_observe, 'udev_serial', lambda bus, dev: None))
         self.enterContext(mock.patch.object(hf.usb_observe, 'read_sysfs', lambda p, *a, **k: sysfs.get(p)))
         self.enterContext(mock.patch.object(hf.usb_observe, 'enumeration_id', lambda d: 1))
-        self.assertEqual(hf._probe_nodes('681295394', [{'vid': '1366'}]), {'/dev/bus/usb/001/002'})
+
+        def nodes(uid):
+            return hf._probe_nodes(uid, [{'vid': '1366'}], hf.usb_observe.jlink_serial_match)
+        self.assertEqual(nodes('681295394'), {'/dev/bus/usb/001/002'})
         with self.assertRaisesRegex(hf.ProbeCheckInconclusive, r'serial of 1-3 is unreadable'):
-            hf._probe_nodes('424242', [{'vid': '1366'}])
+            nodes('424242')
         del devs[2]
-        self.assertEqual(hf._probe_nodes('424242', [{'vid': '1366'}]), set())   # absent; 1-2 has no serial
+        self.assertEqual(nodes('424242'), set())   # absent; 1-2 has no serial
+        # #685: the kernel hides `serial` too when reading a nonzero index's string failed
+        (root / '1-2' / 'descriptors').write_bytes(bytes(16) + b'\3\1')
+        self.assertEqual(nodes('681295394'), {'/dev/bus/usb/001/002'})
+        for _ in range(2):
+            with self.assertRaisesRegex(hf.ProbeCheckInconclusive, r'serial of 1-2 is unreadable'):
+                nodes('424242')
+            (root / '1-2' / 'descriptors').unlink(missing_ok=True)       # nor does an unreadable descriptor tell
 
     def test_probe_busport_is_the_one_exact_match_openocd_can_locate(self):
         devs, serials = [], {}
@@ -1651,6 +1802,9 @@ class ProbeNodes(unittest.TestCase):
         def location(uid, cfg='interface/stlink.cfg'):
             return hf._usb_location({'name': 'openocd', 'uid': uid, 'args': f'-f {cfg} -f target/x.cfg'}, uid)
         self.assertEqual(location(uid), ['-c', 'adapter usb location 9-1.3'])
+        held = {'name': 'openocd', 'uid': uid, 'args': '-f interface/stlink.cfg -f target/x.cfg'}
+        self.assertEqual(hf._probe_devices(held), {'/dev/bus/usb/009/002'})     # #685: the busy check finds it too
+        self.assertEqual(hf._probe_devices({**held, 'args': '-f interface/ti-icdi.cfg'}), set())
         for other, cfg in ((uid, 'interface/ti-icdi.cfg'),                # ti-icdi has no alternate serial
                            ('57FF72067265575742132068', 'interface/stlink.cfg'),
                            (uid.lower(), 'interface/stlink.cfg')):        # openocd prints it %02X
@@ -1752,7 +1906,7 @@ class ProbeUsersLive(unittest.TestCase):
         self.serial = str(secrets.randbelow(10 ** 9) + 10 ** 9)
         self.enterContext(mock.patch.object(hf, 'PROBE_TOOLS', re.compile(r'(?!)')))
         self.enterContext(mock.patch.object(hf.hil_process, '_proc_hides_others', lambda: False))
-        self.enterContext(mock.patch.object(hf, '_probe_nodes', lambda uid, filters: set()))
+        self.enterContext(mock.patch.object(hf, '_probe_nodes', lambda uid, filters, match: set()))
 
     def test_a_child_naming_the_serial_zero_padded_is_listed(self):
         p = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()', '-USB', '000' + self.serial],

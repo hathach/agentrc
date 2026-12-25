@@ -132,7 +132,7 @@ class Recover(unittest.TestCase):
                 mock.patch.object(recover, 'record_dir', self.record_dir), mock.patch.object(recover, 'now', lambda: NOW), \
                 mock.patch.object(recover.time, 'sleep', sleep), mock.patch.object(recover.time, 'monotonic', lambda: self.clock[0]), \
                 redirect_stdout(out):
-            code = recover.report(recover.collect, ['--pr', '533', '--head', HEAD, '--repo', 'o/r', '--wait-minutes', str(wait)], seal=True)
+            code = recover.report(recover.collect, ['--pr', '533', '--head', HEAD, '--repo', 'o/r', '--wait-minutes', str(wait)], seal=True, limits=True)
         return code, json.loads(out.getvalue())
 
     def record_dir(self, kind):
@@ -437,6 +437,54 @@ class Recover(unittest.TestCase):
         out = self.go(gh)[1]
         self.assertEqual(out['outcome'], 'recovered')
         self.assertEqual([r['outcome'] for r in out['runs']], ['recovered', 'skipped'])
+
+    LIMIT = {'observedAt': '2026-11-11T21:52:00Z', 'resetAt': None, 'secondary': True}
+
+    def limiting(self, gh, reads):
+        """GH refusing for a rate limit each read READS(path) holds for."""
+        answer = gh.run
+
+        def run(*argv, ok=(0,)):
+            if reads(argv[-1]):
+                raise recover.RateLimited('gh: You have exceeded a secondary rate limit. (HTTP 403)', self.LIMIT)
+            return answer(*argv, ok=ok)
+        gh.run = run
+        return gh
+
+    def test_a_rate_limit_before_the_cancel_is_carried_out_and_ends_the_reads(self):
+        for what in ('/jobs?', '/contents/', 'status=completed', '/pulls/533'):
+            with self.subTest(what):
+                self.fresh()
+                listed = []
+                gh = self.limiting(GitHub(runs=[a_run(), a_run(id_=5)]), lambda path: what in path and listed)
+                gh.after_list = lambda: listed.append(True)
+                code, out = self.go(gh)
+                self.assertEqual((code, out['outcome'], out['rateLimit'], gh.posts, self.records()), (0, 'limited', self.LIMIT, [], []), out)
+                self.assertEqual([r['outcome'] for r in out['runs']], ['skipped', 'skipped'])
+                self.assertIn('rate limit', out['runs'][0]['reason'])
+                self.assertIn('not reached: GitHub limited its reads first', out['runs'][1]['reason'])
+                self.assertNotIn('rateLimit', out['runs'][0])
+
+    def test_a_rate_limit_before_any_run_is_listed_is_an_error_line_with_it(self):
+        code, out = self.go(self.limiting(GitHub(), lambda path: 'head_sha=' in path))
+        self.assertEqual((code, out['rateLimit']), (2, self.LIMIT))
+
+    def test_a_rate_limit_after_the_cancel_leaves_its_record_and_sends_nothing_again(self):
+        gh = GitHub()
+        answer = gh.run
+        self.limiting(gh, lambda path: gh.posts and '/actions/runs/' in path)
+        out = self.go(gh)[1]
+        self.assertEqual((out['outcome'], out['rateLimit'], gh.posts), ('uncertain', self.LIMIT, [(43095438193, 'cancel')]))
+        record = json.loads(Path(out['runs'][0]['record']).read_text())
+        self.assertEqual(record['steps']['cancel']['answer'], 'sent')
+        gh.run = answer
+        out = self.go(gh)[1]
+        self.assertEqual((out['outcome'], gh.posts), ('recovered', [(43095438193, 'cancel'), (43095438193, 'rerun')]), 'the cancel is not sent again')
+        self.assertNotIn('rateLimit', out)
+
+    def test_a_timeout_github_answers_does_not_prove_a_step_was_refused(self):
+        self.assertTrue(recover.answer(1, 'gh: Request Timeout (HTTP 408)').startswith('unknown: '))
+        self.assertTrue(recover.answer(1, 'gh: HTTP 403').startswith('refused: '))
 
     def test_usage(self):
         for argv in (['--pr', '1', '--head', 'abc', '--wait-minutes', '30'], ['--pr', '1', '--head', HEAD, '--wait-minutes', '0']):

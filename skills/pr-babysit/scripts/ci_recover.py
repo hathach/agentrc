@@ -30,15 +30,20 @@ SHA with the run on its head; its new attempt is looked for up to RERUN_WAIT sec
 written yet is checked as a new one; a later run of this script on the same head resumes a record whose cancel
 completed since, sending the re-run then. Each write is durable (facts.write_record) before its request goes.
 
-The outcome, the worst of the runs' (uncertain, failed, withheld, completed, recovered, none in that order):
+The outcome, the worst of the runs' (uncertain, failed, withheld, completed, recovered, limited, none in that order):
   recovered  each run acted on was cancelled and re-run, its new attempt observed
   completed  a run's attempt completed with a conclusion other than cancelled after the cancel: it is not re-run
   withheld   a run was cancelled, and its re-run is not sent: PR N is no longer open at SHA, or the run not on its head
   none       no queued run on the head is a suspected orphan; each run's reason says why
+  limited    GitHub limited the reads (rateLimit below) before any run was acted on: nothing was sent
   uncertain  a step's answer was lost, or what it asked for was not observed in time (a cancel that has not completed
              the run, a re-run whose attempt does not show), or the budget ran out first, a record's lock held past it
              included: nothing more is sent for that attempt by this run
-  failed     GitHub refused a step (HTTP 4xx): nothing more is sent for that attempt
+  failed     GitHub refused a step (HTTP 4xx but 408): nothing more is sent for that attempt
+
+A GitHub rate limit on a read ends the script's work, whatever the outcome: the line, an error line included, adds
+rateLimit {observedAt, resetAt, secondary} (facts.py's). The run it met is skipped when nothing was sent for it, else
+uncertain, its record standing for a later run of this script; the runs after it are skipped, not reached.
 
 A recovery is no CI result: the caller waits on the new attempt like any pending check. stdout ends with one JSON line
 {outcome, detail, runs, at, seal} (seal: facts.sealed), runs one record per queued or recorded run on the head
@@ -56,7 +61,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from coderabbit_trigger import pull_at  # noqa: E402
 import facts  # noqa: E402
-from facts import FULL_SHA, NOT_STARTED, Busy, OutOfTime, Parser, Unusable, attempt, bind_repo, locked, read_record, record_dir, report, utc, write_record  # noqa: E402
+from facts import FULL_SHA, NOT_STARTED, Busy, OutOfTime, Parser, RateLimited, Unusable, attempt, bind_repo, locked, read_record, record_dir, refused, report, utc, write_record  # noqa: E402
 from harvest import gh_json, pages, stamp, workflow_doc, yaml  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
 from check_runs import RUN_PENDING  # noqa: E402
@@ -66,7 +71,6 @@ CANCEL_WAIT = 45
 RERUN_WAIT = 30
 POLL = 5
 PER_RUN = re.compile(r'\$\{\{\s*github\.run_id\s*\}\}')  # as the whole group: no other run can share it
-REFUSED = re.compile(r'\bHTTP 4\d\d\b')
 ORDER = ('uncertain', 'failed', 'withheld', 'completed', 'recovered')
 # A read that fails or answers in another shape: one run's, which leaves the others' outcomes standing.
 READ_FAILED = (Unusable, KeyError, TypeError, AttributeError, IndexError, ValueError)
@@ -173,6 +177,8 @@ def suspect(repo, pr, head, wait, listed):
         return f"its attempt {listed['run_attempt']} has {jobs} job(s)", [], None
     try:
         group = group_of(repo, listed)
+    except RateLimited:
+        raise
     except Unusable as e:
         return f'whether a concurrency group holds it cannot be told ({e})', [], None
     due()
@@ -202,7 +208,7 @@ def answer(code, err):
     """What a POST's answer proves: sent, refused (GitHub answered 4xx: nothing done) or unknown (anything else)."""
     if code == 0:
         return 'sent'
-    return f"{'refused' if REFUSED.search(err) else 'unknown'}: {err.strip()[:300] or f'exit {code}'}"
+    return f"{'refused' if refused(err) else 'unknown'}: {err.strip()[:300] or f'exit {code}'}"
 
 
 def observe(repo, run_id, done, seconds):
@@ -289,8 +295,8 @@ def one(repo, pr, head, wait, listed, records):
 
 
 def under_lock(repo, pr, head, wait, listed, path, shown):
-    """one()'s work under the record's lock."""
-    record = read(path)
+    """one()'s work under the record's lock; a run a GitHub rate limit stopped adds its rateLimit."""
+    record, limit = read(path), {}
     if record is None and listed.get('status') != 'queued':
         return None
     if record is None or 'cancel' not in record['steps']:  # a record cut short before its cancel proves nothing
@@ -298,10 +304,12 @@ def under_lock(repo, pr, head, wait, listed, path, shown):
             why, evidence, r = suspect(repo, pr, head, wait, listed)
         except OutOfTime as e:
             why = f'{e} before it was read through: nothing was sent'
+        except RateLimited as e:
+            why, limit = f'GitHub refused a read for a rate limit ({e}), so nothing was sent', {'rateLimit': e.limit}
         except READ_FAILED as e:
             why = f'a read failed ({e!r}), so nothing was sent'
         if why:
-            return {**shown, 'outcome': 'skipped', 'reason': why, 'record': record and str(path)}
+            return {**shown, 'outcome': 'skipped', 'reason': why, 'record': record and str(path), **limit}
         fresh = record is None
         record = {'repo': repo, 'pr': pr, 'head': head, 'runId': r['id'], 'attempt': r['run_attempt'], 'evidence': evidence, 'steps': {}}
         write_record(path, record, new=fresh)
@@ -309,19 +317,22 @@ def under_lock(repo, pr, head, wait, listed, path, shown):
         outcome, why = advance(repo, path, record)
     except OutOfTime as e:
         outcome, why = 'uncertain', f'{e} after the record was written: nothing more is sent for this attempt by this run'
+    except RateLimited as e:
+        outcome, limit = 'uncertain', {'rateLimit': e.limit}
+        why = f'GitHub refused a read for a rate limit after the record was written ({e}); no step in it is sent again'
     except READ_FAILED as e:
         outcome, why = 'uncertain', f'a read after the record was written failed ({e!r}); nothing is sent again for this attempt'
     return {**shown, 'outcome': outcome, 'reason': why, 'evidence': record['evidence'], 'newAttempt': record.get('newAttempt'),
-            'record': str(path)}
+            'record': str(path), **limit}
 
 
-def not_reached(repo, listed, records):
-    """A run on the head left for a later run of this script, the time budget spent before it."""
+def not_reached(repo, listed, records, why):
+    """A run on the head left for a later run of this script, WHY having come before it."""
     path = record_of(records, repo, listed)
     if listed.get('status') != 'queued' and not path.exists():
         return None
     return {'runId': listed['id'], 'attempt': listed['run_attempt'], 'workflow': listed.get('name') or listed.get('path'),
-            'outcome': 'skipped', 'reason': 'not reached: the time budget ran out first; nothing was sent for it by this run',
+            'outcome': 'skipped', 'reason': f'not reached: {why} first; nothing was sent for it by this run',
             'evidence': [], 'newAttempt': None, 'record': str(path) if path.exists() else None}
 
 
@@ -331,11 +342,16 @@ def recover(repo, pr, head, wait):
         return {'outcome': 'none', 'detail': why, 'runs': []}
     listed = [r for r in pages(f'repos/{repo}/actions/runs?head_sha={head}', 'workflow_runs') if r.get('head_sha') == head]
     records = record_dir('ci-recover')  # once, while there is time for its git: not_reached runs past the budget
-    runs = [x for x in (one(repo, pr, head, wait, r, records) if left() > 0 else not_reached(repo, r, records)
-                        for r in listed) if x]
-    outcome = next((o for o in ORDER if any(x['outcome'] == o for x in runs)), 'none')
+    runs, limit = [], {}
+    for r in listed:
+        why = 'GitHub limited its reads' if limit else None if left() > 0 else 'the time budget ran out'
+        x = not_reached(repo, r, records, why) if why else one(repo, pr, head, wait, r, records)
+        if x and 'rateLimit' in x:
+            limit = {'rateLimit': x.pop('rateLimit')}
+        runs += [x] if x else []
+    outcome = next((o for o in ORDER if any(x['outcome'] == o for x in runs)), 'limited' if limit else 'none')
     detail = '; '.join(f"run {x['runId']} attempt {x['attempt']}: {x['outcome']}, {x['reason']}" for x in runs) or 'no queued run on the head'
-    return {'outcome': outcome, 'detail': detail, 'runs': runs}
+    return {'outcome': outcome, 'detail': detail, 'runs': runs, **limit}
 
 
 def collect(argv):
@@ -362,4 +378,4 @@ def collect(argv):
 
 
 if __name__ == '__main__':
-    sys.exit(report(collect, sys.argv[1:], seal=True))
+    sys.exit(report(collect, sys.argv[1:], seal=True, limits=True))

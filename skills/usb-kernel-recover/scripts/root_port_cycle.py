@@ -6,6 +6,8 @@ nothing else (usb_recover.sh root-cycle, agentrc#149); the caller supervises eve
   root_port_cycle.py off <bus> <port> <token>    ClearPortFeature(PORT_POWER)
   root_port_cycle.py on <bus> <port> <token>     SetPortFeature(PORT_POWER)
 
+The kernel may power the port again before `on` (usb_recover.sh ROOT_OFF_SECS); `on` is then a no-op.
+
 Exit 0 done, 2 usage, 3 refused before any switching request (check never switches), 1 the
 off/on request failed after it was issued (it may have reached the hub).
 

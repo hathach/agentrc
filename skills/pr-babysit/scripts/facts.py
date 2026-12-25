@@ -129,6 +129,17 @@ def run(*argv, ok=(0,)):
         raise Unusable(f"{' '.join(argv)}: output is not UTF-8")
 
 
+# gh's last word on a request GitHub answered 4xx: `gh: MESSAGE (HTTP 403)`, `gh: HTTP 403` without a message. 408 is a
+# timeout, which may have landed.
+REFUSED = re.compile(r'(?:^gh: |\()HTTP 4(?!08)\d\d\)?$', re.M)
+
+
+def refused(err):
+    """Whether ERR, a failed gh api write's stderr, proves nothing was written: GitHub refused it. Any other failure may
+    have landed."""
+    return bool(REFUSED.search(err))
+
+
 NOT_STARTED = (124, '', 'not started: the time budget ran out')  # attempt's receipt for a command it never started
 
 
@@ -177,7 +188,8 @@ class Busy(Unusable):
 @contextmanager
 def locked(path, timeout=None):
     """path's .lock beside it held exclusively for the block, waiting while another process holds it: for good, or up
-    to timeout seconds, then Busy."""
+    to timeout seconds, then Busy. Yields the lock's file: a process given its descriptor on POSIX keeps the lock past
+    this one's kill, never past the block's end."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_suffix('.lock')
     deadline = None if timeout is None else time.monotonic() + timeout
@@ -194,7 +206,11 @@ def locked(path, timeout=None):
                     break
                 except BlockingIOError:
                     wait()
-            yield
+            try:
+                yield fd
+            finally:
+                # Not left to the close: a process that inherited the descriptor would go on holding it.
+                fcntl.flock(fd, fcntl.LOCK_UN)
         else:
             # msvcrt locks are mandatory and per handle: lock a byte past the content; LK_LOCK gives up after ~10 s.
             os.lseek(fd.fileno(), 1 << 30, os.SEEK_SET)
@@ -207,7 +223,7 @@ def locked(path, timeout=None):
                         raise
                     wait()
             try:
-                yield
+                yield fd
             finally:
                 # Windows may release a closed handle's lock only after a delay.
                 os.lseek(fd.fileno(), 1 << 30, os.SEEK_SET)
@@ -227,13 +243,17 @@ def fsync_dir(path):
 
 def synced_dirs(directory):
     """fsync directory, where a file was renamed in, and each ancestor up to the root: a rename or mkdir is durable only
-    once its parent's entry is, and which of them this or an earlier attempt made is unknown. One this user can neither
-    open nor write, as /home may be, is passed over: no attempt of theirs made an entry in it."""
+    once its parent's entry is, and which of them an earlier attempt made is unknown. An ancestor this user can neither
+    open nor write, as /home may be, is passed over: no attempt of theirs made an entry in it. So is one whose file
+    system syncs no directory (#705), as nothing could make an entry there durable."""
     for d in (directory, *directory.parents):
         try:
             fsync_dir(d)
         except PermissionError:
             if os.access(d, os.W_OK, effective_ids=True):  # the ids os.open goes by
+                raise
+        except OSError as e:
+            if e.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP) or d == directory:
                 raise
 
 
@@ -375,29 +395,27 @@ def mtime(path):
 
 def payloads(sid, file, digest, since):
     """(the payload texts this session's subagent transcripts written since `since` give FILE and DIGEST in their first
-    user record, newest transcript first, how many were read); Bounded when there are more of them than SCAN_FILES, or
-    the bytes bound stopped the scan first. An older transcript is an earlier launch's: none holds this launch's file.
-    With since None (a launch with no LAUNCH_MARK) the newest are read up to either bound, which counts only when what
-    was read holds no match."""
+    user record, newest transcript first, how many were read); read up to SCAN_FILES or SCAN_BYTES, and Bounded when
+    either stopped the scan before any match. An older transcript is an earlier launch's: none holds this launch's file.
+    With since None (a launch with no LAUNCH_MARK) every transcript of the session is a candidate."""
     root = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
     found = sorted((p for p in root.glob(f'projects/*/{sid}/subagents/**/agent-*.jsonl')
                     if since is None or mtime(p) >= since - SCAN_SLACK_S), key=mtime, reverse=True)
-    if since is not None and len(found) > SCAN_FILES:
-        raise Bounded(f'{len(found)} transcripts written since the launch began, over {SCAN_FILES}')
     head = f'{PAYLOAD} {file} {digest} '
     got, left = [], SCAN_BYTES
     for n, path in enumerate(found):
-        if n == SCAN_FILES:  # since is None
+        if n == SCAN_FILES:
             if got:
                 return got, n
-            raise Bounded(f'the {SCAN_FILES} newest of {len(found)} transcripts read, the launch having no {LAUNCH_MARK}')
+            unmarked = f', the launch having no {LAUNCH_MARK}' if since is None else ''
+            raise Bounded(f'the {SCAN_FILES} newest of {len(found)} transcripts read{unmarked}')
         try:
             with open(path, encoding='utf-8', errors='replace') as f:
                 for _ in range(SCAN_LINES):
                     line = f.readline(left + 1)
                     left -= len(line)
                     if left < 0:
-                        if since is None and got:
+                        if got:
                             return got, n
                         raise Bounded(f'{SCAN_BYTES} bytes read, in {n + 1} of {len(found)} transcripts')
                     if not line:
@@ -425,7 +443,9 @@ def stage(file, digest, since):
         try:
             got, scanned = payloads(sid, file, digest, since)
         except Bounded as e:
-            raise Unusable(f'facts.py stage: the transcript scan stopped at its bound ({e}) before finding the payload for {file}') from None
+            if wait is None:
+                raise Unusable(f'facts.py stage: the transcript scan stopped at its bound ({e}) before finding the payload for {file}') from None
+            got = []
         if got or wait is None:
             break
         time.sleep(wait)

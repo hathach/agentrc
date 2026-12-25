@@ -19,8 +19,9 @@ WAIT_MARGIN before it; a command without it never waits.
 An armed check reuses the config dir's last reading while it is trusted; the
 trust window shrinks with headroom and with the burn rate between readings.
 A failed refresh keeps the last reading, retried after FLOOR seconds backing
-off to SLICE. Any other failure while armed blocks: Claude Code lets a hook
-that errors, prints nothing or times out proceed. State lives in $CLAUDE_CONFIG_DIR/credit-guard/:
+off to SLICE, and a wait outlasts a busy usage lock. Any other failure while
+armed blocks: Claude Code lets a hook that errors, prints nothing or times out
+proceed. State lives in $CLAUDE_CONFIG_DIR/credit-guard/:
 usage.json (the shared reading), readings.log (every fetch, for tuning
 HEADROOM), sessions/<session_id>.off (the session's guard is off) and waits/<pid>.json
 (a hook waiting now; `credit_guard.py status` lists them).
@@ -53,6 +54,7 @@ WAIT_MARGIN = 300  # seconds a waiting hook keeps below its registered timeout; 
 WAIT_EVENTS = ('UserPromptSubmit', 'PreToolUse')
 SLICE = 300  # seconds: longest sleep between a waiting hook's checks, and its record's heartbeat
 RESET_SLACK = 60  # seconds past resets_at before the first check
+JITTER = 10  # seconds: at most this much later, so the hooks waiting on one limit do not all read at once
 
 
 def guard_dir():
@@ -129,9 +131,13 @@ def trust_window(now, used, prev):
     return max(window, FLOOR)
 
 
+class LockBusy(TimeoutError):
+    """Another hook held the usage lock past LOCK_WAIT."""
+
+
 @contextlib.contextmanager
 def locked(d):
-    """The held usage lock; raises after LOCK_WAIT so the hook still answers before its timeout."""
+    """The held usage lock; raises LockBusy after LOCK_WAIT so the hook still answers before its timeout."""
     f = (d / 'usage.lock').open('w')
     deadline = time.monotonic() + LOCK_WAIT
     if not fcntl:  # msvcrt locks are mandatory and per handle: lock a byte past the (empty) content
@@ -152,7 +158,7 @@ def locked(d):
         except BlockingIOError:
             if time.monotonic() > deadline:
                 f.close()
-                raise TimeoutError('usage lock busy')
+                raise LockBusy('usage lock busy')
             time.sleep(0.1)
     try:
         yield f
@@ -294,7 +300,9 @@ def full_reason(rec, full):
 
 def windows():
     """lib/windows.py, whose retries outlast a reader holding a file open there; imported only where needed."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'lib'))
+    lib = str(Path(__file__).resolve().parents[2] / 'lib')
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
     import windows as w
     return w
 
@@ -321,10 +329,13 @@ def waiters(tag=None):
 
 def wait(event, rec, budget):
     """Wait in the hook until every limit is back below 100%: the reply that lets the call through, or the block
-    when the reset lies beyond the budget, the budget runs out or the usage read is refused."""
+    when the reset lies beyond the budget, the budget runs out or the usage read is refused. A usage lock busy past
+    LOCK_WAIT is polled again within the budget."""
     name = event.get('hook_event_name')
     deadline = time.monotonic() + budget
     since, polls = time.time(), 0
+    import random  # here, not at the top: only a wait needs it
+    jitter = random.uniform(0, JITTER)
     d = state_dir() / 'waits'
     d.mkdir(exist_ok=True)
     path = d / f'{os.getpid()}.json'
@@ -337,6 +348,8 @@ def wait(event, rec, budget):
                 return block(name, f'{full_reason(rec, full)}; beyond this hook\'s wait ({duration(left)} left)')
             if left <= 0:
                 return block(name, f'{full_reason(rec, full)}; still full after waiting {duration(time.time() - since)}')
+            if at:
+                first = min(first + jitter, time.time() + left)
             if time.time() < first:
                 pause = first - time.time()
             else:  # past the reset, or none known: poll, backing off from FLOOR to SLICE
@@ -349,7 +362,10 @@ def wait(event, rec, budget):
             time.sleep(pause)
             if time.time() < first:
                 continue  # a slice of a known wait: the record's heartbeat, no usage read
-            rec, err = reading(time.time())
+            try:
+                rec, err = reading(time.time())
+            except LockBusy:
+                continue
             if code := refused(err):
                 return block(name, f'{full_reason(rec, full_limits(rec) or full)}; usage read refused (HTTP {code}) '
                                    'while waiting')

@@ -307,6 +307,9 @@ class Wait(Base):
         patch = mock.patch.object(cg, 'time', self.clock)
         patch.start()
         self.addCleanup(patch.stop)
+        no_jitter = mock.patch.object(cg, 'JITTER', 0)
+        no_jitter.start()
+        self.addCleanup(no_jitter.stop)
         self.seen_waiters = []
         self.clock.on_sleep = lambda c: self.seen_waiters.append(cg.waiters())
 
@@ -469,6 +472,64 @@ class Wait(Base):
         self.replies += [OSError('offline'), usage(session=0)]
         self.assertIn('systemMessage', self.handle(ev('PreToolUse'), T0 + 1))
         self.assertEqual(self.calls, 3)
+
+    def hold_lock(self, since, until):
+        """Another hook holding the usage lock from the first sleep past `since` to the first past `until`."""
+        holder, held = cg.locked(self.state), []
+
+        def on_sleep(c):
+            if not held and since <= c.now < until:
+                holder.__enter__()
+                held.append(True)
+            elif held == [True] and c.now >= until:
+                holder.__exit__(None, None, None)
+                held.append(False)
+        self.clock.on_sleep = on_sleep
+        self.addCleanup(lambda: held == [True] and holder.__exit__(None, None, None))
+
+    def test_a_usage_lock_busy_at_the_reset_keeps_waiting(self):
+        self.open_session(usage(session=100, resets={'session': T0 + 100}))
+        first = T0 + 100 + cg.RESET_SLACK
+        self.hold_lock(first, first + cg.LOCK_WAIT + 1)
+        self.replies.append(usage(session=0))
+        self.assertIn('systemMessage', self.handle(ev('PreToolUse'), T0 + 1))
+        self.assertEqual(self.calls, 2)
+        self.assertLess(self.clock.now, first + 2 * cg.LOCK_WAIT + cg.FLOOR, 'read again a poll later')
+
+    def test_a_usage_lock_busy_past_the_budget_stops_within_it(self):
+        self.open_session(usage(session=100, resets={'session': T0 + 100}))
+        self.hold_lock(T0 + 100, float('inf'))
+        out = self.handle(ev('PreToolUse'), T0 + 1, timeout=cg.WAIT_MARGIN + 400)
+        self.assertBlocks(out)
+        self.assertIn('still full after waiting', out['stopReason'])
+        self.assertLessEqual(self.clock.now, T0 + 1 + 400 + cg.LOCK_WAIT + 1)
+
+    def test_a_timeout_that_is_no_busy_lock_ends_the_wait(self):
+        self.open_session(usage(session=100, resets={'session': T0 + 100}))
+        rec = cg.load(self.state)
+        with mock.patch.object(cg, 'reading', side_effect=[(rec, None), TimeoutError('state read timed out')]) as reading:
+            out = self.handle(ev('PreToolUse'), T0 + 1)
+        self.assertBlocks(out)
+        self.assertIn('state read timed out', out['stopReason'])
+        self.assertEqual(reading.call_count, 2)
+
+    def test_the_first_read_after_a_reset_is_spread_but_never_past_the_budget(self):
+        reset = T0 + 1000
+        for budget, spread in ((cg.MAX_WAIT, 7), (reset + cg.RESET_SLACK + 3 - (T0 + 1), 3)):
+            with self.subTest(spread=spread), mock.patch('random.uniform', return_value=7):
+                self.clock.now = T0 + 1
+                (self.state / 'usage.json').unlink(missing_ok=True)
+                self.open_session(usage(session=100, resets={'session': reset}))
+                self.replies.append(usage(session=0))
+                self.assertIn('systemMessage', self.handle(ev('PreToolUse'), T0 + 1, timeout=cg.WAIT_MARGIN + budget))
+                self.assertAlmostEqual(self.clock.now, reset + cg.RESET_SLACK + spread)
+
+    def test_the_shared_lib_is_put_on_the_path_once(self):
+        lib = str(SCRIPT.parents[2] / 'lib')
+        with mock.patch.object(sys, 'path', [p for p in sys.path if p != lib]):
+            for _ in range(2):
+                cg.windows()
+            self.assertEqual(sys.path.count(lib), 1)
 
     def test_waiters_filter_by_tag_and_reading_them_creates_nothing(self):
         self.assertEqual(cg.waiters(), [])

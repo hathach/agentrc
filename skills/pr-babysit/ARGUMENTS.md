@@ -45,8 +45,9 @@ A key not listed here throws before anything runs.
   not a review: a pass lists each reviewer whose state was read and is not a
   review of the head in `unreviewed`. Only a trigger switch makes one required.
 - `maxCycles`: cycle ceiling, default 32, counting a cycle that only waited on
-  CI or bots, but not one that only waited out a CodeRabbit rate limit under
-  `coderabbitTrigger`; a resumed launch defaults to its state's.
+  CI or bots, but not one that, under `coderabbitTrigger`, only waited out
+  CodeRabbit's rate limit or an ask's turn behind another PR's; a resumed
+  launch defaults to its state's.
 - `autoPush` (default false, a dry run: fixes left uncommitted, nothing posted)
   and `markSonar` (needs `autoPush` and `SONAR_TOKEN`: marks the SonarCloud
   issue behind a refuted code-scanning comment, or a fixed one SonarCloud still
@@ -60,7 +61,8 @@ A key not listed here throws before anything runs.
   for the review up to the silent-bot cap. Once
   per head too, it comments `@coderabbitai review` instead when that tick
   failed (a summary with no box to tick, a failed edit), unless the box reads
-  ticked or such a comment follows the head event, when CodeRabbit's
+  ticked or such a comment follows the head event, when GitHub refused that
+  tick, when CodeRabbit's
   review of the head failed (such as a `Review failed` check run), and
   `@coderabbitai full review` when it skipped the head with no files to review
   (a `No files to review` check run, such as on an adopted merge of the base
@@ -84,11 +86,19 @@ A key not listed here throws before anything runs.
   it is deferred to its turn, which is no ask of the head and is waited for
   like a limit, up to `coderabbitWaitHours`; with no limit waited out it is
   made at once, as an account that is not limited reviews several PRs an hour.
+  A head with nothing left to ask gives its place up, by one call that posts
+  nothing, when it reads reviewed or paused, was replaced or its PR ended.
+  While another reviewer is still waited on, that one sets the pace and the
+  waiting ask makes no call before its time.
   The order holds only there: another host or user and a request typed by hand
   on another PR spend the same quota outside it, and no request is timed to a
-  fresh reset. A request that
-  failed before its post, so posted nothing, is tried once more; one that may
-  have posted waits for the next window. A tick that failed before this
+  fresh reset. A tick or request that failed before its write asked nothing
+  and is not counted: it is tried once more in the launch, a limited head's
+  request once more in each window, and else left for a relaunch, which asks
+  it. A request GitHub refused is made again no earlier than the script says,
+  an hour on, up to `coderabbitWaitHours` (`refused: true` beside `deferred`
+  below). One that may have posted, its answer lost included, counts, and
+  waits for the next window. A tick that failed before this
   fallback existed, recorded in a state, still gets its one comment from a
   relaunch. The first launch with the switch latches the run, as
   `greptileTrigger` does: every later head needs CodeRabbit's review, a launch
@@ -100,7 +110,8 @@ A key not listed here throws before anything runs.
   make, if any, for a limit `nextAt`, when the next request is due, with
   `pastWait: true` when that is past `coderabbitWaitHours`, the same two with
   `deferred: true` for a tick or request still waiting for its turn, and
-  `nothingToReview: true` when the reading is a no-files skip.
+  `nothingToReview: true` when the reading is a no-files skip; beside
+  `nextAt`, `waitEnds` is when `coderabbitWaitHours` run out.
   Needs `autoPush` and `coderabbit` in `autoRun`; the switch itself is never
   restored from a state.
 - `coderabbitWaitHours` (integer >= 1, default 6; a resumed launch defaults
@@ -140,7 +151,7 @@ A key not listed here throws before anything runs.
   paths are ignored; any other pre-existing edit refuses the start. A resume
   that leaves it out continues in the state's `checkoutDir` when that is the
   session directory's worktree; one that names another refuses.
-- `protected`: regex over repo-relative paths that adds to a baseline applied
+- `protected`: regex over repo-relative paths, or a list of them, that adds to a baseline applied
   with or without it, the checks that gate the PR: everything under
   `.github/workflows/`; in any directory, since Claude Code and Codex read
   nested ones too, `.claude` and `.agents`, each as a bare name (a tracked
@@ -156,9 +167,13 @@ A key not listed here throws before anything runs.
   also holds a withheld finding, which gets no fix note, and the launch stops
   `fixes-withheld`, the push in that cycle's `history` entry (`reviewPush` or
   `ciPush`). Any stop of that cycle names the withheld fixes in `withheld`;
-  they are never fixed, answered or held for the caller. A state records only
-  the regex passed (`null` without one), never the baseline, so a state from
-  before the baseline resumes with the same argument.
+  they are never fixed, answered or held for the caller. A state records the
+  regexes passed as a list, never the baseline, and it only grows: a
+  continuation gives the pinned value (`launch_result.py`'s `pinned`) or any
+  regex, whatever the state lacks is added, and none it holds is dropped.
+  One that gives none while the state holds some is refused, naming them. A
+  state from before the list (`null`, or one regex) continues the same way,
+  its cycles, answers, clocks and caches kept.
 - `reserved`: `[{ area, paths?, symbols? }]`, design areas the caller keeps
   for its own decision, one entry per `area` (what it covers, in words), with
   any plain repo-relative `paths` and `symbols` in them that help place it. A
@@ -183,7 +198,13 @@ A key not listed here throws before anything runs.
   but a whole `<BASE>` is a resolution failure, `build-unverifiable`, and
   a given `build` is run as given. Only a tool the resolver names is checked
   before the build: one only a build wrapper invokes and the contract never
-  names still fails the build as unverified. The build runs detached and is
+  names still fails the build as unverified. The resolver also names each
+  board family the command builds, with its setup, tools and the SDK or
+  submodule directories it needs, a missing or empty one stopping
+  `build-unverifiable` too; Espressif's export script and `idf.py` are added
+  whatever it gave. Its families are checked against the list the contract or
+  its tool prints, when there is one; the log says when there is none, and a
+  family it then missed can still fail the batch. The build runs detached and is
   waited on over calls of at most nine minutes each, up to 180 minutes; one
   past that is stopped, process tree included, and stops `build-unverifiable`
   with `timedOut: true`, apart from a build that failed. A command that exits 2
@@ -191,6 +212,24 @@ A key not listed here throws before anything runs.
   `build-unverifiable` too. Every `build-unverifiable` and
   `fix-verification-failed` stop leaves the fixes uncommitted for the caller's
   review and names the paths their writers were given in `uncommitted`.
+- `hooksEnv`: `{ NAME: value }`, environment the repository's hooks need, for
+  the hook runs, on the fix and on HEAD, for the commit that runs the rest of
+  them, and for preflight's look for the bash they need on Windows; `build`
+  keeps its own setup. A value is literal, no variable or `~` expanded, so a
+  path is absolute, and never a secret: it is stored in the evidence and
+  request files. `SKIP`, `GIT_*`, `AGENTRC_EMIT*` and
+  `AGENTRC_STDIN*` are refused. Per launch.
+  The hooks run detached like the build, up to 180 minutes, and the commit
+  takes the sealed evidence of that run instead of running them again; other
+  content, paths or environment than it covers commits nothing. Files a hook
+  regenerates join the commit after a second run over all of its paths, which
+  must change nothing more. A refused commit leaves the verified fixes
+  uncommitted (`push-failed`, `committed: false`). Under
+  `shell: 'powershell'`, a local hook that runs bash, by its `entry`, a `.sh`
+  file or a shell shebang, stops `hooks-need-bash` before any writer when the
+  host has none, naming the hooks in `hooks`: make the repair by hand and
+  rejoin it by `adoptHead`, or launch where bash is. A hook that calls bash
+  only inside another program is not seen and fails as that hook.
 - `ciWait`: minutes to wait on pending checks, default 30. CodeRabbit's own
   check is left out when coderabbit is in `autoRun` and the review lane runs:
   the review lane waits on it. A head with no other check registered settles
@@ -214,7 +253,9 @@ A key not listed here throws before anything runs.
   under a record in the git common dir. A recovery, or a run that completed
   rather than cancelled (`completed`, not re-run), re-arms the CI wait and is
   never green; any other outcome stops `ci-stuck` with `ciRecovery`: its
-  outcome, and each run's evidence, step and record.
+  outcome, and each run's evidence, step and record. A GitHub rate limit on
+  its reads (`limited` when nothing was sent, else `uncertain`) stops
+  `github-rate-limited`, and a relaunch after the reset runs it again.
 - `ciNotes`: what the caller established about this PR's CI, handed to the
   judge verbatim; it never revises a placed verdict stored on the head, while
   a stored unclassified failure is judged again once the notes change.
@@ -222,6 +263,17 @@ A key not listed here throws before anything runs.
   result shows beside a failure: never fixed, and a run red only from them
   passes, listing them. A key covers every failure shown with it, such as
   two HIL cells failing the same way. Per launch.
+- `skippedFailures`: `[{ key, cells, rig, reason }]`, unplaced
+  (`unclassified`) failures left to the owner of the rig they ran on, `key` as
+  above and `cells` every cell it covers now, `null` for a failure with none.
+  A skipped failure is not placed, judged again for new `ciNotes`, fixed or
+  passed: it waits for the reviews, lets a gate stop as its own, then stops
+  `ci-red-skipped`, listed in `skipped`. It holds only for a failure the state
+  brought, on the same head, run and evidence: judged in this launch, changed
+  since, placed by the watcher, incomplete, or covering other cells than
+  `cells`, it is void, and the failure stops `ci-red-unclassified` as without
+  it, `skipsVoid` saying why. Only `acceptedFailures` passes it, a key never
+  in both. Per launch.
 - `deferrals`: `[{ findingId, commentDigest, issueUrl, reason }]`: valid
   findings left to an existing issue, answered with it, on the caller's word
   that the issue covers the finding; without `issueUrl`,
@@ -264,8 +316,9 @@ A key not listed here throws before anything runs.
   whole.
   `launch_result.py`'s `stateRef` names a copy it keeps outside the Workflow
   task directory, so a host reset does not take the state with it. Nothing
-  prunes those copies: one is needed only while a caller may continue from its
-  `stateRef`, so a finished PR's can be deleted by hand. A candidate the state
+  prunes those copies by itself: one is needed only while a caller may
+  continue from its `stateRef`; `retention.py` lists a finished PR's and
+  deletes them with `--apply`. A candidate the state
   holds unpublished (a repair or an adoption whose push failed or went
   unread, or a repair whose push the people's comments held) that the live PR
   head now is exactly was published after all:

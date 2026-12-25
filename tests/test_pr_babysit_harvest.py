@@ -522,6 +522,13 @@ class FailClosed(unittest.TestCase):
         r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(late)], EVENT_614, lambda c: iter(late))
         self.assertEqual(r['retryAt'], '2026-12-05T19:06:55Z', 'a person\'s edit after the window starts no new limit')
 
+    def test_an_edited_notice_is_dated_by_a_revision_a_second_before_the_comments_update(self):
+        """#650: REST's updated_at may trail the edit's own time by a second."""
+        read = [harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [dict(summary_614(), updated_at=at)], EVENT_614, lambda c: iter(HISTORY_614))
+                for at in ('2026-12-05T18:29:55Z', '2026-12-05T18:29:56Z')]
+        self.assertEqual((read[1]['kind'], read[1]['retryAt']), ('limited', '2026-12-05T19:08:55Z'), read[1]['reason'])
+        self.assertEqual(*read)
+
     def test_an_edited_notice_stays_unknown_when_its_history_proves_nothing(self):
         def read(history, c=None, event=EVENT_614, statuses=()):
             return harvest.coderabbit(HEAD, list(statuses), [SKIP_RUN_614], [c or summary_614(history)], event, lambda c: iter(history))
@@ -543,7 +550,13 @@ class FailClosed(unittest.TestCase):
                 self.assertEqual(r['state'], 'unknown')
                 self.assertIn('cannot be dated', r['reason'])
         self.assertEqual(read(HISTORY_614, dict(summary_614(), body=limit_notice('38 minutes')))['state'], 'unknown', 'the body moved on since')
-        self.assertEqual(read(HISTORY_614, dict(summary_614(), updated_at='2026-12-05T18:29:56Z'))['state'], 'unknown', 'so did its edit time')
+        for what, updated in (('its edit time moved on since', '2026-12-05T18:29:57Z'), ('the revision is later than the comment', '2026-12-05T18:29:54Z')):
+            with self.subTest(what):
+                r = read(HISTORY_614, dict(summary_614(), updated_at=updated))
+                self.assertEqual(r['state'], 'unknown')
+                self.assertIn('its newest revision is not the comment as read', r['reason'])
+        self.assertEqual(read(HISTORY_614, dict(summary_614(), body=limit_notice('38 minutes'), updated_at='2026-12-05T18:29:56Z'))['state'], 'unknown',
+                         'a second apart with another body')
         tie = [revision(limit_notice() + '\nfooter', '2026-12-05T18:40:00Z'), *HISTORY_614]
         r = read(tie, statuses=[status('success', 'Review completed', '2026-12-05T18:29:55Z')])
         self.assertEqual(r['state'], 'unknown', 'introduced at a status\'s second: one timestamp orders nothing')
@@ -1001,7 +1014,8 @@ class HumanWaiting(unittest.TestCase):
                 ('a bot', thread('coderabbitai', 'NONE', typename='Bot'), []),
                 ('a bot the repository trusts', thread('helper', 'MEMBER', typename='Bot'), []),
                 ('the author', thread('alice', 'OWNER'), []),
-                ('a deleted account', {**thread('bob'), 'comments': {'nodes': [{**thread('bob')['comments']['nodes'][0], 'author': None}]}}, [])):
+                ('a deleted account', {**thread('bob'), 'comments': {**thread('bob')['comments'], 'nodes': [
+                    {**thread('bob')['comments']['nodes'][0], 'author': None}]}}, [])):
             with self.subTest(name):
                 self.assertEqual(self.waiting(threads=[t]), want)
         self.assertEqual(self.waiting(reviews=[reviewed('bob', 'Keep TUSB_SPEED_LOW', EVENT, 3, state='CHANGES_REQUESTED')]), [('review', 3)])

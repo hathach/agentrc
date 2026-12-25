@@ -152,9 +152,9 @@ class SurvivorGuard(unittest.TestCase):
             self.assertEqual(helpers.descendants(), {parent: (os.getpid(), 'S', '1')})
 
     def test_a_survivor_reparented_while_a_walk_runs_is_still_found(self):
-        # the command text is diagnostic only: /proc may show it empty (#232)
-        for unnamed in (False, True):
-            with self.subTest(unnamed=unnamed):
+        # the command text is diagnostic only: /proc may show it empty (#232), or still the parent's
+        for name in ('sleep 60', '', '[pytest-xdist running] a::test'):
+            with self.subTest(name=name):
                 baseline = {(pid, st[2]) for pid, st in helpers.descendants().items()}
                 p = subprocess.Popen(['sleep', '60'])
                 self.addCleanup(p.wait)
@@ -169,8 +169,8 @@ class SurvivorGuard(unittest.TestCase):
                     return kids
                 with mock.patch.object(helpers, 'children', first_walk_misses_it), \
                         mock.patch.object(helpers, 'SURVIVOR_GRACE', 0), \
-                        mock.patch.object(helpers, 'cmdline', (lambda pid: '') if unnamed else helpers.cmdline), \
-                        self.assertRaisesRegex(AssertionError, rf'outlived their test: {p.pid} (sleep 60)?$'):
+                        mock.patch.object(helpers, 'cmdline', lambda pid: name), \
+                        self.assertRaisesRegex(AssertionError, rf'outlived their test: {p.pid} [^;]*$'):
                     helpers.check_no_survivors(baseline)
                 self.assertEqual(missed, [p.pid])
                 self.assertIsNotNone(p.poll(), 'the check ended it')

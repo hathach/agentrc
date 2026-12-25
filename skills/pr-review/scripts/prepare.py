@@ -53,6 +53,10 @@ nothing of this runs. On a `same` head `repair` also has `submittedReview`, the 
 head (by the human included), which the repair takes its findings from, else null with `submittedWhy`; one unsent
 answer bundle an earlier auto-fix deferred on that review no longer refuses the run: `deferredAnswers` counts its
 answers, which wait for the repair to end.
+It adds `babysit` too: the repository's pr-babysit arguments as the pinned base commit gives them, never the head's, so
+a PR cannot choose the reviewers, triggers or `protected` of the launch that pushes to it (#665): {source, args}, the
+code span after "`pr-babysit` args" in CLAUDE.md, else AGENTS.md, `<num>` the PR; null when neither names any, and one
+that does not read refuses.
 
 --recheck-from R is the auto-fix recheck after a repair from our review submitted on R, which must be the last review
 on the ledger. Its scope is what the repair changed, as any incremental review's: `same` when the head is still R,
@@ -117,6 +121,8 @@ WRITE = ('admin', 'maintain', 'push')
 MAX_GROUPS = 6
 REVIEW_FILE = 'REVIEW.md'
 REVIEW_MAX = 16 * 1024
+BABYSIT_FILES = ('CLAUDE.md', 'AGENTS.md')
+BABYSIT = re.compile(r'`pr-babysit`\s+args\b([^`]*`(\{[^`]*\})`)?')
 SECTION = re.compile(r'## (.*)')
 BULLET = re.compile(r'[-*+](?:\s+(.*))?')
 FENCE = re.compile(r' {0,3}(`{3,}|~{3,})(.*)')
@@ -448,6 +454,29 @@ def review_policy(base):
     return {'source': f'{base}:{REVIEW_FILE}', **parse_review(text, where)}
 
 
+def babysit_args(base, pr):
+    """The base commit's pr-babysit arguments as prepare's `babysit`, None when it names none."""
+    for name in BABYSIT_FILES:
+        entry = git('ls-tree', '-z', base, '--', name)
+        mode, _, obj = entry.partition('\t')[0].split() if entry else (None, None, None)
+        if mode not in REGULAR:  # a symlink to the other one
+            continue
+        found = list(BABYSIT.finditer(git('cat-file', 'blob', obj)))
+        if not found:
+            continue
+        where, fix = f'{name} at base commit {base}', 'fix it on the base branch (a PR\'s own copy is never read)'
+        if len(found) > 1:
+            raise Unusable(f'{where} gives `pr-babysit` args {len(found)} times: keep one; {fix}')
+        if not found[0][2]:
+            raise Unusable(f'{where} names no arguments in a code span after "`pr-babysit` args"; {fix}')
+        try:
+            args = json.loads(found[0][2].replace('<num>', str(pr)))
+        except ValueError as e:
+            raise Unusable(f'{where}: its `pr-babysit` args are not a JSON object ({e}); {fix}') from None
+        return {'source': f'{base}:{name}', 'args': args}
+    return None
+
+
 def beside(top):
     """Whether a new worktree goes beside the checkout: it is a linked worktree."""
     dirs = git('-C', str(top), 'rev-parse', '--path-format=absolute', '--absolute-git-dir', '--git-common-dir').splitlines()
@@ -605,6 +634,7 @@ def prepare(a):
         raise Unusable(f"PR {a.pr} is {info.get('state')}; pr-review reviews open PRs")
     head, base, merge_base = pin(remote_for(repo), repo, a.pr, info)
     review = review_policy(base)
+    babysit = {'babysit': babysit_args(base, a.pr)} if a.auto_fix else {}
     path = ledger_path(repo, a.pr)
     token = a.token or secrets.token_hex(8)
     # Serialized with other prepares and releases of the PR from the ledger read to the tree's lock.
@@ -638,7 +668,7 @@ def prepare(a):
         pins = {'head': head, 'base': base, 'baseBranch': info['baseRefName'], 'mergeBase': merge_base, 'scopeBase': scope_base,
                 'mode': mode, 'groups': groups, 'recheckFrom': a.recheck_from, 'priorHead': prior}
         facts.write_text(json.dumps({**pins, 'changed': pr_paths, 'scope': scope, 'conflicts': conflicts, 'checks': checks,
-                                     'repair': repair, 'review': review}, indent=1) + '\n', encoding='utf-8')
+                                     'repair': repair, 'review': review, **babysit}, indent=1) + '\n', encoding='utf-8')
         # The selector reads one path a line: a path that line splitting breaks cannot go in the file.
         listing = ''.join(f'{p}\n' for p in pr_paths)
         changed_file = facts.with_name(f'changed-{head}.txt') if listing.splitlines() == pr_paths else None
@@ -658,7 +688,7 @@ def prepare(a):
         'changed': len(pr_paths), 'scoped': len(scope), 'groups': groups, 'overCap': over,
         'tooling': [p for p in pr_paths if TOOLING.search(p)], 'ci': ci,
         'ledger': path.as_posix(), 'facts': facts.as_posix(), 'synced': synced, 'reconciled': reconciled, 'changedFile': changed_file and changed_file.as_posix(),
-        'review': review, **({'repair': repair} if a.auto_fix else {}),
+        'review': review, **({'repair': repair} if a.auto_fix else {}), **babysit,
     }
 
 

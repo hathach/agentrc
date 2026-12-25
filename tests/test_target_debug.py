@@ -791,13 +791,39 @@ class ProbeStateUnitTest(unittest.TestCase):
             return procs[-1]
         return popen
 
-    def stop_on(self, signum, after):
-        """Send signum to this process after `after` s, with a handler that stops the run() in progress."""
+    def once_printed(self, then=lambda: None, popen=subprocess.Popen):
+        """Hold back run()'s wait, and its timeout, until the tool has printed, then call then(). Before that wait a
+        raising handler leaves run() ahead of its cleanup, and the tool may not have set its own handlers yet."""
+        def start(*args, stdout, **kwargs):
+            proc = popen(*args, stdout=stdout, **kwargs)
+            wait = proc.communicate
+
+            def communicate(*a, **k):
+                deadline = time.monotonic() + 20
+                while not os.fstat(stdout.fileno()).st_size and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                then()
+                return wait(*a, **k)
+            proc.communicate = communicate
+            return proc
+        patch = mock.patch.object(probe_state.subprocess, 'Popen', start)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def signal_in_run(self, signum, after=(0.1,), popen=subprocess.Popen):
+        """Send signum to this process at each of the `after` s from once_printed."""
+        def arm():
+            for seconds in after:
+                timer = threading.Timer(seconds, os.kill, (os.getpid(), signum))
+                self.addCleanup(timer.cancel)
+                timer.start()
+        self.once_printed(arm, popen)
+
+    def stop_on(self, signum, popen=subprocess.Popen):
+        """signal_in_run(signum), with a handler that stops the run() in progress."""
         previous = signal.signal(signum, lambda n, _: probe_state.stop_running(n))
         self.addCleanup(signal.signal, signum, previous)
-        timer = threading.Timer(after, os.kill, (os.getpid(), signum))
-        self.addCleanup(timer.cancel)
-        timer.start()
+        self.signal_in_run(signum, popen=popen)
 
     def test_a_tool_that_outlives_its_kill_fails_naming_its_pid(self):
         # a tool in D state does not die on SIGKILL: its wait after the kill must be bounded
@@ -864,7 +890,7 @@ class ProbeStateUnitTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == 'nt', 'os.kill would terminate the process on Windows')
     def test_a_signal_during_a_session_unwinds_it_promptly_with_its_output(self):
-        self.stop_on(signal.SIGTERM, 0.5)
+        self.stop_on(signal.SIGTERM)
         start = time.monotonic()
         with mock.patch.object(probe_state.windows, 'kill_tree', wraps=probe_state.windows.kill_tree) as kill_tree:
             with self.assertRaises(probe_state.Cancelled) as cm:
@@ -880,6 +906,7 @@ class ProbeStateUnitTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == 'nt', 'SIGTERM first is POSIX only')
     def test_a_tool_that_ignores_sigterm_is_killed_after_the_grace(self):
+        self.once_printed()
         start = time.monotonic()
         with mock.patch.object(probe_state, 'TERM_GRACE', 0.5), \
                 mock.patch.object(probe_state.windows, 'kill_tree', wraps=probe_state.windows.kill_tree) as kill_tree:
@@ -911,8 +938,8 @@ class ProbeStateUnitTest(unittest.TestCase):
             procs.append(Interrupted(*args, **kwargs))
             self.addCleanup(real.wait, procs[-1], 10)
             return procs[-1]
-        with mock.patch.object(probe_state.subprocess, 'Popen', popen), \
-                mock.patch.object(probe_state.windows, 'kill_tree', wraps=probe_state.windows.kill_tree) as kill_tree:
+        self.once_printed(popen=popen)
+        with mock.patch.object(probe_state.windows, 'kill_tree', wraps=probe_state.windows.kill_tree) as kill_tree:
             with self.assertRaises(Stop) as cm:
                 probe_state.run(self.GUARDED_TOOL, 0.3)
         self.assertIn('GUARDED', cm.exception.text)
@@ -923,9 +950,7 @@ class ProbeStateUnitTest(unittest.TestCase):
     @unittest.skipIf(os.name == 'nt', 'os.kill would terminate the process on Windows')
     def test_stop_signals_cancel_the_session_and_restore_the_handlers(self):
         before = signal.getsignal(signal.SIGTERM)
-        timer = threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM))
-        self.addCleanup(timer.cancel)
-        timer.start()
+        self.signal_in_run(signal.SIGTERM)
         with mock.patch.object(probe_state.windows, 'kill_tree', wraps=probe_state.windows.kill_tree) as kill_tree:
             with self.assertRaises(probe_state.Cancelled) as cm:
                 with probe_state.stop_signals_cancel():
@@ -951,18 +976,20 @@ class ProbeStateUnitTest(unittest.TestCase):
             raise Stop()
         previous = signal.signal(signal.SIGUSR1, on_signal)
         self.addCleanup(signal.signal, signal.SIGUSR1, previous)
-        timers = [threading.Timer(t, os.kill, (os.getpid(), signal.SIGUSR1)) for t in (0.3, 0.8, 1.3)]
-        for timer in timers:
-            self.addCleanup(timer.cancel)
-            timer.start()
-        start = time.monotonic()
+        self.signal_in_run(signal.SIGUSR1, (0.1, 0.4, 0.7))
+        real, killed = probe_state.windows.kill_tree, []
+
+        def killing(*args, **kwargs):
+            killed.append(time.monotonic())
+            return real(*args, **kwargs)
         with mock.patch.object(probe_state, 'TERM_GRACE', 1.5), \
-                mock.patch.object(probe_state.windows, 'kill_tree', wraps=probe_state.windows.kill_tree) as kill_tree:
+                mock.patch.object(probe_state.windows, 'kill_tree', side_effect=killing) as kill_tree:
             with self.assertRaises(Stop) as cm:
                 probe_state.run(self.TERM_IGNORING_TOOL, 20)
-        took = time.monotonic() - start
         self.assertEqual(len(stops), 3)
-        self.assertTrue(1.75 < took < 3, took)    # one grace from the first interrupt, not one per interrupt
+        # one grace from the first interrupt, not one per interrupt
+        self.assertGreater(killed[0] - stops[0], 1.45)
+        self.assertLess(killed[0] - stops[-1], 1.5)
         kill_tree.assert_called_once()
         self.assertIsNotNone(kill_tree.call_args.args[0].poll())
         self.assertIn('GUARDED', cm.exception.text)
@@ -971,9 +998,8 @@ class ProbeStateUnitTest(unittest.TestCase):
     @unittest.skipIf(os.name == 'nt', 'os.kill would terminate the process on Windows')
     def test_a_tool_that_outlives_its_kill_after_a_signal_costs_one_bounded_wait(self):
         procs, waits, errors = [], [], []
-        self.stop_on(signal.SIGTERM, 0.5)
-        with mock.patch.object(probe_state, 'TERM_GRACE', 0.01), \
-                mock.patch.object(probe_state.subprocess, 'Popen', self.unreaped_popen(procs, waits)):
+        self.stop_on(signal.SIGTERM, self.unreaped_popen(procs, waits))
+        with mock.patch.object(probe_state, 'TERM_GRACE', 0.01):
             try:
                 probe_state.run(self.GUARDED_TOOL, 20)
             except probe_state.ToolError as e:
@@ -1635,9 +1661,13 @@ class PcSampleOpenOCDTest(FakeToolsCase):
         with self.assertRaisesRegex(probe_state.ToolError, 'did not finish within'):
             probe_state.run([sys.executable, '-c', tool], 3)
         pid = int(pidfile.read_text())
+        deadline = time.monotonic() + 5    # a killed process exits a moment after taskkill returns
+        while pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
         if pid_alive(pid):
-            subprocess.run(['taskkill', '/F', '/PID', str(pid)], capture_output=True)
-            self.fail('the grandchild outlived the timeout')
+            r = subprocess.run(['taskkill', '/F', '/PID', str(pid)], capture_output=True, text=True, errors='replace')
+            self.fail(f'the grandchild {pid} outlived the timeout; a taskkill of its own exited {r.returncode}: '
+                      f'{r.stdout}{r.stderr}')
 
     def test_a_multi_core_or_newly_halted_target_is_refused(self):
         r = self.run_cli('max32', '--samples', '2', '--halt-samples', '3', FAKE_PCSR='FFFFFFFF',

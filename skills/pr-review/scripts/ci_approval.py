@@ -57,8 +57,9 @@ inspection and assessment.
 The receipts, ci-approval.jsonl beside the inspection, are appended, no record ever rewritten or dropped: each approve's
 grant, assessment, the inspection it read (`inspection` its digest, `inspected` its id) and refusal, then each run's send
 intent, stored before its POST, and its outcome, a settled run's included. A last append cut short (a crash, a full
-disk), a last line with neither a newline nor a whole record, was never acted on: it is skipped, and the next append
-removes it. Any other unreadable line refuses approve and report until it is settled by hand.
+disk), a last line that still starts with the `~` an append puts in place of its first byte until the whole line is on
+disk, was never acted on: it is skipped, and the next append removes it. Any other unreadable line refuses approve and
+report until it is settled by hand.
 
 report reads the receipts and the inspection, never GitHub, for the approval's result on SHA (`runs`, each {id, attempt,
 name when the inspection holds it, outcome, sent when recorded, why}). --step-result is the step's own JSON line, kept
@@ -95,18 +96,18 @@ from ledger import digest, facts_path, ledger_dir, now, repo_of  # noqa: E402
 from prepare import gh_json, pr_view, workflow_runs  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'pr-babysit' / 'scripts'))
-from facts import FULL_SHA, NOT_STARTED, Parser, Unusable, attempt, fsync_dir, locked, run, write_record  # noqa: E402
+from facts import FULL_SHA, NOT_STARTED, Parser, Unusable, attempt, fsync_dir, locked, refused, run, write_record  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
 from check_runs import awaiting_approval, gated_runs, stamp  # noqa: E402
 
 SOURCE = re.compile(r'\A([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([A-Za-z0-9_./-]+)\Z')
-# GitHub's answer refusing the approval; 408 is a timeout, which may have landed.
-REFUSED = re.compile(r'\(HTTP 4(?!08)\d\d\)')
 SETTLED = ('approved', 'no-longer-held')
 UNSETTLED = ('sent', 'uncertain')
 # A run's created_at may trail the push it comes of by seconds, so a window of another PR is widened by as much.
 SLACK = timedelta(seconds=5)
 READBACKS, READBACK_WAIT = 3, 2
+# The first byte of a receipts line append() has not stored whole yet, which starts no JSON object.
+IN_FLIGHT = b'~'
 
 
 def inspection_path(repo, pr, head):
@@ -422,25 +423,30 @@ def record_of(line):
 
 
 def cut_tail(data):
-    """The last append of the receipts' bytes when it was cut short, else empty: append() stores a line whole before
-    anything acts on it, so nothing acted on this one. A whole record that only lacks its newline is kept: a dropped
-    send would be sent again."""
-    tail = data[data.rfind(b'\n') + 1:]
-    return tail if record_of(tail) is None else b''
+    """The last append of the receipts' bytes when it was cut short, else empty: append() clears a line's mark before
+    anything acts on it, so nothing acted on this one. A last line without the mark is never taken for one, however it
+    reads: a dropped send would be sent again."""
+    last = data.splitlines(keepends=True)[-1:]
+    return last[0] if last and last[0].startswith(IN_FLIGHT) else b''
 
 
 def append(path, record):
-    """Store the record as the last line, past a cut or unterminated one; the caller holds the receipts' lock."""
-    with open(path, 'a+b') as f:
-        f.seek(0)
+    """Store the record as the last line, past a cut or unterminated one, IN_FLIGHT its first byte until the rest is on
+    disk; the caller holds the receipts' lock."""
+    line = json.dumps(record, sort_keys=True).encode() + b'\n'
+    path.touch()
+    with open(path, 'r+b') as f:
         data = f.read()
         whole = data.removesuffix(cut_tail(data))
-        if whole != data:
-            f.truncate(len(whole))
-        newline = b'\n' if whole and not whole.endswith(b'\n') else b''
-        f.write(newline + json.dumps(record, sort_keys=True).encode() + b'\n')
-        f.flush()
-        os.fsync(f.fileno())
+        if whole and not whole.endswith((b'\n', b'\r')):
+            f.write(b'\n')
+            whole += b'\n'
+        f.truncate(len(whole))
+        for part in (IN_FLIGHT + line[1:], line[:1]):
+            f.seek(len(whole))
+            f.write(part)
+            f.flush()
+            os.fsync(f.fileno())
     fsync_dir(path.parent)
 
 
@@ -528,7 +534,7 @@ def send(repo, row, head, receipts):
     if code == 0:
         return (*read_back(repo, row, head), True)
     why = (err or out).strip()[:300] or f'gh exited {code}'
-    if REFUSED.search(err or ''):
+    if refused(err or ''):
         return 'failed', why, True
     return ('no-longer-held' if still_held(repo, row, head) is False else 'uncertain'), why, True
 

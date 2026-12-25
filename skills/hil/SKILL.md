@@ -162,7 +162,8 @@ nothing in it through a link.
   manual hold serialize through `hil_lock.session_mutex(<lock>)`, taken
   before the hold is validated. The shared probe check is
   `hil_flash.probe_users`, whose docstring has its coverage: a recognized
-  selector naming another probe excludes that process by its intended probe,
+  selector naming another probe (for openocd on an Espressif FTDI cfg, its
+  bus-port too) excludes that process by its intended probe,
   with no guarantee against discovery opens of other candidates, and an
   STM32_Programmer_CLI counts as using an ST-LINK (an `stlink` flasher's, or
   openocd's on `interface/stlink.cfg`) unless it selects only other ST-LINKs
@@ -350,8 +351,9 @@ recovery stay the contract's. Linux only.
 J-Link, ST-LINK and openocd session helpers and `openocd_esp`'s flash, reset and security read. Read it before
 calling them from code; the rules an operator needs are below.
 
-- `stlink` (STM32_Programmer_CLI) selects by `sn=` alone, which v2.23.0 got wrong on a host with an ST-LINK/V2-1 and a
-  V3 (given the V2-1's serial it drove the V3; hfp, 2026-12-10), so rig ST-LINKs flash through openocd.
+- `stlink` (STM32_Programmer_CLI) is only for a chip the host's openocd cannot flash (the farm's 4c9931a has no STM32H5
+  or STM32C5 target cfg); any other ST-LINK board uses openocd. Never use it with both an ST-LINK/V2-1 and a V3
+  connected: it selects by `sn=` alone, and v2.23.0 given the V2-1's serial drove the V3 (hfp, 2026-12-10).
 - `openocd_esp` (`scripts/hil_openocd_esp.py`) security: a USJ flash requires `security`, the Operation
   `read_security(serial, chip=, workdir=, timeout=, retains_lock=True)` returns: its child proven ended (cleanup `done`)
   and its evidence, `{"flashEncryption": "off", "secureBoot": "off", "source": <where it was read>}`, as `.security`. A
@@ -564,7 +566,9 @@ blocker.
   caveat, unless the contract names that result final; Results says whether the
   operator or its caller retries. Keep every attempt's report; a clean retry
   never erases an earlier run-level failure. An eligible retry that fails then
-  passes reads as a pass marked flaky, quoting both reports.
+  passes reads as a pass marked flaky, quoting both reports, or as not-run
+  while a test the failed attempt skipped has not run since. A failed row
+  without `cells` gets no such check: read that attempt's skips.
 - `locked` is an admission refusal, not a test failure: admit again once the
   holder releases, within the budget, or report the board not covered, naming
   the holder.

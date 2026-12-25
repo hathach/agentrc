@@ -13,7 +13,8 @@ it through hil_load (`load_file('skills/hil/scripts/gh_pr_comment.py')`, in its 
       head repo, branch and SHA); prints its number, or nothing when there is none or more than one; a --prs
       that is not a JSON list exits 2.
   gh_pr_comment.py job-attempt --repo R --run-id N --attempt N --job NAME
-      the attempt job NAME of run N attempt N ran in; prints nothing when it was skipped or did not run.
+      the attempt job NAME of run N attempt N ran in; prints nothing when it was skipped or did not run, and
+      exits 2 when the API does not say.
   gh_pr_comment.py fresh --repo R --pr N --run-id N --attempt N --head-sha SHA --workflow FILE [--run-name T]
       exit 0 when run N attempt N is the newest run of FILE for the PR's current head, 1 when it is stale (why on
       stdout); `--run-name` matches runs by their display title (a run-name such as "HIL PR #N") instead of
@@ -23,17 +24,20 @@ it through hil_load (`load_file('skills/hil/scripts/gh_pr_comment.py')`, in its 
       create or update PR N's sticky comment under H with F's text, under the marker
       marocchino/sticky-pull-request-comment uses for that header, so either finds the other's comment: the one
       visible comment carrying it by the authenticated author (every page read), several being ambiguous. `fresh`
-      is checked again after that lookup, right before the write: prints `created|updated URL`, or exits 1 when
-      stale, nothing written; a blank or unreadable F, or an H that would break the marker, exits 2. Not atomic,
-      so run it inside the workflow's per-PR concurrency group.
+      is checked again after that lookup, right before the write: prints `created|updated URL` once the comment
+      reads back as sent, or exits 1 when stale, nothing written; a blank or unreadable F, an H that would break
+      the marker, or a write that cannot be confirmed exits 2. Not atomic, so run it inside the workflow's per-PR
+      concurrency group.
 
 Every command exits 2 when the API cannot tell, with why on stderr: unknown is never read as absent or stale.
 """
 
 import argparse
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -45,6 +49,7 @@ MAX_JSON = 1 << 20     # bytes of one artifact file read
 MAX_TEXT = 300         # characters of one untrusted string shown
 MAX_COMMENT = 60000    # GitHub caps a comment body at 65536
 MAX_BODY = 1 << 20     # bytes of a body file read
+OPENAT = os.open in os.supports_dir_fd   # not on Windows
 COMMENTS_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     comments(first: 100, after: $endCursor) {
@@ -103,6 +108,11 @@ def pr_of_run(repo, *, head_sha, head_branch=None, head_repo=None, pull_requests
     return None, f'PRs {numbers} share this run' if numbers else 'no open PR of this run'
 
 
+def _positive(n):
+    """Whether `n` is an id or a count as the API's JSON gives one."""
+    return type(n) is int and n > 0
+
+
 def job_attempt(repo, run_id, attempt, job, api=gh):
     """The attempt job `job` of run `run_id` attempt `attempt` ran in (a re-run reuses an earlier attempt's
     successful job), or None when it was skipped or has no conclusion. ApiError when the API cannot tell, several
@@ -113,7 +123,10 @@ def job_attempt(repo, run_id, attempt, job, api=gh):
         raise ApiError(f'jobs {[j.get("id") for j in named]} of run {run_id} attempt {attempt} are all named {job!r}')
     if not named or named[0].get('conclusion') in (None, 'skipped'):
         return None
-    return named[0].get('run_attempt') or int(attempt)
+    ran = named[0].get('run_attempt')
+    if not _positive(ran):
+        raise ApiError(f'job {job!r} of run {run_id} attempt {attempt} has run_attempt {ran!r}')
+    return ran
 
 
 def run_is_pr(run, pr, head, run_name=None):
@@ -187,8 +200,12 @@ def find_sticky(repo, pr, header, api=gh):
 def post(repo, *, pr, header, body, head_sha, run_id, attempt, workflow, run_name=None, api=gh):
     """(posted, why): PR `pr`'s sticky comment under `header` created or updated with `body` (capped), the marker
     after it as marocchino/sticky-pull-request-comment writes it, while `fresh` still holds, checked after the lookup
-    right before the write; (False, why) when stale, nothing written. ValueError for a blank body or a bad header,
-    ApiError when the API cannot tell or several comments carry the marker."""
+    right before the write, and read back; (False, why) when stale, nothing written. ValueError for a blank body or a
+    bad header, ApiError when the API cannot tell, several comments carry the marker or the comment does not read back
+    as sent."""
+    # only here, before any write: a staged tree carries this file without lib/, and never posts
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
+    from gh_reads import reads_as_sent
     marker = sticky_marker(header)
     if not body.strip():
         raise ValueError('the body is blank')
@@ -198,27 +215,63 @@ def post(repo, *, pr, header, body, head_sha, run_id, attempt, workflow, run_nam
     if not ok:
         return False, why
     payload = {'body': f'{cap(body)}\n{marker}'}
+    did = 'created' if cid is None else 'updated'
     if cid is None:
         c = api(f'repos/{repo}/issues/{int(pr)}/comments', method='POST', payload=payload)
+        cid = c.get('id') if isinstance(c, dict) else None
+        if not _positive(cid):
+            raise ApiError(f'the reply to the new comment on PR #{pr} names no comment: it may not exist')
     else:
-        c = api(f'repos/{repo}/issues/comments/{cid}', method='PATCH', payload=payload)
-    url = c.get('html_url') if isinstance(c, dict) else None
-    return True, f'{"created" if cid is None else "updated"} {url or f"comment {cid}"}'
+        api(f'repos/{repo}/issues/comments/{cid}', method='PATCH', payload=payload)
+    c = api(f'repos/{repo}/issues/comments/{cid}')
+    # the whole body, not the marker alone: the comment an update replaces carries that already
+    if not isinstance(c, dict) or not reads_as_sent(str(c.get('body')).replace('\r\n', '\n'),
+                                                    payload['body'].replace('\r\n', '\n')):
+        raise ApiError(f'comment {cid} of PR #{pr}, just {did}, does not read back as sent')
+    return True, f'{did} {c.get("html_url") or f"comment {cid}"}'
 
 
 # ---- artifacts, read as untrusted data
 
+def _open_inside(base, rel):
+    """A descriptor of the file `rel` under the dir `base`: links to directories are followed as long as they end
+    inside `base`, a link as the file itself never. OSError or ValueError otherwise. Opened component by component
+    from the resolved path, so nothing swapped in meanwhile leads outside; without OPENAT the opened file is compared
+    with what the path names instead."""
+    base = Path(base).resolve()
+    p = base / rel
+    parts = [*p.parent.resolve().relative_to(base).parts, p.name]
+    if not OPENAT:
+        path = base.joinpath(*parts)
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+        if os.path.samestat(os.fstat(fd), os.lstat(path)):
+            return fd
+        os.close(fd)
+        raise OSError(f'{path} is a link or was replaced')
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    for part in parts:
+        try:
+            # non-blocking: a FIFO's open would wait for its writer
+            below = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = below
+    return fd
+
+
 def read_artifact_json(base, rel, max_bytes=MAX_JSON):
     """An artifact file as data: a regular file inside `base`, not a link, at most `max_bytes`, a JSON object;
     None otherwise."""
-    base = Path(base)
-    p = base / rel
     try:
-        if p.is_symlink() or not p.is_file() or base.resolve() not in p.resolve().parents:
-            return None
-        if p.stat().st_size > max_bytes:
-            return None
-        data = json.loads(p.read_text(encoding='utf-8'))
+        fd = _open_inside(base, rel)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            with open(fd, 'rb', closefd=False) as f:
+                raw = f.read(max_bytes + 1)
+        finally:
+            os.close(fd)
+        data = json.loads(raw.decode('utf-8')) if len(raw) <= max_bytes else None
         return data if isinstance(data, dict) else None
     except (OSError, ValueError, RecursionError):
         return None

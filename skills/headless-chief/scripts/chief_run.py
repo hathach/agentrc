@@ -48,7 +48,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_cost  # noqa: E402
 import run_ledger  # noqa: E402
-from shadows import AGENTRC, on_path, refusal  # noqa: E402
+from shadows import AGENTRC, on_path, refusal, user_scope  # noqa: E402
 sys.path.insert(0, str(AGENTRC / 'lib'))
 import lead_session  # noqa: E402
 import windows  # noqa: E402
@@ -60,10 +60,11 @@ spec.loader.exec_module(credit_guard)
 
 PROFILE = Path(__file__).resolve().parents[1] / 'auto-profile.json'
 # what chief or an agent it starts never types: a merge (pr-babysit's merge.py, a script, runs its own), an approval,
-# a dismissal. A `*` matches empty text too; -a keeps its space, or `*-a*` would match --attach
-CHIEF_DENY = ('Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)',
-              'Bash(gh pr review *--approve*)', 'Bash(gh pr review -a*)', 'Bash(gh pr review * -a*)',
-              'Bash(gh api *reviews/*/dismissals*)', 'Bash(gh api *event=APPROVE*)')
+# a dismissal. A `*` matches empty text too; -a keeps its space, or `*-a*` would match --attach. A Bash rule does not
+# cover the PowerShell tool, whose rules take the same form
+CHIEF_DENY = tuple(f'{shell}({command})' for shell in ('Bash', 'PowerShell') for command in (
+    'gh pr merge *', 'gh api *pulls/*/merge*', 'gh pr review *--approve*', 'gh pr review -a*', 'gh pr review * -a*',
+    'gh api *reviews/*/dismissals*', 'gh api *event=APPROVE*'))
 MARKER = 'chief: '
 TICKED = re.compile(f'^`({MARKER}[^`\n]*)`?', re.M)   # chief sometimes puts the line, or its event, in a code span
 TASK_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/#-]{0,159}')
@@ -652,6 +653,23 @@ def chief_reads(worktree):
     return list(dict.fromkeys(read_rule(d) for d in dirs if '?' not in d))
 
 
+def unguarded(worktree):
+    """Why the session's commits go unchecked: no settings file it reads, the user scope's or a project install's in the
+    worktree, registers the attribution guard; None when one does."""
+    user, project = user_scope() / 'settings.json', worktree / '.claude'
+    for path in (user, project / 'settings.json', project / 'settings.local.json'):
+        try:
+            hooks = json.loads(path.read_text(encoding='utf-8'))['hooks']['PreToolUse']
+            if any('attribution_guard.py' in ' '.join([h.get('command', ''), *h.get('args', [])])   # args: Windows' form
+                   for group in hooks for h in group['hooks']):
+                return None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    fix = f'`{AGENTRC / "install.py"} install --claude-md`' if user.parent == Path.home() / '.claude' else \
+        "the README's Attribution guard recipe for a further config dir"
+    return f"attribution guard not registered in {user}: no hook checks this run's commits or gh text; register it with {fix}"
+
+
 def launch(a, task):
     # Windows: CreateProcess would try only claude.exe, and the working directory and System32 before PATH
     claude = on_path('claude', ('.exe', '.cmd', '.bat'))
@@ -666,6 +684,8 @@ def launch(a, task):
 
     progress = Progress(a.out / 'progress.log')
     a.accounting.progress = progress
+    if why := unguarded(a.worktree):   # a warning, as the host may use no hooks: the publishers' own refusals still hold
+        progress.line(f'launcher: warning: {why}')
     seen, result, warned, sid, tasks, denials = set(), None, set(), '', Tasks(), Denials(progress)
 
     def warn(key, text):

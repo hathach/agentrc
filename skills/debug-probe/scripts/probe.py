@@ -3,6 +3,7 @@
 target chip's config word through its ISP bootloader. Judgment (which tool, when, what a value means) is in SKILL.md.
 
     probe.py probes [--version] [--json]               # serial, sysfs port, mode, wlink index (+ firmware vNN)
+    probe.py probes --version --serial S               # only the probes named (repeatable; or --port 5-2.5)
     probe.py fw-update --serial S --image F            # the probe at S, image known to tools.toml
     probe.py fw-recover --port 5-2.5 --model WCH-LinkE-CH32V305 --image F   # a probe stuck in IAP mode
     probe.py config --chip CH582 --show [--wait 30]    # the chip's config word, decoded
@@ -10,16 +11,21 @@ target chip's config word through its ISP bootloader. Judgment (which tool, when
 
 Every probe is selected by serial or USB port, never by index, and the backends (patched wlink-iap and wchisp,
 built per SKILL.md) enforce the same selection. A probe's firmware version comes from `wlink-iap -V`, which never
-attaches to the target. fw-update refuses an image whose sha256 tools.toml does not list for that model, a
+attaches to the target but does open the probe: `probes --version` opens every probe it lists, so on a shared rig name
+the ones whose locks you hold. fw-update refuses an image whose sha256 tools.toml does not list for that model, a
 downgrade without --allow-downgrade, the same version without --reinstall, and fails unless the same serial comes
 back at the same port on the image's version. config needs exactly one WCH ISP device (4348:55e0 or 1a86:55e0) on
 the bus, the same one after `wchisp info` and before the write; it changes only the fields CHIPS allows, refuses a
-word whose fixed bits are off, and hands wchisp the UID and current value so the write aborts if either changed."""
+word whose fixed bits are off, and hands wchisp the UID and current value so the write aborts if either changed.
+
+Exit: 0 done; 1 refused or failed; 2 bad usage; 3 probes --version listed every probe but
+could not read the version of at least one, whose row (`error` in --json) says why."""
 import argparse
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,6 +37,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'hil' / 'scripts'))
 import usb_observe  # noqa: E402   bounded sysfs reads: a wedged device's `serial` cannot stall a scan
 
 TOOLS = Path(__file__).resolve().parents[1] / 'tools.toml'
+WLINK_IAP_PATCH = Path(__file__).resolve().parents[1] / 'patches' / 'wlink-iap.patch'
+KILL_GRACE = 10    # s for a killed command to go: one stuck in the kernel on a wedged device does not
 DEV_USB = '/dev/bus/usb'
 MODES = {('1a86', '8010'): 'rv', ('1a86', '8012'): 'dap', ('4348', '55e0'): 'isp', ('1a86', '55e0'): 'isp'}
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
@@ -62,41 +70,62 @@ CHIPS = {
 
 def run(argv, timeout=120):
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     except FileNotFoundError:
         raise Refused(f'{argv[0]} is not on PATH; build it per SKILL.md') from None
+    try:
+        out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise Refused(f'{" ".join(argv)} did not finish in {timeout} s') from None
-    return p.returncode, ANSI.sub('', p.stdout + p.stderr)
+        why = f'{" ".join(argv)} did not finish in {timeout} s'
+        p.kill()
+        try:
+            p.communicate(timeout=KILL_GRACE)
+        except subprocess.TimeoutExpired:
+            why += f'; pid {p.pid} outlived its kill by {KILL_GRACE} s and may still hold the device'
+        raise Refused(why) from None
+    except BaseException:
+        p.kill()
+        raise
+    return p.returncode, ANSI.sub('', out + err)
 
 
 def usb_devices():
-    """[{port, vid, pid, mode, serial, node}] of each WCH probe or ISP device; serial '' when absent or it did not
-    answer, node its usbfs path or None when busnum/devnum did not read."""
+    """[{port, vid, pid, mode, serial, node}] of each WCH probe or ISP device; serial '' when absent, when it did not
+    answer or when the device re-enumerated meanwhile, node its usbfs path or None when busnum/devnum did not read."""
     found = []
     for (vid, pid), mode in MODES.items():
-        for dev in usb_observe.usb_devices((vid, pid)):
-            serial = '' if mode == 'isp' else usb_observe.read_sysfs(os.path.join(dev['dir'], 'serial')) or ''
+        devices = (((dev, None) for dev in usb_observe.usb_devices((vid, pid))) if mode == 'isp' else
+                   usb_observe._with_serials((vid, pid), None, usb_observe.SYSFS_READ_GRACE))
+        for dev, serial in devices:
             node = (None if dev['busnum'] is None or dev['devnum'] is None
                     else os.path.join(DEV_USB, f'{dev["busnum"]:03d}', f'{dev["devnum"]:03d}'))
-            found.append({'port': dev['busport'], 'vid': vid, 'pid': pid, 'mode': mode, 'serial': serial,
+            found.append({'port': dev['busport'], 'vid': vid, 'pid': pid, 'mode': mode, 'serial': serial or '',
                           'node': node})
     return sorted(found, key=lambda d: d['port'])
 
 
 def wlink_indexes():
-    """serial -> `wlink -d` index; empty when wlink is absent (the index is informational only)."""
+    """serial -> `wlink -d` index; empty when wlink is absent or did not finish (the index is informational only)."""
+    if not shutil.which('wlink'):
+        return {}
     try:
         _, out = run(['wlink', 'list'], timeout=30)
-    except Refused:
+    except Refused as e:
+        print(f'probe.py: no wlink indexes: {e}', file=sys.stderr)
         return {}
     return {m[2]: int(m[1]) for m in re.finditer(r'WCH-Link#(\d+).*?Serial (\w+)', out)}
 
 
 def require_patched_wlink_iap():
+    """The build puts its patch file's sha256 in the usage text, so a build of an older patch shows."""
     _, out = run(['wlink-iap'], timeout=10)
     if '-p <port>' not in out:
         raise Refused('wlink-iap is not the patched build (no -p); build it per SKILL.md')
+    want = hashlib.sha256(WLINK_IAP_PATCH.read_bytes()).hexdigest()[:8]
+    m = re.search(r'agentrc patch (\S+)', out)
+    if not m or m[1] != want:
+        raise Refused(f'wlink-iap is not built from patch {want} (it names {m[1] if m else "none"}); '
+                      'build it per SKILL.md')
 
 
 def probe_version(port, serial=None):
@@ -108,24 +137,42 @@ def probe_version(port, serial=None):
     return {'model': m[1], 'version': m[2], 'v': int(m[3])}
 
 
+def named_devices(devices, key, names):
+    """The devices whose `key` is in names, each of which must name exactly one."""
+    for name in names:
+        found = sum(bool(name) and d[key] == name for d in devices)
+        if found != 1:
+            raise Refused(f'{found} WCH devices with {key} {name or repr(name)}; need exactly one')
+    return [d for d in devices if d[key] in names]
+
+
 def cmd_probes(args):
     devices = usb_devices()
+    if args.serial:
+        devices = named_devices(devices, 'serial', args.serial)
+    elif args.port:
+        devices = named_devices(devices, 'port', args.port)
     if args.version:
         require_patched_wlink_iap()
     index = wlink_indexes() if any(d['mode'] != 'isp' for d in devices) else {}
     for d in devices:
         d['index'] = index.get(d['serial'])
         if args.version and d['mode'] in ('rv', 'dap'):
-            d.update(probe_version(d['port'], d['serial'] or None))
+            try:
+                d.update(probe_version(d['port'], d['serial'] or None))
+            except Refused as e:
+                d['error'] = ' '.join(str(e).split())
+    code = 3 if any('error' in d for d in devices) else 0
     if args.json:
         print(json.dumps(devices, indent=2))
-        return 0
+        return code
     for d in devices:
         what = 'ISP bootloader (target chip) or probe in IAP mode' if d['mode'] == 'isp' else 'WCH-Link'
-        ver = f' {d["model"]} v{d["version"]} (v{d["v"]})' if 'v' in d else ''
+        ver = (f' {d["model"]} v{d["version"]} (v{d["v"]})' if 'v' in d else
+               f' version not read: {d["error"]}' if 'error' in d else '')
         idx = '' if d['index'] is None else f' wlink -d {d["index"]}'
         print(f'{d["port"]:10} {d["vid"]}:{d["pid"]} {d["mode"]:4} {d["serial"] or "(no serial)":14}{idx}{ver}  {what}')
-    return 0
+    return code
 
 
 def firmware_entry(data, image, model):
@@ -313,8 +360,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='cmd', required=True)
     s = sub.add_parser('probes')
-    s.add_argument('--version', action='store_true', help='read each probe\'s firmware (wlink-iap -V)')
+    s.add_argument('--version', action='store_true',
+                   help='open each listed probe to read its firmware (wlink-iap -V); exit 3 if one could not be read')
     s.add_argument('--json', action='store_true')
+    g = s.add_mutually_exclusive_group()
+    g.add_argument('--serial', action='append', help='only the probe with this serial (repeatable)')
+    g.add_argument('--port', action='append', help='only the device at this sysfs port, e.g. 5-2.5 (repeatable)')
     s = sub.add_parser('fw-update')
     s.add_argument('--serial', required=True)
     s.add_argument('--image', required=True)

@@ -474,13 +474,18 @@ class Engine(unittest.TestCase):
         prev = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, prev)
 
+        raised, lost = [], []    # place a lost interrupt: the handler and mask it met, or the finalizer that ate it
+
         def log_failure(board, fields):
+            raised.append((board, signal.getsignal(signal.SIGINT), signal.pthread_sigmask(signal.SIG_BLOCK, [])))
             signal.raise_signal(signal.SIGINT)
             return real(board, fields)
         patch(self, eng.hil_lock, '_log_failure', log_failure)
+        patch(self, sys, 'unraisablehook', lambda u: lost.append((repr(u.exc_value), repr(u.object))))
         rows, aborted = eng.check_farm(self.p, self.p.boards, self.args, state_dir=str(self.state))
         doc = eng.farm_document('rig', 'r.json', rows, {}, 0)
-        self.assertEqual((aborted, [r['name'] for r in rows], eng.exit_status(doc, aborted)), (True, ['b'], 4))
+        self.assertEqual((aborted, [r['name'] for r in rows], eng.exit_status(doc, aborted)), (True, ['b'], 4),
+                         f'raised: {raised}, unraisable: {lost}, rows: {rows}')
         self.assertEqual((rows[0]['status'], rows[0]['cleanup']['released'], rows[0]['interrupted']),
                          ('blocked', True, True))
         self.assertEqual(latest_failure(lk, 'b')['detail'][:30], 'farm check cleanup unresolved:')

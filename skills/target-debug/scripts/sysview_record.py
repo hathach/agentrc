@@ -148,11 +148,14 @@ def group_gone(proc, timeout):
 
 @contextlib.contextmanager
 def held_stops():
-    """Stop signals held while a cleanup runs and delivered once it is done: one raised inside it would leave the
-    groups it had not stopped yet running, each in a session of its own. A cleanup that fails keeps its own error."""
+    """Stop signals, Ctrl-C included, held while a child is started or a cleanup runs and delivered once that is done:
+    one raised inside Popen would lose the child it had just forked, one raised inside a cleanup would leave the
+    groups it had not stopped yet running, each in a session of its own. A block that fails keeps its own error."""
     held = []
-    previous = {sig: signal.signal(sig, lambda signum, _frame: held.append(signum)) for sig in ps.STOP_SIGNALS}
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, *ps.STOP_SIGNALS)}
     try:
+        for sig in previous:
+            signal.signal(sig, lambda signum, _frame: held.append(signum))
         yield
     finally:
         for sig, handler in previous.items():
@@ -222,36 +225,33 @@ def usb_jail(cmd, keep, scratch, dirs):
 
 
 class SystemView:
-    """One SystemView under its own Xvfb, HOME and port. close() leaves nothing of it running, whatever state
-    construction or a run stopped in."""
+    """One SystemView under its own Xvfb, HOME and port. The constructor starts nothing, so its caller holds the object
+    before there is a process to lose; close() leaves nothing of it running, whatever state start() or a run stopped
+    in."""
 
-    def __init__(self, out, args, usb_nodes=()):
+    def __init__(self, out):
         self.out, self.port = out, free_port()
-        self.xvfb = self.sv = self.log = None
+        self.xvfb = self.sv = self.log = self.env = None
         self.version, self.owned, self.copied, self.answered = None, False, [], {}
         self.home = Path(tempfile.mkdtemp(prefix='sysview_record.'))
-        try:
-            segger = self.home / '.config' / 'SEGGER'
-            segger.mkdir(parents=True)
-            for name in REGISTRY:
-                src = Path.home() / '.config' / 'SEGGER' / name
-                if src.is_file():
-                    shutil.copy2(src, segger / name)
-                    self.copied.append(name)
-            self.display = self.start_xvfb()
-            self.ns = {'home': self.home, 'out': out}
-            self.env = {**os.environ, 'HOME': str(self.ns_path(self.home)),
-                        'XDG_CONFIG_HOME': str(self.ns_path(self.home / '.config')), 'DISPLAY': self.display}
-            self.log = open(out / 'systemview.log', 'wb')
-            cmd = usb_jail(['systemview', *args, '-single', '-port', str(self.port)], usb_nodes, self.home, self.ns)
+        self.ns = {'home': self.home, 'out': out}
+
+    def start(self, args, usb_nodes=()):
+        segger = self.home / '.config' / 'SEGGER'
+        segger.mkdir(parents=True)
+        for name in REGISTRY:
+            src = Path.home() / '.config' / 'SEGGER' / name
+            if src.is_file():
+                shutil.copy2(src, segger / name)
+                self.copied.append(name)
+        self.display = self.start_xvfb()
+        self.env = {**os.environ, 'HOME': str(self.ns_path(self.home)),
+                    'XDG_CONFIG_HOME': str(self.ns_path(self.home / '.config')), 'DISPLAY': self.display}
+        self.log = open(self.out / 'systemview.log', 'wb')
+        cmd = usb_jail(['systemview', *args, '-single', '-port', str(self.port)], usb_nodes, self.home, self.ns)
+        with held_stops():
             self.sv = subprocess.Popen(cmd, env=self.env,
                                        stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
-        except BaseException as e:
-            try:
-                self.close()
-            except (Failure, OSError, subprocess.SubprocessError) as cleanup:
-                e.cleanup_error = str(cleanup)
-            raise
 
     def ns_path(self, path):
         """path, inside HOME or --out, as SystemView sees it in its namespace."""
@@ -263,9 +263,10 @@ class SystemView:
     def start_xvfb(self):
         read, write = os.pipe()
         try:
-            self.xvfb = subprocess.Popen(['Xvfb', '-displayfd', str(write), '-screen', '0', '1600x1000x24',
-                                          '-nolisten', 'tcp'], pass_fds=(write,), stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL, start_new_session=True)
+            with held_stops():
+                self.xvfb = subprocess.Popen(['Xvfb', '-displayfd', str(write), '-screen', '0', '1600x1000x24',
+                                              '-nolisten', 'tcp'], pass_fds=(write,), stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL, start_new_session=True)
             os.close(write)
             write = None
             number, deadline = b'', time.monotonic() + DISPLAY_S
@@ -391,7 +392,7 @@ class SystemView:
         raise Failure(f'{command} wrote no complete {path.name} within {EXPORT_S} s')
 
     def screenshot(self):
-        if self.xvfb and shutil.which('import'):
+        if self.env and shutil.which('import'):
             try:
                 subprocess.run(['import', '-window', 'root', str(self.out / 'debug.png')], env=self.env,
                                capture_output=True, timeout=30)
@@ -485,7 +486,7 @@ def record_live(sv, out, a, record):
     workload, failure = None, None
     try:
         if a.workload:
-            with open(out / 'workload.log', 'wb') as log:
+            with open(out / 'workload.log', 'wb') as log, held_stops():
                 workload = subprocess.Popen(a.workload, shell=True, stdout=log, stderr=subprocess.STDOUT,
                                             start_new_session=True)
         deadline = time.monotonic() + a.duration_ms / 1000
@@ -606,7 +607,10 @@ def main(argv=None):
                     if (out / name).is_file():
                         record['exports'][name] = (out / name).stat().st_size
             else:
-                sv = SystemView(out, sv_args, () if a.from_raw else (usb_node(a.probe),))
+                usb_nodes = () if a.from_raw else (usb_node(a.probe),)
+                with held_stops():
+                    sv = SystemView(out)
+                sv.start(sv_args, usb_nodes)
                 record.update(display=sv.display, port=sv.port, registryCopied=sv.copied)
                 sv.wait_ready()
                 if a.from_raw:
@@ -615,8 +619,6 @@ def main(argv=None):
                     record_live(sv, out, a, record)
         except (Failure, OSError, DecodeError, subprocess.SubprocessError, KeyboardInterrupt) as e:
             record['error'] = str(e) or type(e).__name__
-            if hasattr(e, 'cleanup_error'):
-                record['cleanupError'] = e.cleanup_error
             rc = 3
             if sv:
                 sv.screenshot()
@@ -627,8 +629,8 @@ def main(argv=None):
                 record['systemviewErrors'] = sv.answered.get('SystemView Error', 0)
                 try:
                     sv.close()
-                except (Failure, OSError, subprocess.SubprocessError) as e:
-                    record['cleanupError'] = str(e)
+                except (Failure, OSError, subprocess.SubprocessError, KeyboardInterrupt) as e:
+                    record['cleanupError'] = str(e) or type(e).__name__
                     rc = 3
     finally:
         for sig, handler in previous.items():
