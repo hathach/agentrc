@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run the repository's pre-commit hooks on the given paths and report what they did.
 
-  hooks.py [--deadline-seconds N] PATH...
+  hooks.py [--env NAME=VALUE ...] [--deadline-seconds N] [--evidence FILE] PATH...
+  hooks.py [--env NAME=VALUE ...] --job DIR --wait-seconds S --timeout-seconds T [--abandon-seconds A] PATH...
 
 Run from the checkout's top level. Prints the tree status and a snapshot of
 PATH plus every path the status names, runs `pre-commit run --files PATH...`
@@ -76,6 +77,41 @@ abbreviates to when the first run starts (#377), possibly a digit over git's def
 the hooks' own git commands inherit. git still lengthens an abbreviation a
 hook's new object makes ambiguous, so rarely a hook that changed nothing is in
 modifiedBy.
+--env sets NAME for the hooks on the change and on HEAD alike (commits.py's
+given_env()); the commit takes the same option.
+
+--evidence writes FILE, which must not exist: sealed evidence of these runs for
+`commits.py commit --evidence`, so an installed pre-commit hook need not run the
+same hooks again. It holds what the runs are bound to: HEAD; PATH; contents, PATH
+and all else the status names as git would record it right before the last run on
+the change (contents(), its modes git's, so a symlink is never the file it names),
+and after, the same once all ran, IDE metadata left out of both;
+the hook configuration's digest; the pre-commit on PATH, its interpreter and
+version; the --env values as given, so no secret belongs there; and every other
+variable the hooks inherit, by name with a digest of its value, but for those
+that change with each shell call (PER_CALL). It also holds passed, {id, stages} of
+each hook that last run did not fail and SKIP can name alone, and excused, the
+baselineFailed ids that failed on the same contents. The line then also has
+evidence, FILE, and covers, the ids of both. covered() checks it all again for
+the commit and says what it leaves to run. The evidence cannot cover what git does
+not see: files the repository ignores (node_modules, a build tree, a tool's cache)
+or marks assume-unchanged or skip-worktree,
+files outside it (a configuration in HOME, pre-commit's hook environments, the
+programs PATH finds, a dependency checked out elsewhere), what an untracked
+repository nested in it holds, the network, the host and the time. A hook whose
+verdict one of those changed between its run and the commit is skipped all the
+same; CI runs it on the pushed head. A submodule with uncommitted changes refuses
+the evidence.
+
+With --job, the runs outlive the call: DIR, S, T and A are build.py's, the runs
+stopped T seconds after they start as N stops them, their evidence always
+written, to DIR/evidence.json. A call that sees them finish prints the line with
+evidence, covers, `state` `done` and revision, the HEAD they ran on (timedOut:
+the runs outlived even their own stop; then only state and revision); one that
+does not prints {state: running, revision, elapsed, seal}, and the next call
+with the same arguments waits again. A deadline on the first pass is the same
+error as without --job. Finished runs whose evidence no longer holds are set
+aside and made again.
 Exit 0 with that line; exit 2 with {"error": ...} when the facts cannot be
 collected or a run's records on the change say a hook failed while pre-commit
 exited 0.
@@ -83,12 +119,14 @@ exited 0.
 
 import contextlib
 import functools
+import hashlib
 import io
 import json
 import ntpath
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -100,8 +138,9 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from commits import bounded as copyable, hook_env, with_skip  # noqa: E402
-from facts import Unusable, checkout_top, git, report, status  # noqa: E402
+import detached  # noqa: E402
+from commits import bounded as copyable, given_env, hook_env, leading, with_skip  # noqa: E402
+from facts import IDE_DRIFT, Parser, Unusable, attempt, checkout_top, git, report, sealed, status  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
 import windows  # noqa: E402
 
@@ -121,6 +160,22 @@ BANNER = re.compile(r'=+ test session starts =+$|platform \S+ -- Python |(?:cach
                     r'|[.sxXfFEw]+(?: +\[ *\d+%\])?$')
 # Seconds past the deadline the HEAD worktree's removal may take.
 CLEANUP = 20
+# Seconds a stopped job's hooks.py gets to take HEAD's tree down before SIGKILL.
+JOB_GRACE = CLEANUP + 10
+OPTIONS = ('--env', '--deadline-seconds', '--evidence', '--scratch', '--job', '--wait-seconds', '--timeout-seconds',
+           '--abandon-seconds', '--stop-grace-seconds')
+USAGE = ('usage: hooks.py [--env NAME=VALUE ...] [--deadline-seconds N] [--evidence FILE] PATH... | '
+         'hooks.py [--env NAME=VALUE ...] --job DIR --wait-seconds S --timeout-seconds T [--abandon-seconds A] PATH...')
+# Where a job has its runs keep their temporary files, so its runner can remove what a kill left; None: the temp dir.
+SCRATCH = None
+# The inherited variables evidence leaves out: what a shell sets anew per call or directory, the text of Claude Code's own
+# command, a relay's files for one script, and detached.py's mark on the job that ran the hooks.
+PER_CALL = re.compile(r'(?:_|SHLVL|PWD|OLDPWD|__CLAUDE_CC_COMMAND_TEXT|AGENTRC_EMIT.*|AGENTRC_STDIN.*'
+                      rf'|{detached.MARK}[0-9a-f]+)\Z')
+# The hook types besides pre-commit a `git commit` runs, all under its one SKIP.
+LATER_STAGES = ('prepare-commit-msg', 'commit-msg', 'post-commit')
+# In every hook script `pre-commit install` writes, whose INSTALL_PYTHON and ARGS lines name what it runs.
+INSTALLED = 'File generated by pre-commit'
 # Any CPython or PyPy build's name: python3, python3.12, python3.13t, python3-dbg, pypy3, python.exe.
 SHEBANG_PYTHON = re.compile(r'(?:python|pypy)[\w.-]*')
 # The #! line pip's Windows launcher (distlib's ScriptMaker) puts between its stub and the archive it runs.
@@ -430,7 +485,7 @@ def pre_commit(paths, deadline, start, what, hook=None, cwd=None, skip=()):
     python, entry = found
     # What the entry script has as sys.path[0]: its directory, or the launcher itself, run as a zip archive.
     path0 = entry if entry.lower().endswith('.exe') else os.path.dirname(entry)
-    fd, records = tempfile.mkstemp(prefix='hooks-records-')
+    fd, records = tempfile.mkstemp(prefix='hooks-records-', dir=SCRATCH)
     os.close(fd)
     try:
         code = bounded([*python, str(RUNNER), path0, records, *(['--only', hook] if hook else []), *argv], deadline,
@@ -582,13 +637,32 @@ def registers(admin, tree):
         os.path.realpath(os.path.join(tree, '.git')))
 
 
+def registered(common, tree):
+    """The administrative directory under the git common directory registering tree as a worktree, or None."""
+    return next((admin for admin in (common / 'worktrees').glob('*') if registers(admin, tree)), None)
+
+
 def registration(tree):
     """The administrative directory registering tree as a worktree, or None."""
     try:
         common = Path(git('rev-parse', '--git-common-dir').strip()).resolve()
     except Unusable:
         return None
-    return next((admin for admin in (common / 'worktrees').glob('*') if registers(admin, tree)), None)
+    return registered(common, tree)
+
+
+def removed(tmp, tree, admin, seconds):
+    """Remove tmp, which holds the worktree tree, and admin, the entry registering tree or None; the paths left. What
+    takes longer than seconds, one at least, to delete stays."""
+    removal = threading.Thread(target=shutil.rmtree, args=(tmp, True), daemon=True)
+    removal.start()
+    removal.join(max(seconds, 1))
+    # Read again: once its tree is gone, another session's prune and `worktree add` may reuse the entry's name.
+    if admin and not os.path.lexists(tree) and registers(admin, tree):
+        # What `git worktree prune` does to this entry alone: prune drops every unlocked entry whose tree is missing,
+        # another session's moved or unmounted worktree included.
+        shutil.rmtree(admin, ignore_errors=True)
+    return [str(p) for p in (tmp, admin) if p and os.path.lexists(p)]
 
 
 @contextlib.contextmanager
@@ -620,17 +694,7 @@ def forget(tmp, deadline, start):
         except Unusable:
             pass
         admin = registration(tree)
-        # What a failed remove left can take long to delete: past the budget it stays, and is named, a second at least.
-        removal = threading.Thread(target=shutil.rmtree, args=(tmp, True), daemon=True)
-        removal.start()
-        removal.join(max(deadline + CLEANUP - (time.monotonic() - start), 1))
-        # Read again: once its tree is gone, another session's prune and `worktree add` may reuse the entry's name.
-        if admin and not os.path.lexists(tree) and registers(admin, tree):
-            # What `git worktree prune` does to this entry alone: prune drops every unlocked entry whose tree is
-            # missing, another session's moved or unmounted worktree included.
-            shutil.rmtree(admin, ignore_errors=True)
-        left = [str(p) for p in (tmp, admin) if p and os.path.lexists(p)]
-        if left:
+        if left := removed(tmp, tree, admin, deadline + CLEANUP - (time.monotonic() - start)):
             print(f"hooks.py: HEAD's worktree could not be removed: {', '.join(left)}", file=sys.stderr)
 
 
@@ -641,7 +705,7 @@ def baseline(expected, paths, deadline, start):
     words, without the change. HEAD's pre-commit must select that hook alone by its id before running it, and the hook
     fail there without modifying files; never pre-commit refusing an id HEAD's config does not have."""
     failing, judged = [], 0
-    tmp = tempfile.mkdtemp(prefix='hooks-base-')
+    tmp = tempfile.mkdtemp(prefix='hooks-base-', dir=SCRATCH)
     try:
         tree = os.path.join(tmp, 'head')
         # tmp holds no hook: a post-checkout or reference-transaction hook would change or fail HEAD's tree.
@@ -691,13 +755,201 @@ def fails_alike(hook, outputs, code, records, tree):
             and not ran[0]['modified'] and all(comparable(ran[0]['output'], tree) == each for each in outputs))
 
 
-def passes(paths, deadline, start, what, skip=()):
+def git_bytes(*argv, input=None, env=None):
+    done = subprocess.run(['git', *argv], input=input, capture_output=True, env=env)
+    if done.returncode:
+        raise Unusable(f"git {argv[0]}: {done.stderr.decode(errors='replace').strip()}")
+    return done.stdout
+
+
+def contents(paths):
+    """What `git commit --only` would record for each of paths and each path the status names, IDE metadata left out:
+    `<mode> <object> <path>`, the mode git's (100644, 100755, 120000 for a symlink, its target the object; 160000 for a
+    submodule, its commit the object, `-dirty` after it when it holds uncommitted changes), `absent - <path>` for one
+    that is gone, `repository - <path>/` for an untracked repository. Read through an index of HEAD's tree, as that
+    commit's is, of its own: nothing is staged and no object written."""
+    names = sorted(p for p in {*paths, *status_paths(status())} if not IDE_DRIFT.match(p))
+    nested = [p for p in names if p.endswith('/')]
+    # A plain directory holds only what other names tell.
+    named = [p for p in names if p not in nested and (os.path.islink(p) or not os.path.isdir(p) or
+                                                      os.path.lexists(os.path.join(p, '.git')))]
+    with tempfile.TemporaryDirectory(prefix='hooks-index-', dir=SCRATCH) as tmp:
+        env = {**os.environ, 'GIT_INDEX_FILE': os.path.join(tmp, 'index')}
+        git_bytes('read-tree', 'HEAD', env=env)
+        git_bytes('update-index', '--add', '--remove', '--replace', '--info-only', '-z', '--stdin',
+                  input=b''.join(os.fsencode(p) + b'\0' for p in named), env=env)
+        found = {}
+        for entry in git_bytes('ls-files', '-s', '-z', env=env).split(b'\0')[:-1]:
+            meta, _, path = entry.partition(b'\t')
+            found[os.fsdecode(path)] = meta.decode().split()[:2]
+    lines = []
+    for p in named:
+        mode, oid = found.get(p, ('absent', '-'))
+        if mode == '160000' and git_bytes('-C', p, 'status', '--porcelain', env=other_repo_env()):
+            oid += '-dirty'
+        lines.append(f'{mode} {oid} {p}')
+    return lines + [f'repository - {p}' for p in nested]
+
+
+def passing(text, code):
+    """{id, stages} of each hook a run's records show unfailed and SKIP can name alone."""
+    try:
+        roster, ran = attributed(text, code)
+    except Unattributed:
+        return []
+    return [{'id': r['id'], 'stages': next(h['stages'] for h in roster['everywhere'] if h['id'] == r['id'])}
+            for r in ran if not r['failed'] and not unselected({'hook': r['id'], 'index': r['index']}, roster)]
+
+
+class Proof:
+    """What the runs on the change show, for evidence: contents before the last one, the hooks it passed, and what each
+    hook that ever failed failed on."""
+
+    def __init__(self):
+        self.contents, self.passed, self.failed_on = [], [], {}
+
+    def ran(self, before, records, code, failures):
+        self.contents, self.passed = before, passing(records, code)
+        self.failed_on.update({f['hook']: before for f in failures})
+
+    def covers(self, excused):
+        excused = [h for h in excused if self.failed_on[h] == self.contents]
+        return {'passed': [h for h in self.passed if h['id'] not in excused], 'excused': excused}
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def pre_commit_identity():
+    """The pre-commit on PATH: its entry, the interpreter hook_runner.py runs under, and the version it prints."""
+    found = shutil.which('pre-commit')
+    if not found:
+        return {}
+    entry = os.path.abspath(found)
+    return {'entry': entry, 'python': (pre_commit_python() or ([],))[0], 'version': version(entry)}
+
+
+def version(*pre_commit):
+    code, out, err = attempt(*pre_commit, '--version')
+    if code:
+        raise Unusable(f"{' '.join(pre_commit)} --version: {err.strip()}")
+    return out.strip()
+
+
+def binding(paths, env):
+    """What evidence of runs on paths with env given is bound to, the contents apart, as things are now."""
+    config = Path(CONFIG).read_bytes() if os.path.exists(CONFIG) else None
+    return {'head': git('rev-parse', 'HEAD').strip(), 'paths': sorted(set(paths)),
+            'config': digest(config) if config is not None else '',
+            'preCommit': pre_commit_identity() if config is not None else {}, 'env': env,
+            'inherited': {k: digest(os.fsencode(v)) for k, v in hook_env(os.environ).items()
+                          if not PER_CALL.match(k) and k not in env}}
+
+
+def differing(a, b):
+    """The keys of two dicts whose values differ or that one lacks."""
+    return sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+
+
+def mismatch(bound, paths, env):
+    """What changed since evidence bound to `bound` was made, '' when nothing."""
+    now = binding(paths, env)
+    if bound['head'] != now['head']:
+        return f"HEAD is {now['head']}, not {bound['head']}, which the hooks ran on"
+    if bound['paths'] != now['paths']:
+        return f"the hooks ran on {', '.join(bound['paths'])}, not {', '.join(now['paths'])}"
+    if bound['config'] != now['config']:
+        return f'{CONFIG} changed since the hooks ran'
+    if bound['preCommit'] != now['preCommit']:
+        return f"pre-commit is {json.dumps(now['preCommit'])}, not {json.dumps(bound['preCommit'])}, which ran the hooks"
+    # names only: a value may be the caller's secret
+    if names := differing(bound['env'], env):
+        return f"--env gives another {', '.join(names)} than the hooks ran with"
+    if names := differing(bound['inherited'], now['inherited']):
+        return f"the environment's {', '.join(names)} changed since the hooks ran"
+    by_path = [{line.split(' ', 2)[2]: line for line in lines} for lines in (bound['contents'], contents(paths))]
+    if names := differing(*by_path):
+        return f"content changed since the hooks last ran on it: {', '.join(names)}"
+    return ''
+
+
+def write_evidence(file, bound, covers):
+    with open(file, 'x', encoding='utf-8') as f:
+        json.dump(sealed({**bound, **covers}), f)
+
+
+def read_evidence(file):
+    try:
+        found = json.loads(Path(file).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e:
+        raise Unusable(f'{file} is unreadable: {e}')
+    shape = {'head': str, 'paths': list, 'contents': list, 'after': list, 'config': str, 'preCommit': dict, 'env': dict, 'inherited': dict,
+             'passed': list, 'excused': list, 'seal': str}
+    if not isinstance(found, dict) or any(not isinstance(found.get(k), t) for k, t in shape.items()):
+        raise Unusable(f'{file} holds no hook evidence')
+    seal = found.pop('seal')
+    if sealed(found)['seal'] != seal:
+        raise Unusable(f'{file} does not match its seal')
+    return found
+
+
+def installed(hook_type):
+    """The hook script git runs for hook_type here, None without one."""
+    script = Path(git('rev-parse', '--git-path', 'hooks').strip()) / hook_type
+    return script if script.exists() else None
+
+
+def other_pre_commit(bound):
+    """Why the installed pre-commit hook would not run what bound's evidence is of, '' when it would, or when it is not
+    a script pre-commit wrote."""
+    script = installed('pre-commit')
+    text = script.read_text(encoding='utf-8', errors='replace') if script else ''
+    if INSTALLED not in text:
+        return ''
+    line = {name: re.search(rf'^{name}=(.*)$', text, re.MULTILINE) for name in ('INSTALL_PYTHON', 'ARGS')}
+    if not all(line.values()):
+        return f'{script} does not say which pre-commit it runs'
+    config = next((w.partition('=')[2] for w in shlex.split(line['ARGS'][1].strip('()')) if w.startswith('--config=')), CONFIG)
+    if config != CONFIG:
+        return f'the installed pre-commit hook reads {config}, not {CONFIG}'
+    python = ''.join(shlex.split(line['INSTALL_PYTHON'][1]))
+    # The script falls back to the pre-commit on PATH, which mismatch() compares.
+    if not os.access(python, os.X_OK) or not bound['preCommit'] or python in bound['preCommit']['python']:
+        return ''
+    runs = version(python, '-mpre_commit')
+    return '' if runs == bound['preCommit']['version'] else f"the installed hook runs {runs}, not {bound['preCommit']['version']}"
+
+
+def covered(file, paths, env):
+    """The ids of the hooks file, evidence of an earlier run, lets a commit of paths with env given skip. Unusable, saying
+    why, when it is evidence of anything but what that commit would hold and run."""
+    bound = read_evidence(file)
+    if why := mismatch(bound, paths, env):
+        raise Unusable(why)
+    if dirty := [line.split(' ', 2)[2] for line in bound['contents'] if line.split(' ', 2)[1].endswith('-dirty')]:
+        raise Unusable(f"the hooks saw uncommitted changes in submodule(s) {', '.join(dirty)}, which it does not bind")
+    # The hooks saw the tree, tracked changes the commit leaves out included; its own hooks would not.
+    changed = git('--literal-pathspecs', 'diff', '--name-only', '--no-renames', '-z', 'HEAD').split('\0')
+    if left := [p for p in changed if p and p not in paths and not IDE_DRIFT.match(p)]:
+        raise Unusable(f"the hooks ran beside changes the commit leaves out: {', '.join(left)}")
+    if why := other_pre_commit(bound):
+        raise Unusable(why)
+    later = {stage for stage in LATER_STAGES if installed(stage)}
+    # SKIP reaches every hook type the commit runs: a hook that also runs at a later one never passed there.
+    return bound['excused'] + [h['id'] for h in bound['passed'] if not later & set(h['stages'])]
+
+
+def passes(paths, deadline, start, what, skip=(), proof=None):
     """(exit code, ids of the hooks that modified files, the last run's failures, its roster) of pre-commit on paths,
     run once more when it failed after a hook modified files."""
     ids = []
-    for attempt in (1, 2):
-        code, records = pre_commit(paths, deadline, start, f'{what} {attempt}', skip=skip)
+    for n in (1, 2):
+        before = contents(paths) if proof else None
+        code, records = pre_commit(paths, deadline, start, f'{what} {n}', skip=skip)
         modified, failures, roster = results(records, code)
+        if proof:
+            proof.ran(before, records, code, failures)
         ids += [h for h in modified if h not in ids]
         # A rerun repairs what a hook rewrote; the same failure again only spends another pass (#140).
         if not code or not modified:
@@ -705,11 +957,11 @@ def passes(paths, deadline, start, what, skip=()):
     return code, ids, failures, roster
 
 
-def run_hooks(paths, deadline=DEADLINE, start=None):
+def run_hooks(paths, deadline=DEADLINE, start=None, proof=None):
     if not os.path.exists(CONFIG):
         return False, True, [], [], [], []
     start = time.monotonic() if start is None else start
-    code, ids, failures, roster = passes(paths, deadline, start, 'run')
+    code, ids, failures, roster = passes(paths, deadline, start, 'run', proof=proof)
     found, excused, not_rerun = failures, [], {}
     while True:
         expected = {}
@@ -731,7 +983,7 @@ def run_hooks(paths, deadline=DEADLINE, start=None):
         # fail_fast may have stopped the run at an excused hook: every other hook must pass on the change, as the
         # commit will run them with the same SKIP, or fail on HEAD too.
         try:
-            _, more, found, roster = passes(paths, deadline, start, 'without the excused', skip=excused)
+            _, more, found, roster = passes(paths, deadline, start, 'without the excused', skip=excused, proof=proof)
         except Late as e:
             failures.append({'hook': UNOWNED, 'error': copyable(str(e)), 'tail': []})
             break
@@ -740,28 +992,112 @@ def run_hooks(paths, deadline=DEADLINE, start=None):
     return True, not code, ids, failures, excused, [{'hook': h, 'why': w} for h, w in not_rerun.items()]
 
 
+class HooksJob(detached.Work):
+    """The runs as a job (detached.py): this script's own form without --job, in a process of its own; the parsed
+    arguments in a call, nothing in the runner."""
+    script = Path(__file__).resolve()
+
+    def __init__(self, a=None):
+        self.a = a
+
+    def request(self, revision):
+        return {'paths': self.a.path, 'env': self.a.env, 'timeoutSeconds': self.a.timeout_seconds, 'revision': revision}
+
+    def prepare(self):
+        revision = git('rev-parse', 'HEAD').strip()
+        scratch = tempfile.mkdtemp(prefix='pr-babysit-hooks-')
+        return {'revision': revision, 'top': os.getcwd(), 'scratch': scratch, 'uses': [scratch],
+                'paths': self.a.path, 'env': self.a.env, 'deadline': self.a.timeout_seconds}
+
+    def release(self, made):
+        # HEAD's tree and records file, when a kill kept hooks.py from removing its own
+        for tmp in Path(made['scratch']).glob('hooks-base-*'):
+            forget(str(tmp), 0, time.monotonic())
+        shutil.rmtree(made['scratch'], ignore_errors=True)
+        return [made['scratch']] if os.path.lexists(made['scratch']) else []
+
+    def spawn(self, made, d, **group):
+        argv = [sys.executable, str(self.script), f"--deadline-seconds={made['deadline']}", f"--scratch={made['scratch']}",
+                f"--evidence={d / 'evidence.json'}", *(f'--env={k}={v}' for k, v in made['env'].items()), '--', *made['paths']]
+        with open(d / 'hooks.out', 'wb') as out:
+            return subprocess.Popen(argv, cwd=made['top'], stdout=out, **group)
+
+    def finish(self, made, d, code, state):
+        done = {'revision': made['revision']}
+        if state == 'done':
+            printed = (d / 'hooks.out').read_text(encoding='utf-8', errors='replace').splitlines()
+            try:
+                line = json.loads(printed[-1])
+            except (IndexError, ValueError):
+                raise Unusable(f"hooks.py exited {code} without its line; see {(d / 'runner.log').as_posix()}")
+            if 'error' in line:
+                raise Unusable(line['error'])
+            del line['seal']
+            done.update(line)
+        self.release(made)
+        return done
+
+    def stale(self, receipt):
+        if receipt['state'] != 'done':
+            return None
+        bound = read_evidence(receipt['evidence'])
+        # a hook may have changed the contents the evidence is bound to: runs made again would only do so again
+        return mismatch({**bound, 'contents': bound['after']}, self.a.path, self.a.env) or None
+
+
+def parse(argv):
+    options, paths = leading(argv, OPTIONS)
+    p = Parser(prog='hooks.py')
+    p.add_argument('--env', action='append', default=[])
+    p.add_argument('--deadline-seconds', type=int)
+    p.add_argument('--evidence')
+    p.add_argument('--scratch')  # a job's own
+    detached.add_arguments(p, JOB_GRACE)
+    a = p.parse_args(options)
+    a.path = paths
+    if not paths or (a.deadline_seconds is not None and a.deadline_seconds < 1):
+        raise Unusable(USAGE)
+    if a.job is not None and (a.deadline_seconds is not None or a.evidence):
+        raise Unusable('usage: with --job, --timeout-seconds is the deadline and DIR holds the evidence')
+    detached.check_arguments(a)
+    a.env = given_env(a.env)
+    return a
+
+
 def collect(argv):
-    deadline = DEADLINE
-    if argv[:1] == ['--deadline-seconds']:
-        if len(argv) < 2 or not argv[1].isdigit() or int(argv[1]) < 1:
-            raise Unusable('usage: hooks.py [--deadline-seconds N] PATH...')
-        deadline, argv = int(argv[1]), argv[2:]
-    paths = argv
-    if not paths:
-        raise Unusable('usage: hooks.py [--deadline-seconds N] PATH...')
+    global SCRATCH
+    a = parse(argv)
+    paths = a.path
     start = time.monotonic()
     checkout_top()
+    if a.job is not None:
+        # hooks.py stops its hooks itself at the deadline; the runner stops only one that fails to
+        return detached.wait(HooksJob(a), a, limit=a.timeout_seconds + JOB_GRACE)
+    SCRATCH = a.scratch
+    if a.evidence and os.path.lexists(a.evidence):
+        raise Unusable(f'{a.evidence} already exists: evidence is of one run')
     before = status()
     snapshot_before = snapshot(paths, before)
-    ran, passed, ids, failures, base_failed, not_rerun = run_hooks(paths, deadline, start)
+    proof = Proof() if a.evidence else None
+    if proof:
+        bound = binding(paths, a.env)
+        proof.contents = contents(paths)
+    ran, passed, ids, failures, base_failed, not_rerun = run_hooks(paths, a.deadline_seconds or DEADLINE, start, proof)
     after = status()
     failed = [{'hook': f['hook'], 'error': f['error'], 'tail': f['tail']} for f in failures]
-    return {'ran': ran, 'passed': passed, 'modifiedBy': ids, 'failed': failed, 'baselineFailed': base_failed,
-            'notRerun': not_rerun, 'before': before, 'after': after, 'snapshotBefore': snapshot_before,
-            'snapshotAfter': snapshot(paths, after)}
+    out = {'ran': ran, 'passed': passed, 'modifiedBy': ids, 'failed': failed, 'baselineFailed': base_failed,
+           'notRerun': not_rerun, 'before': before, 'after': after, 'snapshotBefore': snapshot_before,
+           'snapshotAfter': snapshot(paths, after)}
+    if proof:
+        covers = proof.covers(base_failed)
+        write_evidence(a.evidence, {**bound, 'contents': proof.contents, 'after': contents(paths)}, covers)
+        out.update(evidence=Path(a.evidence).as_posix(), covers=[*covers['excused'], *(h['id'] for h in covers['passed'])])
+    return out
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--run-job']:
+        sys.exit(detached.run(HooksJob(), sys.argv[2]))
     # SIGTERM unwinds like Ctrl-C, through pre_commit's kill of the hook group.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
     sys.exit(report(collect, sys.argv[1:], seal=True))

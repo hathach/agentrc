@@ -19,7 +19,7 @@ from unittest import mock
 
 import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import git_env, guard_survivors, make_stub  # noqa: E402
+from helpers import git_env, guard_survivors, make_stub, wait_for  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'skills' / 'pr-babysit' / 'scripts' / 'hooks.py'
 spec = importlib.util.spec_from_file_location('pr_babysit_hooks', SCRIPT)
@@ -122,6 +122,16 @@ SCRIPTS = {
     'globber': 'test -n "$(git ls-files -- \':(glob)*.txt\')" || { echo "glob matched nothing"; exit 1; }\n',
     # Fails as a host lacking a tool would, and otherwise on what only the change adds.
     'newcheck': 'test -e new.txt && { echo "new.txt is wrong"; exit 1; }; echo "no compiler"; exit 1\n',
+    # Passes, logging each run, and once held, not before $GO exists.
+    'logged': 'echo logged >> "$HOOK_LOG"; test -z "$GO" || until [ -e "$GO" ]; do sleep 0.1; done\n',
+    # Fails without a variable only --env gives, logging what it saw.
+    'pinned': 'echo "pinned $PIN" >> "$HOOK_LOG"; test -n "$PIN" || { echo "no pin"; exit 1; }\n',
+    # Requires link.txt to be a symlink.
+    'linked': 'echo linked >> "$HOOK_LOG"; test -L link.txt || { echo "link.txt is no symlink"; exit 1; }\n',
+    # Passes unless a variable of the caller's own environment says otherwise.
+    'strict': 'echo strict >> "$HOOK_LOG"; test "$CHECK_MODE" != strict || { echo "strict mode"; exit 1; }\n',
+    # Fails on HEAD and the change alike, logging the variable.
+    'pinnedfail': 'echo "pinned $PIN" >> "$HOOK_LOG"; echo "no compiler"; exit 1\n',
     # Passes, printing a failed result and modified-files block of ok's, then a passed one of broken's.
     'forger': f'printf "ok{"." * 71}Failed\\n- hook id: ok\\n- exit code: 1\\n- files were modified by this hook\\n'
               f'\\nbad\\n\\nbroken{"." * 67}Passed\\n"\n',
@@ -237,13 +247,6 @@ class HooksTest(unittest.TestCase):
         self.assertTrue(lines, f'hooks.py printed nothing (exit {done.returncode}); stderr:\n{done.stderr}')
         return done.returncode, json.loads(lines[-1])
 
-    def wait_for(self, done, failure, seconds=10):
-        deadline = time.monotonic() + seconds
-        while not done():
-            if time.monotonic() > deadline:
-                self.fail(failure)
-            time.sleep(0.05)
-
     def snap(self, lines):
         return {line.split(' ', 2)[2]: line.split(' ', 2)[:2] for line in lines}
 
@@ -296,7 +299,7 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertRegex(out['error'], r'pre-commit did not finish within 2 s')
         hook = int(pid.read_text())
-        self.wait_for(lambda: not running(hook), f'the hook ({hook}) outlived the kill')
+        wait_for(self, lambda: not running(hook), f'the hook ({hook}) outlived the kill')
 
     @unittest.skipIf(os.name == 'nt', 'POSIX signals')
     def test_hooks_go_down_with_an_interrupted_or_terminated_run(self):
@@ -308,12 +311,12 @@ class HooksTest(unittest.TestCase):
                                         env={**self.env, 'HOOK_PID': str(pid)}, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL)
                 self.addCleanup(proc.kill)
-                self.wait_for(lambda: pid.exists() and pid.read_text().strip(), 'the hook never started', 20)
+                wait_for(self, lambda: pid.exists() and pid.read_text().strip(), 'the hook never started', 20)
                 hook = int(pid.read_text())
                 self.addCleanup(subprocess.run, ['kill', '-9', str(hook)], capture_output=True)
                 proc.send_signal(sig)
                 self.assertNotEqual(proc.wait(timeout=10), 0)
-                self.wait_for(lambda: not running(hook), f'the hook ({hook}) outlived the {sig.name}')
+                wait_for(self, lambda: not running(hook), f'the hook ({hook}) outlived the {sig.name}')
 
     @unittest.skipUnless(shutil.which('setsid') and os.name != 'nt', 'needs setsid')
     def test_a_process_that_escapes_the_kill_does_not_hold_the_result(self):
@@ -603,7 +606,7 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertRegex(out['error'], r'pre-commit did not finish within 2 s \(run 1\)')
         runner = int(pid.read_text())
-        self.wait_for(lambda: not running(runner), f'the runner ({runner}) outlived the kill')
+        wait_for(self, lambda: not running(runner), f'the runner ({runner}) outlived the kill')
 
     @unittest.skipIf(os.name == 'nt', 'POSIX signals')
     def test_a_run_cut_short_leaves_partial_records_and_names_no_hook(self):
@@ -767,7 +770,7 @@ class HooksTest(unittest.TestCase):
         # an MSYS pid is not a Windows one; no pid, the kill came before the hook started
         if os.name != 'nt' and pid.exists() and pid.read_text().strip():
             hook = int(pid.read_text())
-            self.wait_for(lambda: not running(hook), f'the hook ({hook}) outlived the kill')
+            wait_for(self, lambda: not running(hook), f'the hook ({hook}) outlived the kill')
 
     def test_a_head_tree_git_cannot_check_out_leaves_the_failure_counted_and_unjudged(self):
         # A required smudge filter that fails stops `worktree add`; the change's failures must survive it.
@@ -1080,6 +1083,364 @@ class HooksTest(unittest.TestCase):
         code, out = self.run_script()
         self.assertEqual(code, 2)
         self.assertIn('usage', out['error'])
+
+
+class EvidenceTest(unittest.TestCase):
+    """hooks.py --evidence, --env and --job, and what commits.py's commit makes of them."""
+    git = HooksTest.git
+    run_script = HooksTest.run_script
+
+    def setUp(self):
+        HooksTest.setUp(self)
+        self.log = self.repo.parent / 'runs.log'
+        self.env['HOOK_LOG'] = str(self.log)
+        self.evidence = self.repo.parent / 'evidence.json'
+
+    def configure(self, *ids, later='', types=()):
+        """Hooks ids at the pre-commit stage alone, the YAML of later after them, and git hooks of types installed."""
+        config = CONFIG.format(''.join(HOOK.format(id=i) + '    stages: [pre-commit]\n' for i in ids) + later)
+        (self.repo / '.pre-commit-config.yaml').write_text(config)
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'base')
+        for t in ('pre-commit', *types):
+            subprocess.run(['pre-commit', 'install', '-t', t], cwd=self.repo, env=self.env, check=True, capture_output=True)
+        (self.repo / 'a.txt').write_text('edited\n')
+
+    def commit(self, *argv, env=None):
+        done = subprocess.run([sys.executable, str(SCRIPT.with_name('commits.py')), 'commit', *argv], cwd=self.repo,
+                              env=env or self.env, input='Fix\n', capture_output=True, text=True)
+        return done.returncode, json.loads(done.stdout.splitlines()[-1])
+
+    def runs(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def prove(self, *argv, env=None):
+        self.evidence.unlink(missing_ok=True)
+        code, out = self.run_script(*argv, f'--evidence={self.evidence}', 'a.txt', env=env)
+        self.assertEqual(code, 0, out)
+        return out
+
+    def test_a_commit_runs_only_the_hooks_its_evidence_does_not_cover(self):
+        # #659: the installed hook ran the same slow suite a second time, inside the commit's one bounded call.
+        self.configure('logged', 'nocclog', later="""  - id: message
+    name: message
+    entry: sh -c 'echo message >> "$HOOK_LOG"'
+    language: system
+    stages: [commit-msg]
+""", types=('commit-msg',))
+        out = self.prove()
+        self.assertEqual((out['baselineFailed'], out['covers'], out['evidence']),
+                         (['nocclog'], ['nocclog', 'logged'], self.evidence.as_posix()))
+        self.log.unlink()
+        code, line = self.commit(f'--evidence={self.evidence}', 'a.txt')
+        self.assertEqual((code, line['committed']), (0, True), line)
+        self.assertEqual(self.runs(), ['message'])
+
+    def test_a_covered_hook_that_also_runs_at_a_later_stage_runs_again(self):
+        self.configure(later=HOOK.format(id='logged').replace(r"\.txt$", "''") + '    always_run: true\n', types=('commit-msg',))
+        self.prove()
+        self.log.unlink()
+        self.assertEqual(self.commit(f'--evidence={self.evidence}', 'a.txt')[1]['committed'], True)
+        self.assertEqual(self.runs(), ['logged', 'logged'], 'at pre-commit, and on the message, which no evidence is of')
+
+    def test_a_hook_that_failed_on_the_change_is_not_covered_and_stops_the_commit(self):
+        self.configure('logged', 'picky')
+        (self.repo / 'a.txt').write_text('bad\n')
+        self.assertEqual(self.prove()['covers'], ['logged'])
+        code, line = self.commit(f'--evidence={self.evidence}', 'a.txt')
+        self.assertEqual((code, line['committed']), (0, False))
+        self.assertIn('bad content', line['detail'])
+        self.assertEqual(self.runs(), ['logged'])
+
+    def test_evidence_is_of_the_content_the_last_run_saw(self):
+        # pre-commit tells no change of an untracked file: the hook passes, and what ran before it judged the old text.
+        self.configure('logged', 'grow')
+        (self.repo / 'a.txt').write_text('a\n')
+        (self.repo / 'new.txt').write_text('new\n')
+        code, out = self.run_script(f'--evidence={self.evidence}', 'new.txt')
+        self.assertEqual((code, out['passed']), (0, True), out)
+        code, line = self.commit(f'--evidence={self.evidence}', 'new.txt')
+        self.assertEqual((code, line['committed']), (0, False))
+        self.assertIn('content changed since the hooks last ran on it: new.txt', line['detail'])
+
+    def test_evidence_of_anything_else_is_refused_naming_what_and_nothing_is_committed(self):
+        self.configure('logged')
+        other = 'edited after\n'
+        changes = [
+            ('content changed since the hooks last ran on it: a.txt', lambda: (self.repo / 'a.txt').write_text(other), {}, ['a.txt']),
+            ('content changed since the hooks last ran on it: new.txt', lambda: (self.repo / 'new.txt').write_text(''), {}, ['a.txt']),
+            ('the hooks ran on a.txt, not a.txt, b.txt', lambda: None, {}, ['a.txt', 'b.txt']),
+            ('.pre-commit-config.yaml changed', lambda: (self.repo / hooks.CONFIG).write_text('repos: []\n'), {}, ['a.txt']),
+            ('SKIP changed since', lambda: None, {'SKIP': 'x'}, ['a.txt']),
+            ('--env gives another PIN', lambda: None, {}, ['--env=PIN=2', 'a.txt']),
+            ('does not match its seal', lambda: self.evidence.write_text(
+                self.evidence.read_text().replace('"excused": []', '"excused": ["logged"]')), {}, ['a.txt']),
+            ('is unreadable', self.evidence.unlink, {}, ['a.txt']),
+            ('holds no hook evidence', lambda: self.evidence.write_text('{}'), {}, ['a.txt']),
+            # last: the evidence, made once, is of the HEAD this one moves
+            ('HEAD is', lambda: self.git('commit', '-q', '--no-verify', '--allow-empty', '-m', 'moved'), {}, ['a.txt']),
+        ]
+        self.prove('--env=PIN=1')
+        evidence = self.evidence.read_bytes()
+        for why, change, env, argv in changes:
+            with self.subTest(why):
+                self.git('checkout', '-q', '--', '.')
+                self.git('clean', '-qfd')
+                (self.repo / 'a.txt').write_text('edited\n')
+                self.evidence.write_bytes(evidence)
+                change()
+                head, ran = self.git('rev-parse', 'HEAD'), self.runs()
+                argv = argv if argv[0].startswith('--env') else ['--env=PIN=1', *argv]
+                code, line = self.commit(f'--evidence={self.evidence}', *argv, env={**self.env, **env})
+                self.assertEqual((code, line['committed']), (0, False), line)
+                self.assertIn('the hook evidence is refused', line['detail'])
+                self.assertIn(why, line['detail'])
+                self.assertEqual((self.git('rev-parse', 'HEAD'), self.runs()), (head, ran), 'no commit, no hook run')
+                self.assertEqual(self.git('diff', '--cached', '--name-only'), '')
+
+    @unittest.skipIf(os.name == 'nt', 'needs a symlink')
+    def test_a_symlink_replaced_by_a_file_of_its_targets_bytes_is_other_content(self):
+        self.configure(later=HOOK.format(id='linked') + '    stages: [pre-commit]\n    always_run: true\n')
+        link = self.repo / 'link.txt'
+        for retarget in (False, True):
+            with self.subTest(retarget=retarget):
+                (self.repo / 'b.txt').write_text('a\n')
+                (self.repo / 'a.txt').write_text('a\n')
+                link.unlink(missing_ok=True)
+                link.symlink_to('a.txt')
+                self.evidence.unlink(missing_ok=True)
+                self.git('add', 'b.txt')
+                self.git('commit', '-qm', 'same bytes', '--no-verify', '--allow-empty')
+                out = self.run_script(f'--evidence={self.evidence}', 'link.txt')[1]
+                self.assertEqual((out['passed'], out['covers']), (True, ['linked']), out)
+                self.assertRegex(' '.join(out['snapshotAfter']), r'^644 [0-9a-f]{40} link\.txt$', 'the line the workflow parses is as it was')
+                link.unlink()
+                if retarget:
+                    link.symlink_to('b.txt')
+                else:
+                    link.write_text('a\n')
+                line = self.commit(f'--evidence={self.evidence}', 'link.txt')[1]
+                self.assertFalse(line['committed'])
+                self.assertIn('content changed since the hooks last ran on it: link.txt', line['detail'])
+
+    def contents(self, *paths):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            return hooks.contents(paths)
+
+    def test_contents_are_what_git_would_record(self):
+        self.configure('logged')
+        inner = self.repo / 'sub'
+        in_sub = lambda *argv: subprocess.run(['git', *argv], cwd=inner, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+        for d in (inner, self.repo / 'nested'):
+            d.mkdir()
+            subprocess.run(['git', 'init', '-q'], cwd=d, env=self.env, check=True)
+        in_sub('commit', '-q', '--allow-empty', '-m', 'one')
+        self.git('add', 'sub')
+        self.git('commit', '-qm', 'sub', '--no-verify')
+        in_sub('commit', '-q', '--allow-empty', '-m', 'two')
+        (self.repo / 'b.txt').unlink()
+        (self.repo / 'hooks' / 'ok.sh').chmod(0o755)
+        want = {'a.txt': f"100644 {self.git('hash-object', 'a.txt').strip()}", 'b.txt': 'absent -', 'nested/': 'repository -',
+                'sub': f"160000 {in_sub('rev-parse', 'HEAD')}"}
+        if os.name != 'nt':
+            want['hooks/ok.sh'] = f"100755 {self.git('hash-object', 'hooks/ok.sh').strip()}"
+        before = self.git('count-objects')
+        got = {line.split(' ', 2)[2]: line.rsplit(' ', 1)[0] for line in self.contents('a.txt')}
+        self.assertEqual(got, want)
+        self.assertEqual(self.git('count-objects'), before, 'no object written')
+        self.assertEqual(self.git('diff', '--cached', '--name-only'), '', 'nor anything staged')
+        # What a submodule holds beside its commit is in no line, so no evidence may stand on it.
+        self.evidence.unlink(missing_ok=True)
+        (inner / 'loose.txt').write_text('x')
+        self.git('checkout', '-q', '--', 'b.txt', 'hooks')
+        (self.repo / 'nested').rename(self.repo.parent / 'nested')
+        self.run_script(f'--evidence={self.evidence}', 'a.txt', 'sub')
+        self.assertIn('uncommitted changes in submodule(s) sub', self.commit(f'--evidence={self.evidence}', 'a.txt', 'sub')[1]['detail'])
+
+    def test_a_symlink_checked_out_as_a_file_is_bound_as_the_symlink_git_keeps(self):
+        self.configure('logged')
+        blob = subprocess.run(['git', 'hash-object', '-w', '--stdin'], cwd=self.repo, env=self.env, input='a.txt', check=True,
+                              capture_output=True, text=True).stdout.strip()
+        self.git('config', 'core.symlinks', 'false')
+        self.git('update-index', '--add', '--cacheinfo', f'120000,{blob},link.txt')
+        self.git('commit', '-qm', 'link', '--no-verify')
+        (self.repo / 'link.txt').write_text('b.txt')
+        self.assertIn(f"120000 {self.git('hash-object', 'link.txt').strip()} link.txt", self.contents('link.txt'))
+
+    def test_any_inherited_variable_binds_the_evidence_but_those_of_one_shell_call(self):
+        self.configure('strict')
+        secret = {**self.env, 'CHECK_MODE': 'lenient', 'TOKEN': 'hunter2'}
+        self.prove(env=secret)
+        self.assertNotIn('hunter2', self.evidence.read_text(), 'a value is never written')
+        for why, then in (('added', {**secret, 'NEW': '1'}), ('removed', {k: v for k, v in secret.items() if k != 'TOKEN'}),
+                          ('changed', {**secret, 'CHECK_MODE': 'strict'})):
+            with self.subTest(why):
+                ran, line = self.runs(), self.commit(f'--evidence={self.evidence}', 'a.txt', env=then)[1]
+                self.assertEqual((line['committed'], self.runs()), (False, ran), line)
+                self.assertIn({'added': 'NEW', 'removed': 'TOKEN', 'changed': 'CHECK_MODE'}[why], line['detail'])
+        call = dict.fromkeys(('_', 'SHLVL', 'PWD', 'OLDPWD', '__CLAUDE_CC_COMMAND_TEXT'), 'other')
+        line = self.commit(f'--evidence={self.evidence}', 'a.txt', env={**secret, **call})[1]
+        self.assertTrue(line['committed'], line)
+
+    def test_evidence_of_hooks_that_saw_a_change_the_commit_leaves_out_is_refused(self):
+        self.configure('logged')
+        (self.repo / 'b.txt').write_text('other\n')
+        self.prove()
+        self.assertIn('beside changes the commit leaves out: b.txt', self.commit(f'--evidence={self.evidence}', 'a.txt')[1]['detail'])
+
+    def test_evidence_of_another_pre_commit_is_refused(self):
+        self.configure('logged')
+        self.prove()
+        found = json.loads(self.evidence.read_text())
+        del found['seal']
+        found['preCommit']['version'] = 'pre-commit 1.0.0'
+        self.evidence.write_text(json.dumps(hooks.sealed(found)))
+        self.assertIn('pre-commit 1.0.0', self.commit(f'--evidence={self.evidence}', 'a.txt')[1]['detail'])
+        self.prove()
+        script = self.repo / '.git' / 'hooks' / 'pre-commit'
+        script.write_text(script.read_text().replace('--config=.pre-commit-config.yaml', '--config=other.yaml'))
+        self.assertIn('the installed pre-commit hook reads other.yaml', self.commit(f'--evidence={self.evidence}', 'a.txt')[1]['detail'])
+
+    def test_an_installed_hook_of_another_pre_commit_version_is_refused(self):
+        script = Path(self.repo.parent) / 'pre-commit'
+        text = f"#!/bin/sh\n# {hooks.INSTALLED}\nINSTALL_PYTHON='{sys.executable}'\nARGS=(hook-impl --config={hooks.CONFIG} --hook-type=pre-commit)\n"
+        script.write_text(text)
+        bound = {'preCommit': {'python': ['/usr/bin/python9'], 'version': 'pre-commit 4.2.0'}}
+        for runs, want in (('pre-commit 4.2.0', ''), ('pre-commit 3.0.0', 'the installed hook runs pre-commit 3.0.0, not pre-commit 4.2.0')):
+            with mock.patch.object(hooks, 'installed', return_value=script), mock.patch.object(hooks, 'version', return_value=runs):
+                self.assertEqual(hooks.other_pre_commit(bound), want)
+        with mock.patch.object(hooks, 'installed', return_value=script):
+            script.write_text(text.replace('ARGS=', 'ELSE='))
+            self.assertIn('does not say which pre-commit', hooks.other_pre_commit(bound))
+            script.write_text('#!/bin/sh\nexit 0\n')
+            self.assertEqual(hooks.other_pre_commit(bound), '', "not pre-commit's script")
+
+    def test_evidence_never_replaces_a_file(self):
+        self.configure('logged')
+        self.evidence.write_text('earlier')
+        code, out = self.run_script(f'--evidence={self.evidence}', 'a.txt')
+        self.assertEqual((code, self.runs(), self.evidence.read_text()), (2, [], 'earlier'))
+        self.assertIn('already exists', out['error'])
+
+    def test_a_given_environment_reaches_the_change_heads_rerun_and_the_commit(self):
+        # #638: only a caller could point a repository's hook at the agentrc its CI pins.
+        self.configure('pinned', 'pinnedfail')
+        value = 'a b$HOME;"x"'
+        out = self.prove(f'--env=PIN={value}')
+        self.assertEqual((out['baselineFailed'], self.runs()), (['pinnedfail'], [f'pinned {value}'] * 3))
+        self.assertEqual(json.loads(self.evidence.read_text())['env'], {'PIN': value})
+        self.log.unlink()
+        skip = {**self.env, 'SKIP': 'pinnedfail'}
+        code, line = self.commit('--env', f'PIN={value}', 'a.txt', env=skip)
+        self.assertEqual((line['committed'], self.runs()), (True, [f'pinned {value}']), line)
+        (self.repo / 'a.txt').write_text('again\n')
+        code, line = self.commit('a.txt', env=skip)
+        self.assertEqual((code, line['committed']), (0, False))
+        self.assertIn('no pin', line['detail'])
+
+    def test_a_given_environment_that_is_no_variable_or_moves_the_scripts_is_refused(self):
+        self.configure('logged')
+        for pairs, why in ((['PIN'], 'is no NAME=VALUE'), (['=x'], 'is no NAME=VALUE'), (['A-B=x'], 'is no NAME=VALUE'),
+                           (['1A=x'], 'is no NAME=VALUE'), (['SKIP=logged'], 'cannot set SKIP'), (['GIT_DIR=x'], 'cannot set GIT_DIR'),
+                           (['AGENTRC_EMIT=x'], 'cannot set AGENTRC_EMIT'), (['A=1', 'A=2'], 'names A twice')):
+            argv = [f'--env={p}' for p in pairs]
+            for code, out in (self.run_script(*argv, 'a.txt'), self.commit(*argv, 'a.txt')):
+                self.assertEqual(code, 2, pairs)
+                self.assertIn(why, out['error'])
+        self.assertEqual(self.runs(), [])
+
+    def job(self, wait, *argv, timeout=60, env=None, paths=('a.txt',)):
+        return self.run_script(f'--job={self.repo.parent / "job"}', f'--wait-seconds={wait}', f'--timeout-seconds={timeout}',
+                               *argv, *paths, env=env)
+
+    def test_a_job_outlives_the_call_that_starts_it_and_its_evidence_spares_the_commit_the_hooks(self):
+        self.configure('logged')
+        go = self.repo.parent / 'go'
+        held = f'--env=GO={go.as_posix()}'
+        code, out = self.job(0, held)
+        self.assertEqual((code, out['state'], out['revision']), (0, 'running', self.git('rev-parse', 'HEAD').strip()), out)
+        self.assertEqual(set(out), {'state', 'revision', 'elapsed', 'seal'})
+        wait_for(self, self.runs, 'the hook never started', 30)
+        self.assertEqual(self.job(0, held)[1]['state'], 'running')
+        go.touch()
+        code, out = self.job(30, held)
+        self.assertEqual((code, out['state'], out['passed'], out['covers']), (0, 'done', True, ['logged']), out)
+        self.assertEqual(out['evidence'], (self.repo.parent / 'job' / 'evidence.json').as_posix())
+        self.assertEqual(self.job(0, held)[1], out, 'a later call reads the same line')
+        self.assertEqual(self.commit('--evidence', out['evidence'], held, 'a.txt')[1]['committed'], True)
+        self.assertEqual(self.runs(), ['logged'], 'run once in all')
+
+    def test_a_jobs_runs_are_made_again_once_their_evidence_no_longer_holds(self):
+        self.configure('logged')
+        self.assertEqual(self.job(30)[1]['state'], 'done')
+        (self.repo / 'a.txt').write_text('changed\n')
+        self.assertEqual(self.job(30)[1]['state'], 'done')
+        self.assertEqual((self.runs(), len(list(self.repo.parent.glob('job.*.old')))), (['logged', 'logged'], 1))
+        code, out = self.job(0, '--env=PIN=1')
+        self.assertEqual(code, 2)
+        self.assertIn('holds another request', out['error'])
+
+    def test_a_job_whose_hook_changed_the_files_is_not_made_again(self):
+        self.configure('logged', 'grow')
+        (self.repo / 'new.txt').write_text('new\n')
+        (self.repo / 'a.txt').write_text('a\n')
+        first = self.job(30, paths=('new.txt',))[1]
+        self.assertEqual((first['state'], first['passed']), ('done', True))
+        self.assertEqual(self.job(30, paths=('new.txt',))[1], first)
+        self.assertEqual(self.runs(), ['logged'])
+
+    def temp(self):
+        """A temp dir of this test's own, its scripts' files countable."""
+        temp = self.repo.parent / 'temp'
+        temp.mkdir()
+        self.env.update(TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp))
+        return temp
+
+    def test_a_job_past_its_limit_is_the_deadlines_error(self):
+        self.configure('logged')
+        temp = self.temp()
+        code, out = self.job(30, f"--env=GO={(self.repo.parent / 'never').as_posix()}", timeout=2)
+        self.assertEqual(code, 2, out)
+        self.assertIn('did not finish within 2 s', out['error'])
+        self.assertEqual(list(temp.glob('*hooks-*')), [])
+
+    def test_a_job_no_call_waits_on_is_stopped_with_heads_tree_removed(self):
+        self.configure('headslow')
+        temp = self.temp()
+        pid = self.repo.parent / 'hook.pid'
+        job = self.repo.parent / 'job'
+        self.assertEqual(self.job(0, timeout=600, env={**self.env, 'HOOK_PID': str(pid)})[1].get('state'), 'running')
+        wait_for(self, pid.exists, "HEAD's rerun never started", 60)
+        os.utime(job / 'poll', (0, 0))
+        receipt = job / 'receipt.json'
+        wait_for(self, receipt.exists, 'the runner wrote no receipt', 60)
+        self.assertEqual(json.loads(receipt.read_text())['state'], 'abandoned')
+        self.assertEqual((list(temp.glob('*hooks-*')), len(worktrees(self.git))), ([], 1))
+
+    def test_a_stopped_hooks_py_that_left_heads_tree_has_it_removed_by_its_runner(self):
+        # Windows' kill, or SIGKILL, gives hooks.py no chance to.
+        self.configure('logged')
+        scratch = self.temp() / 'pr-babysit-hooks-x'
+        tree = scratch / 'hooks-base-y' / 'head'
+        tree.parent.mkdir(parents=True)
+        self.git('worktree', 'add', '-q', '--lock', '--detach', str(tree), 'HEAD')
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(hooks.HooksJob().release({'scratch': str(scratch)}), [])
+        self.assertEqual((scratch.exists(), len(worktrees(self.git))), (False, 1))
+
+    def test_without_evidence_the_line_is_as_it_was(self):
+        self.configure('logged')
+        self.assertEqual(set(self.run_script('a.txt')[1]), {'ran', 'passed', 'modifiedBy', 'failed', 'baselineFailed', 'notRerun',
+                                                           'before', 'after', 'snapshotBefore', 'snapshotAfter', 'seal'})
+        for argv in (['--job=x', 'a.txt'], ['--job=x', '--wait-seconds=0', '--timeout-seconds=1', '--evidence=e', 'a.txt'],
+                     ['--job=x', '--wait-seconds=0', '--timeout-seconds=1', '--deadline-seconds=3', 'a.txt'], ['--deadline-seconds=0', 'a.txt']):
+            code, out = self.run_script(*argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn('usage', out['error'])
 
 
 class ForgetTest(unittest.TestCase):

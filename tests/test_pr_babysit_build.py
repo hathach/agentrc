@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -163,6 +164,20 @@ class BuildTest(unittest.TestCase):
         _, out = self.run_script('--path=.', '--command', 'sh -c no-such-tool')
         self.assertEqual((out['stage'], out['exit']), ('build', 127))
 
+    def test_a_missing_or_empty_prerequisite_directory_stops_before_the_build_naming_it(self):
+        # #645: a licensed SDK absent from the host has no tool --require could name.
+        (self.repo / 'empty sdk').mkdir()
+        (self.repo / 'sdk').mkdir()
+        (self.repo / 'sdk' / 'ssp.h').write_text('')
+        for path in ('no/such sdk', 'empty sdk'):
+            _, out = self.run_script('--path=.', '--require-path=sdk', f'--require-path={path}', '--command', 'touch built')
+            self.assertEqual((out.get('stage'), out.get('exit')), ('prerequisite', 127), out)
+            self.assertEqual(out['requirePaths'], ['sdk', path])
+            self.assertIn(f'missing or empty: {path}', Path(out['log']).read_text().splitlines())
+            self.assertFalse((self.repo / 'built').exists())
+        _, out = self.run_script('--path=.', '--require-path=sdk', '--require-path=sdk/ssp.h', '--command', 'true')
+        self.assertEqual((out['stage'], out['exit']), ('build', 0), out)
+
     def test_a_command_refusing_its_own_arguments_is_told_from_a_failed_build(self):
         # #557: check_build.py's refusal of --worktree without --base failed every candidate as a broken build.
         py = shlex.quote(Path(sys.executable).as_posix())
@@ -257,7 +272,7 @@ class BuildTest(unittest.TestCase):
         self.git('reset', '-q', '--soft', 'HEAD~')
         code, out = job(later)
         self.assertEqual(code, 2)
-        self.assertIn('holds another build request', out['error'])
+        self.assertIn('holds another request', out['error'])
 
     def test_a_build_that_fails_or_kills_its_shell_is_a_build_failure(self):
         for command, exit in (('exit 3', 3), ('kill -9 $$', -9)):
@@ -346,18 +361,79 @@ class BuildTest(unittest.TestCase):
         # Other arguments in the same job are an error; changed sources build again, the old job set aside.
         code, out = self.job('true', 0)
         self.assertEqual(code, 2)
-        self.assertIn('holds another build request', out['error'])
+        self.assertIn('holds another request', out['error'])
         (self.repo / 'src.c').write_text('int changed;\n')
         code, out = self.job(command, 30)
         self.assertEqual((code, out['state']), (0, 'done'), out)
         self.assertEqual((self.repo.parent / 'count').read_text(), 'run\nrun\n')
         self.assertEqual(len(list(self.repo.parent.glob('job.*.old'))), 1)
-        # A runner that stopped beating with no receipt is an error, never waited on forever.
-        (self.repo.parent / 'job' / 'receipt.json').unlink()
-        os.utime(self.repo.parent / 'job' / 'alive', (0, 0))
-        code, out = self.job(command, 30)
-        self.assertEqual(code, 2)
-        self.assertIn('stopped without a receipt', out['error'])
+
+    def silent(self):
+        """The running job's runner, killed by hand, its heartbeat then old."""
+        d = self.repo.parent / 'job'
+        runner = json.loads((d / 'runner.json').read_text())['pid']
+        os.kill(runner, signal.SIGTERM if os.name == 'nt' else signal.SIGKILL)
+        self.gone(runner)
+        os.utime(d / 'alive', (0, 0))
+        return json.loads((d / 'request.json').read_text())['work']
+
+    def test_a_runner_that_left_no_receipt_is_built_again_once_nothing_of_its_run_survives(self):
+        # #688: every later call on DIR failed for good.
+        slow = f"echo run >> ../count; [ -e ../quick ] || {{ {native('child')} & {SETSID}{native('escaped')} & wait; }}"
+        self.assertEqual(self.job(slow, 0, timeout=600)[1]['state'], 'running')
+        pids = self.started('child', 'escaped')
+        made = self.silent()
+        self.addCleanup(lambda: os.path.exists(made['log']) and os.remove(made['log']))
+        code, out = self.job(slow, 0, timeout=600)
+        self.assertEqual(code, 2, out)
+        proc = os.path.isdir('/proc/self')
+        self.assertIn('of its run still run' if proc else 'this host cannot show', out['error'])
+        for pid in pids if proc else ():
+            self.assertIn(str(pid), out['error'])
+        self.assertEqual((self.repo.parent / 'count').read_text(), 'run\n', 'nothing built over a survivor')
+        self.assertTrue(os.path.isdir(made['buildDir']))
+        (self.repo.parent / 'quick').touch()
+        for pid in pids:
+            os.kill(pid, signal.SIGTERM if os.name == 'nt' else signal.SIGKILL)
+        for pid in (*pids, json.loads((self.repo.parent / 'job' / 'child.json').read_text())['pid']):
+            self.gone(pid)
+        if not proc:  # nothing tells there that the run is over: DIR goes by hand
+            self.assertEqual(self.job(slow, 0, timeout=600)[0], 2)
+            build.windows.retry(lambda: shutil.rmtree(self.repo.parent / 'job'))
+            self.addCleanup(shutil.rmtree, made['buildDir'], ignore_errors=True)
+        code, out = self.job(slow, 30, timeout=600)
+        self.assertEqual((code, out.get('state'), out.get('exit')), (0, 'done', 0), out)
+        if not proc:
+            return
+        self.assertEqual((self.repo.parent / 'count').read_text(), 'run\nrun\n')
+        self.assertEqual(len(list(self.repo.parent.glob('job.*.old'))), 1)
+        self.assertFalse(os.path.exists(made['buildDir']) or os.path.exists(made['stageFile']), "the dead run's files stay")
+
+    def test_a_start_that_fails_leaves_neither_the_job_nor_what_it_prepared(self):
+        logs = self.repo.parent / 'logs'
+        logs.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        argv = ['--path=src.c', '--command=true', f'--job={self.repo.parent / "job"}', '--wait-seconds=0', '--timeout-seconds=9']
+        real = subprocess.Popen
+
+        def no_runner(args, *a, **kw):
+            if '--run-job' in args:
+                raise OSError('no more processes')
+            return real(args, *a, **kw)
+
+        def full(path, value):
+            raise OSError('disk full')
+        for shell in ('bash', 'powershell'):  # no shell ever starts, so a host without PowerShell shows its script file going too
+            for fault in (mock.patch.object(subprocess, 'Popen', no_runner), mock.patch.object(build.detached, 'write_json', full),
+                          mock.patch.object(build, 'snapshot', side_effect=OSError('unreadable'))):
+                with self.subTest(shell=shell, fault=fault.attribute), mock.patch.object(build, 'LOGS', logs), \
+                        mock.patch.object(build, 'powershell', return_value='pwsh'), \
+                        mock.patch.object(tempfile, 'tempdir', str(logs)), mock.patch.dict(os.environ, self.env, clear=True), \
+                        fault, self.assertRaises((OSError, build.Unusable)):
+                    build.collect([*argv, f'--shell={shell}'])
+                self.assertFalse((self.repo.parent / 'job').exists())
+                self.assertEqual(list(logs.iterdir()), [])
 
     def test_a_job_past_its_limit_is_killed_with_its_tree_and_reported_timed_out(self):
         # A child that ignores SIGTERM, and one in a session of its own, which no process-group kill reaches.
@@ -387,9 +463,11 @@ class BuildTest(unittest.TestCase):
         d = self.repo.parent / 'stuck'
         d.mkdir()
         (d / 'build').mkdir()
-        b = {'buildDir': str(d / 'build'), 'log': str(d / 'log'), 'stageFile': str(d / 'stage')}
-        (d / 'request.json').write_text(json.dumps({'request': {'timeoutSeconds': 1}, 'build': b, 'started': time.time() - 100,
-                                                    'abandon': 900, 'stopGrace': 10}))
+        uses = [str(d / 'build'), str(d / 'log')]
+        b = {'buildDir': uses[0], 'log': uses[1], 'stageFile': str(d / 'stage'), 'uses': uses}
+        (d / 'request.json').write_text(json.dumps({'request': {'timeoutSeconds': 1}, 'work': b, 'started': time.time() - 100,
+                                                    'limit': 1, 'abandon': 900, 'stopGrace': 10}))
+        (d / 'poll').touch()
 
         class Stuck:
             pid = 4242
@@ -401,9 +479,9 @@ class BuildTest(unittest.TestCase):
                 if timeout is None:
                     raise AssertionError('an unbounded wait on a process that survived its stop')
                 raise subprocess.TimeoutExpired('sh', timeout)
-        with mock.patch.object(build, 'spawn', return_value=Stuck()), mock.patch.object(build, 'kill', return_value=[4242, 4343]), \
-                mock.patch.object(build, 'subreaper'):
-            build.run_job(d)
+        with mock.patch.object(build, 'spawn', return_value=Stuck()), mock.patch.object(build.detached, 'kill', return_value=[4242, 4343]), \
+                mock.patch.object(build.detached, 'subreaper'):
+            build.detached.run(build.Build(), d)
         receipt = json.loads((d / 'receipt.json').read_text())
         self.assertIn('[4242, 4343] still run', receipt['error'])
         self.assertEqual(receipt['survivors'], [4242, 4343])
@@ -425,14 +503,6 @@ class BuildTest(unittest.TestCase):
         code, out = self.job(command, 30)
         self.assertEqual((code, out['state']), (0, 'done'), out)
         self.assertEqual(((self.repo.parent / 'count').read_text(), len(list(self.repo.parent.glob('job.*.old')))), ('run\nrun\n', 1))
-
-    def test_a_survivor_windows_cannot_name_gone_keeps_its_stop_standing(self):
-        receipt = {'error': 'stopped, [7] still run', 'survivors': [7]}
-        with mock.patch.object(build.os, 'name', 'nt'), mock.patch.object(build.windows, 'alive', return_value=True) as alive:
-            self.assertIsNone(build.stale(receipt, ['src.c']))
-        alive.assert_called_once_with(7)
-        with mock.patch.object(build.os, 'name', 'nt'), mock.patch.object(build.windows, 'alive', return_value=False):
-            self.assertEqual(build.stale(receipt, ['src.c']), receipt['error'])
 
     def test_refusals(self):
         for argv, why in [
@@ -528,6 +598,11 @@ class PowerShellBuildTest(unittest.TestCase):
             self.assertFalse((self.repo / 'built').exists(), argv)
         _, out = self.run_script('--path=.', '--require=no-such-tool', '--command', 'Write-Output never')
         self.assertIn('missing tool: no-such-tool', Path(out['log']).read_text(encoding='utf-8', errors='replace'))
+        (self.repo / 'empty').mkdir()
+        for path in ('no-such-dir', 'empty'):
+            _, out = self.run_script('--path=.', '--require-path=.git', f'--require-path={path}', '--command', 'Write-Output never')
+            self.assertEqual((out['stage'], out['exit']), ('prerequisite', 127), out)
+            self.assertIn(f'missing or empty: {path}', Path(out['log']).read_text(encoding='utf-8', errors='replace'))
         _, out = self.run_script('--path=.', "--setup=$env:PR_BABYSIT_T = 'set'", '--require=git',
                                  '--command', "if ($env:PR_BABYSIT_T -ne 'set') { exit 5 }")
         self.assertEqual((out['stage'], out['exit'], out['setup']), ('build', 0, "$env:PR_BABYSIT_T = 'set'"), out)
@@ -542,7 +617,7 @@ class PowerShellBuildTest(unittest.TestCase):
         code, out = BuildTest.run_script(self, '--path=src.c', '--command', command, f'--job={self.repo.parent / "job"}',
                                          '--wait-seconds=0', '--timeout-seconds=60', '--stop-grace-seconds=1')
         self.assertEqual(code, 2)
-        self.assertIn('holds another build request', out['error'])
+        self.assertIn('holds another request', out['error'])
 
     @unittest.skipUnless(os.name == 'nt', 'console windows exist only on Windows')
     def test_a_job_builds_in_a_console_with_no_window(self):
