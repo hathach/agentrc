@@ -1,7 +1,8 @@
 """AI-agent attribution in outgoing text: a line that credits an agent, model or tool, names its session or links one.
-The human is the sole author. attribution_in() finds such a line anywhere and counts any co-author; offending() finds
-it only in the footer (the last paragraph, and earlier ones while every later one holds only `Key: value` or refused
-lines; never a commit's title), outside code and quotes, and lets a human co-author pass. Stdlib only.
+The human is the sole author. attribution_in() finds such a line anywhere and counts any co-author; agent_credit_in()
+finds it anywhere too but lets a human co-author pass; offending() finds it only in the footer (the last paragraph,
+and earlier ones while every later one holds only `Key: value` or refused lines; never a commit's title), outside code
+and quotes, and lets a human co-author pass. Stdlib only.
 
 A script reaches it through its resolved path, as it reaches lib/windows.py:
 `sys.path.insert(0, str(Path(__file__).resolve().parents[N] / 'lib'))`, then `import attribution`."""
@@ -21,7 +22,7 @@ LINES = (
                r'[ \t]*:?[ \t]*\[?(claude|codex|chatgpt|gpt|copilot|openai|anthropic|an? (ai|llm|agent))\b)', FLAGS),
     re.compile(SESSION_LINK, FLAGS),
 )
-# Co-authors offending() refuses: an agent's own address or product name, never a person's name or employer's domain.
+# Co-authors offending() and agent_credit_in() refuse: an agent's own address or product name, never a person's name or employer's domain.
 # The lookahead pins the address before the name is sought, so neither scan backtracks: linear on any line.
 AGENT_ADDRESS = re.compile(r'<(noreply@(anthropic|openai)\.com>|(?=[^<>]*@users\.noreply\.github\.com>)'
                            r'[^<>]*?(\b(claude|codex|chatgpt|copilot|openai|anthropic)\b|\[bot\]))', FLAGS)
@@ -59,6 +60,26 @@ def credits(line):
         name = m[1].split('<')[0].strip()
         return bool(AGENT_ADDRESS.search(m[1]) or AGENT_NAME.fullmatch(name))
     return any(p.search(line) for p in LINES[1:3]) or bool(ALONE.fullmatch(line.strip()))
+
+
+def co_authors(text):
+    """Each co-author line of text, stripped, the indented lines that continue it joined to it as git unfolds a trailer."""
+    found, folding = [], False
+    for line in text.split('\n'):
+        if CO_AUTHOR.match(line):
+            found.append(line.strip())
+            folding = True
+        elif folding and line[:1] in (' ', '\t') and line.strip():
+            found[-1] += ' ' + line.strip()
+        else:
+            folding = False
+    return found
+
+
+def agent_credit_in(text):
+    """A line of text that attribution_in would find, stripped, but of the co-author lines only one naming an agent."""
+    found = (line.strip() for line in text.split('\n') if any(p.search(line) for p in LINES[1:]))
+    return next(found, None) or next((line for line in co_authors(text) if credits(line)), None)
 
 
 def interrupting(cols, at=0):

@@ -6,13 +6,16 @@ import json
 import ntpath
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import git_env, guard_survivors, tmpdir  # noqa: E402
+from helpers import git_env, guard_survivors, pid_alive, tmpdir, wait_for  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'skills' / 'fold-commits' / 'scripts' / 'fold.py'
 spec = importlib.util.spec_from_file_location('fold_commits_fold', SCRIPT)
@@ -84,6 +87,11 @@ class FoldTest(unittest.TestCase):
 
     def plan(self, base=None):
         return self.run_script('plan', '--base', base or self.base)
+
+    def plan_by_fetch(self):
+        """plan with no push destination listed: what the fetches alone protect."""
+        with mock.patch.object(fold, 'push_sources', return_value={}):
+            return self.run_main('plan', '--base', self.base)
 
     def groups_file(self, *groups, head=None, base=None):
         spec = tmpdir(self) / 'groups.json'
@@ -161,7 +169,7 @@ class FoldTest(unittest.TestCase):
                 self.git('remote', 'add', '--', name, str(fork))
                 if refspecs:
                     self.fetches(*refspecs, remote=name)
-                code, out = self.plan()
+                code, out = self.plan_by_fetch()
                 self.git('remote', 'remove', '--', name)
                 self.git('update-ref', '-d', 'refs/heads/upstream')
                 self.assertEqual(code, 0, out)
@@ -189,7 +197,7 @@ class FoldTest(unittest.TestCase):
                     for argv in setup:
                         self.git(*argv)
                     self.fetches(*refspecs)
-                    code, out = self.plan()
+                    code, out = self.plan_by_fetch()
                     self.git('update-ref', '-d', f'refs/upstream/{name}')
                     self.assertEqual((code, out.get('onto'), [c['sha'] for c in out.get('commits', ())]),
                                      (0, pushed, [later]), out)
@@ -212,7 +220,7 @@ class FoldTest(unittest.TestCase):
                 for ref in self.git('for-each-ref', '--format=%(refname)', 'refs/remotes', 'refs/upstream',
                                     'refs/heads/upstream', 'refs/heads/main', 'refs/heads/review').split():
                     self.git('update-ref', '-d', ref)
-                code, out = self.plan()
+                code, out = self.plan_by_fetch()
                 self.assertEqual((code, out['onto'], [c['sha'] for c in out['commits']]), (0, pushed, [later]))
         # git matches a negative against the remote ref a short source resolves to
         for source in ('refs/heads/review', 'review'):
@@ -221,7 +229,7 @@ class FoldTest(unittest.TestCase):
                 for ref in self.git('for-each-ref', '--format=%(refname)', 'refs/heads/main',
                                     'refs/heads/review').split():
                     self.git('update-ref', '-d', ref)
-                code, out = self.plan()
+                code, out = self.plan_by_fetch()
                 self.assertEqual((code, out['onto'], [c['sha'] for c in out['commits']]),
                                  (0, self.base, [pushed, later]))
 
@@ -288,7 +296,7 @@ class FoldTest(unittest.TestCase):
                     for key, value in (('remote.origin.tagOpt', '--tags'), ('remote.other.prune', 'true'),
                                        ('remote.other.pruneTags', 'true')):
                         self.git('config', key, value)
-                code, out = self.plan()
+                code, out = self.plan_by_fetch()
                 if case == 'a symbolic destination in one fetch' and batches and code:
                     self.refused((code, out), 'cannot fetch origin, so what it holds is unknown')
                     continue
@@ -317,6 +325,135 @@ class FoldTest(unittest.TestCase):
                     contextlib.chdir(self.repo), mock.patch.object(fold, 'tried', tried), \
                     self.assertRaisesRegex(fold.Refused, said):
                 fold.survey(self.base)
+
+    def bare(self, name):
+        path = tmpdir(self) / name
+        subprocess.run(['git', 'init', '-q', '--bare', str(path)], check=True, env=ENV)
+        return path
+
+    def published(self, commits):
+        """plan lists none of commits, and apply, run without a plan before it, refuses them."""
+        groups = self.groups_file(commits)
+        for argv in (('apply', '--groups', groups), ('plan', '--base', self.base)):
+            code, out = self.run_script(*argv)
+            if argv[0] == 'plan':
+                self.assertEqual((code, out['outcome'], out.get('commits')), (0, 'nothing', []), out)
+            else:
+                self.refused((code, out), 'unplanned or repeated')
+            self.assertEqual(self.head(), commits[-1])
+
+    def test_a_push_destination_no_fetch_reads_protects_what_it_holds(self):
+        commits = self.series()
+        fork = self.bare('fork.git')
+        self.git('config', 'fetch.prune', 'true')
+        url, up = fork.as_posix(), self.remote.as_posix()
+        cases = {'a pushurl': [('remote.origin.pushurl', url)],
+                 'a second url': [('remote.origin.url', url)],
+                 'a pushInsteadOf': [(f'url.{url}.pushInsteadOf', up)],
+                 'a pushRemote URL': [('branch.task.pushRemote', url)],
+                 'a pushDefault URL': [('remote.pushDefault', url)],
+                 "the branch's remote a URL": [('branch.task.remote', url), ('branch.task.merge', 'refs/heads/task')],
+                 'a pushRemote URL pushInsteadOf rewrites': [
+                     ('branch.task.pushRemote', 'fork:x.git'), (f'url.{url[:-len("fork.git")]}.pushInsteadOf', 'fork:'),
+                     (f'url.{url}.pushInsteadOf', 'fork:x.git')],
+                 'a pushRemote naming such a remote': [
+                     ('remote.fork.url', up), ('remote.fork.fetch', '+refs/heads/*:refs/remotes/fork/*'),
+                     ('remote.fork.pushurl', url), ('branch.task.pushRemote', 'fork')]}
+        config = (self.repo / '.git' / 'config').read_bytes()
+        for case, settings in cases.items():
+            with self.subTest(case):
+                for key, value in settings:
+                    self.git('config', '--add', key, value)
+                to = next((v for k, v in settings if k.endswith(('pushRemote', 'pushDefault'))), 'origin')
+                self.git('push', '-q', url if case.startswith("the branch's") else to, 'task:refs/heads/task')
+                subprocess.run(['git', '--git-dir', str(fork), 'rev-parse', '--verify', '-q', 'refs/heads/task'],
+                               check=True, env=ENV, capture_output=True)
+                self.published(commits)
+            (self.repo / '.git' / 'config').write_bytes(config)
+            for path, ref in ((fork, 'refs/heads/task'), (self.remote, 'refs/heads/task')):
+                subprocess.run(['git', '--git-dir', str(path), 'update-ref', '-d', ref], env=ENV, capture_output=True)
+            self.git('fetch', '-q', 'origin')
+
+    def test_a_push_destination_tip_missing_here_protects_what_it_is_built_on(self):
+        commits = self.series()
+        fork, other = self.bare('fork.git'), tmpdir(self) / 'other'
+        self.git('config', 'fetch.prune', 'true')
+        self.git('remote', 'set-url', '--push', 'origin', str(fork))
+        self.git('push', '-q', 'origin', 'task')
+        subprocess.run(['git', 'clone', '-q', '-b', 'task', str(fork), str(other)], check=True, env=ENV,
+                       capture_output=True)
+        for argv in (['commit', '-q', '--allow-empty', '-m', 'theirs'], ['push', '-q', 'origin', 'task']):
+            subprocess.run(['git', *argv], cwd=other, check=True, env=ENV)
+        refs = self.git('for-each-ref')
+        self.published(commits)
+        self.assertEqual(self.git('for-each-ref').splitlines(),
+                         [r for r in refs.splitlines() if 'origin/task' not in r], 'fetched into no ref')
+
+    def test_a_push_destination_that_cannot_be_read_refuses(self):
+        commits = self.series()
+        groups = self.groups_file(commits)
+        gone = (self.repo / 'no-such-repo').as_posix()
+        elsewhere = self.bare('elsewhere.git').as_posix()
+        for key, value, more, said in (
+                ('remote.origin.pushurl', gone, (), 'cannot list where a push to origin goes'),
+                ('branch.task.pushRemote', gone, (), 'cannot list where what branch.task.pushRemote names goes'),
+                ('remote.pushDefault', gone, (), 'cannot list where what remote.pushDefault names goes'),
+                # written to mid:x, which reading would turn into elsewhere
+                ('remote.origin.pushurl', 'far:x',
+                 (('url.mid:.insteadOf', 'far:'), (f'url.{elsewhere}.insteadOf', 'mid:x')),
+                 'a push to origin goes to a URL that insteadOf rewrites')):
+            with self.subTest(key, value=value):
+                for each in ((key, value), *more):
+                    self.git('config', *each)
+                for argv in (('plan', '--base', self.base), ('apply', '--groups', groups)):
+                    self.refused(self.run_script(*argv), said)
+                for each in ((key, value), *more):
+                    self.git('config', '--unset', each[0])
+
+    def test_a_remote_whose_refspec_leaves_the_pushed_branch_out_protects_it(self):
+        commits = self.series()
+        fork = self.bare('fork.git')
+        groups = self.groups_file(commits)
+        main = '+refs/heads/main:refs/remotes/{0}/main'
+        cases = {'pushed through another remote': [
+                     ('remote.origin.pushurl', str(fork)), ('remote.fork.url', str(fork)),
+                     ('remote.fork.fetch', main.format('fork')), ('fetch.prune', 'true')],
+                 'a single-branch clone': [], 'a single-branch clone that prunes': [('fetch.prune', 'true')]}
+        config = (self.repo / '.git' / 'config').read_bytes()
+        for case, settings in cases.items():
+            with self.subTest(case):
+                for key, value in settings:
+                    self.git('config', key, value)
+                if case.startswith('a single'):
+                    self.fetches(main.format('origin'))
+                self.git('push', '-q', 'origin', f'{self.base}:refs/heads/main', 'task')
+                if case == 'a single-branch clone':
+                    # what its own push may have recorded is gone, as in a clone made after the push
+                    self.git('update-ref', '-d', 'refs/remotes/origin/task')
+                code, out = self.plan()
+                self.assertEqual((code, out['outcome']), (0, 'nothing'), out)
+                self.refused(self.run_script('apply', '--groups', groups), 'unplanned or repeated')
+                self.assertEqual(self.head(), commits[-1])
+            self.git('push', '-q', 'origin', ':task')
+            (self.repo / '.git' / 'config').write_bytes(config)
+
+    def test_a_remote_is_listed_by_name_and_this_repository_not_at_all(self):
+        commits = self.series()
+        up = self.remote.as_posix()
+        # a fetch and a push of up:x reach the remote; the URL that gives, read bare, would be rewritten once more
+        for key, value in ((f'url.{up}.insteadOf', 'up:x'), ('url.nowhere:.insteadOf', up),
+                           ('remote.origin.url', 'up:x'), ('remote.pushDefault', 'origin'),
+                           ('branch.task.remote', '.')):
+            self.git('config', key, value)
+        real, read = fold.listed, []
+
+        def listed(source, what):
+            read.append(source)
+            return real(source, what)
+        with mock.patch.dict(os.environ, ENV, clear=True), contextlib.chdir(self.repo), \
+                mock.patch.object(fold, 'listed', listed):
+            self.assertEqual([c['sha'] for c in fold.survey(self.base)['commits']], commits)
+        self.assertEqual(read, ['origin'])
 
     def test_a_tag_protects_what_it_holds(self):
         tagged = self.commit('released', b='b\n')
@@ -906,6 +1043,26 @@ class FoldTest(unittest.TestCase):
                 spec.write_text(text)
                 self.refused(self.run_script('apply', '--groups', str(spec)), '--groups')
 
+    def test_a_persons_co_author_line_is_kept_and_never_dropped(self):
+        jane, joe = 'Co-authored-by: Jane Doe <jane@x.org>', 'Co-authored-by: Joe Roe <joe@x.org>'
+        first = self.commit(f'one\n\n{jane}', b='1\n')
+        second = self.commit('fix one\n\nCo-Authored-By: Joe Roe\n <joe@x.org>\n'
+                             'Co-authored-by: Claude <noreply@anthropic.com>', b='1\n2\n')
+        old = self.head()
+        for groups, dropped in (([[first, second]], 'Joe Roe <joe@x.org>'),
+                                ([{'commits': [first, second], 'message': f'one\n\n{joe}\n'}], jane),
+                                ([{'commits': [first], 'message': 'one, reworded'}, [second]], jane)):
+            with self.subTest(dropped=dropped, groups=groups):
+                self.refused(self.apply(*groups), 'group 1: its message drops a person its commits credit: ', dropped)
+        self.refused(self.apply([first], [second]), 'group 2: its message credits an agent or links a session')
+        code, out = self.apply({'commits': [first, second], 'message': f'one\n\n{jane}\n{joe}\n'})
+        self.assertEqual((code, out['outcome']), (0, 'folded'), out)
+        self.assertEqual(self.message_bytes('HEAD').decode(), f'one\n\n{jane}\n{joe}\n')
+        self.git('reset', '-q', '--hard', old)
+        self.hook('grep -v Joe "$1" > "$1.new"; mv "$1.new" "$1"', name='commit-msg')
+        self.refused(self.apply({'commits': [first, second], 'message': f'one\n\n{jane}\n{joe}\n'}),
+                     'group 1, as its hooks left it: its message drops a person its commits credit: ', 'Joe Roe')
+
     def test_a_reused_autosquash_subject_needs_a_message(self):
         commits = [self.commit('fixup! later', b='1\n'), self.commit('later', c='1\n')]
         self.refused(self.apply(commits), 'group 1: "fixup! later" is an autosquash subject')
@@ -1041,15 +1198,17 @@ class FoldTest(unittest.TestCase):
             self.assertEqual(self.git('rev-parse', 'refs/fold/task').strip(), old)
 
     def test_the_ref_transaction_reaches_git_as_bytes(self):
-        # A str would go through a text-mode stdin, which on Windows writes each \n as \r\n.
+        # A text-mode file would write each \n as \r\n on Windows.
         commits = self.series()
         old = self.head()
-        real, sent = subprocess.run, []
+        real, sent = subprocess.Popen, []
 
-        def run(argv, **kw):
-            sent.append(kw.get('input'))
+        def popen(argv, **kw):
+            if kw.get('stdin'):
+                sent.append(kw['stdin'].read())
+                kw['stdin'].seek(0)
             return real(argv, **kw)
-        with mock.patch.object(fold.subprocess, 'run', run):
+        with mock.patch.object(fold.subprocess, 'Popen', popen):
             out = self.run_fold(commits)
         self.assertIn(f"update refs/heads/task {out['new']} {old}\nupdate refs/fold/task {old}\n".encode(), sent)
 
@@ -1089,6 +1248,213 @@ class FoldTest(unittest.TestCase):
         self.assertEqual((out['outcome'], out['left']), ('folded', []), out)
         self.assertEqual(len(self.git('worktree', 'list').splitlines()), 1)
 
+    def recover(self, head, **kw):
+        return self.run_script('recover', '--head', head, **kw)
+
+    def killed_apply(self, before, *groups):
+        """An apply that ends as SIGKILL would end it, just before the git command whose arguments hold before runs; the
+        temporary directory it made."""
+        code = ('import os, sys; sys.path.insert(0, sys.argv[1]); import fold; real = fold.tried\n'
+                'def tried(*argv, **kw):\n'
+                '    if sys.argv[2] in argv and (argv[0] != "rev-parse" or "refs/heads/task" in argv): os._exit(9)\n'
+                '    return real(*argv, **kw)\n'
+                'fold.tried = tried; fold.main(["apply", "--groups", sys.argv[3]])')
+        folder = tmpdir(self)
+        env = {**ENV, 'TMPDIR': str(folder), 'TEMP': str(folder), 'TMP': str(folder)}
+        done = subprocess.run([sys.executable, '-c', code, str(SCRIPT.parent), before, self.groups_file(*groups)],
+                              cwd=self.repo, env=env, capture_output=True, encoding='utf-8')
+        self.assertEqual((done.returncode, done.stdout), (9, ''), done.stderr)
+        tmp, = folder.glob('fold-*')
+        return tmp
+
+    def test_recover_tells_what_a_killed_apply_did_and_removes_its_worktree(self):
+        commits = self.series()
+        old = self.head()
+        for before, folded in (('commit', False), ('update-ref', False), ('rev-parse', True)):
+            with self.subTest(f'killed before {before}'):
+                self.git('reset', '-q', '--hard', old)
+                self.git('update-ref', '-d', 'refs/fold/task')
+                tmp = self.killed_apply(before, commits)
+                self.assertIn('locked fold-commits', self.git('worktree', 'list', '--porcelain'))
+                self.assertEqual(self.head() != old, folded)
+                code, out = self.recover(old, hook_moves=True)
+                self.assertEqual(out['left'], [], out)
+                self.assertFalse(tmp.exists())
+                self.assertEqual(len(self.git('worktree', 'list').splitlines()), 1)
+                if folded:
+                    self.assertEqual((code, out['outcome'], out['old'], out['new'], out['backup']),
+                                     (0, 'folded', old, self.head(), 'refs/fold/task'), out)
+                else:
+                    self.refused((code, out), 'the apply was cut short', f'refs/heads/task holds {old}, the old tip')
+                self.assertEqual(self.recover(old)[1], out, 'told again')
+
+    def test_recover_repeats_what_apply_printed(self):
+        commits = self.series()
+        old = self.head()
+        self.refused(self.recover(old), f'no apply of groups planned on {old} got as far', 'the old tip')
+        self.hook('echo no >&2; exit 1')
+        error = self.apply(commits)[1]['error']
+        self.refused(self.recover(old), error, f'refs/heads/task holds {old}, the old tip')
+        self.hook('exit 0')
+        out = self.apply(commits)
+        self.assertEqual(self.recover(old), out)
+        self.refused(self.recover(self.base), f'no apply of groups planned on {self.base}')
+        later = self.commit('later', later='x\n')
+        self.refused(self.recover(old), f"cut short into {out[1]['new']}", f'holds {later}, not the old tip {old}')
+
+    def test_recover_leaves_a_worktree_the_fold_did_not_make(self):
+        commits = self.series()
+        old = self.head()
+        tmp = self.killed_apply('commit', commits)
+        self.git('worktree', 'remove', '-f', '-f', str(tmp / 'fold'))
+        for lock in ((), ('--lock', '--reason', 'mine')):
+            with self.subTest(lock):
+                self.git('worktree', 'add', '-q', '--detach', *lock, str(tmp / 'fold'))
+                self.assertEqual(self.recover(old)[1]['left'], [])
+                self.assertTrue((tmp / 'fold' / 'msc').exists())
+                self.assertEqual(len(self.git('worktree', 'list').splitlines()), 2)
+                self.git('worktree', 'remove', '-f', '-f', str(tmp / 'fold'))
+
+    def test_the_next_apply_removes_what_a_killed_one_left(self):
+        commits = self.series()
+        tmp = self.killed_apply('commit', commits)
+        code, out = self.apply(commits)
+        self.assertEqual((code, out['outcome'], tmp.exists()), (0, 'folded', False), out)
+        self.assertEqual(len(self.git('worktree', 'list').splitlines()), 1)
+
+    def test_a_running_apply_is_left_alone(self):
+        commits = self.series()
+        old = self.head()
+        with mock.patch.dict(os.environ, ENV, clear=True), contextlib.chdir(self.repo):
+            record = fold.recorded('task')[1]
+            with fold.alone(record, 'task'):
+                self.refused(self.recover(old), 'an apply on task is still running')
+                self.refused(self.apply(commits), 'an apply on task is still running')
+        self.assertEqual(self.apply(commits)[0], 0)
+
+    def test_only_an_error_of_taking_the_lock_is_the_locks(self):
+        record = tmpdir(self) / 'deep' / 'run.json'
+        for error in (OSError(5, 'the block failed'), fold.Busy('the block waited')):
+            with self.subTest(error=error), self.assertRaises(type(error)) as raised, fold.alone(record, 'task'):
+                raise error
+            self.assertIs(raised.exception, error)
+        record.with_suffix('.lock').unlink()
+        record.with_suffix('.lock').mkdir()
+        with self.assertRaisesRegex(fold.Refused, 'cannot lock .*run.lock'), fold.alone(record, 'task'):
+            self.fail('entered')
+
+    def test_a_record_that_does_not_read_refuses(self):
+        commits = self.series()
+        old = self.head()
+        self.apply({'commits': commits, 'message': 'all'})
+        record, = (self.repo / '.git' / 'fold-commits').glob('*.json')
+        record.write_text('{')
+        self.git('reset', '-q', '--hard', old)
+        for result in (self.recover(old), self.apply(commits)):
+            self.refused(result, 'cannot read what the last apply recorded', record.name)
+
+    @unittest.skipIf(os.name == 'nt', 'Windows delivers no such signal to another process')
+    def test_a_signal_while_a_hook_runs_refuses_and_cleans_up(self):
+        commits = self.series()
+        old = self.head()
+        folder, pid = tmpdir(self), tmpdir(self) / 'pid'
+        # sleep ignores SIGTERM and holds no pipe of git's: only the kill of the group ends it
+        told = f'echo $$ > "{pid}.new"; mv "{pid}.new" "{pid}"; exec sleep 60'
+        self.hook(f'''(trap "" TERM HUP INT; exec sh -c '{told}') > /dev/null 2>&1 < /dev/null''')
+        groups = self.groups_file(commits)
+
+        def undo():     # a worker may start us with one ignored
+            for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(s, signal.SIG_DFL)
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(number.name):
+                pid.unlink(missing_ok=True)
+                before = self.state()
+                proc = subprocess.Popen([sys.executable, str(SCRIPT), 'apply', '--groups', groups], cwd=self.repo,
+                                        env={**ENV, 'TMPDIR': str(folder)}, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, encoding='utf-8', preexec_fn=undo)
+                try:
+                    wait_for(self, pid.exists, seconds=60)
+                    hook = int(pid.read_text())
+                    proc.send_signal(number)
+                    stdout, stderr = proc.communicate(timeout=60)
+                finally:
+                    proc.kill()
+                    proc.communicate()
+                self.refused((proc.returncode, json.loads(stdout)), f'stopped by {number.name} before the branch')
+                self.assertEqual((self.state(), list(folder.iterdir()), stderr), (before, [], ''))
+                wait_for(self, lambda: not pid_alive(hook), seconds=60)
+                self.refused(self.recover(old), f'stopped by {number.name}', 'the old tip')
+
+    def test_a_signal_once_the_branch_moves_or_the_cleanup_runs_is_held(self):
+        commits = self.series()
+        old = self.head()
+        real = fold.tried
+
+        def run(at):
+            def tried(*argv, **kw):
+                if at in argv:
+                    for number in fold.SIGNALS:
+                        signal.raise_signal(number)
+                    done = real(*argv, **kw)
+                    signal.raise_signal(signal.SIGTERM)
+                    return done
+                return real(*argv, **kw)
+            before = [signal.getsignal(s) for s in fold.SIGNALS]
+            path = self.groups_file(commits)
+            with mock.patch.object(fold, 'tried', tried):
+                out = self.run_main('apply', '--groups', path)
+            self.assertEqual([signal.getsignal(s) for s in fold.SIGNALS], before, 'handlers put back')
+            self.assertEqual(len(self.git('worktree', 'list').splitlines()), 1)
+            return out
+        for at in ('update-ref', 'remove'):
+            with self.subTest(at):
+                self.git('reset', '-q', '--hard', old)
+                code, out = run(at)
+                self.assertEqual((code, out['outcome'], out.get('new')), (0, 'folded', self.head()), out)
+        with self.subTest('the cleanup of a refusal'):
+            self.git('reset', '-q', '--hard', old)
+            self.hook('exit 1')
+            self.refused(run('remove'), 'group 1 was not committed')
+        with self.subTest('before the branch moves'):
+            self.hook('exit 0')
+            self.refused(run('add'), 'before the branch was moved')
+            self.assertEqual(self.head(), old)
+
+    def test_the_cleanup_gives_up_at_its_budget(self):
+        commits = self.series()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        tmp, real = tmpdir(self) / 'fold-x', shutil.rmtree
+        tmp.mkdir()
+
+        def slow(path, *a, **kw):
+            if path == str(tmp):
+                release.wait(60)
+            return real(path, *a, **kw)
+        with mock.patch.object(fold, 'CLEANUP', 1), mock.patch.object(shutil, 'rmtree', slow), \
+                mock.patch.object(fold.tempfile, 'mkdtemp', return_value=str(tmp)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            out = self.run_fold(commits, remove_fails=True)
+        self.assertEqual((out['outcome'], out['left'][0]), ('folded', str(tmp)))
+
+    def test_a_record_that_cannot_be_written_moves_nothing(self):
+        commits = self.series()
+        old = self.head()
+        path = self.groups_file(commits)
+        for fails_at in (1, 2):
+            calls = []
+
+            def replace(src, dst):
+                calls.append(dst)
+                if len(calls) >= fails_at:
+                    raise OSError(28, 'No space left on device')
+                os.replace(src, dst)
+            with self.subTest(fails_at), mock.patch.object(fold.windows, 'replace', replace), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.refused(self.run_main('apply', '--groups', path), 'cannot write')
+                self.assertEqual((self.head(), self.state()['worktrees']), (old, 1))
+
     def run_main(self, *argv):
         """fold.main's exit code and JSON line, run in this process for a test that patches it."""
         stdout = io.StringIO()
@@ -1103,7 +1469,7 @@ class FoldTest(unittest.TestCase):
         tmp = tmpdir(self)
         stderr = io.StringIO()
         with mock.patch.object(fold.tempfile, 'mkdtemp', return_value=str(tmp)), \
-                mock.patch.object(fold.shutil, 'rmtree'), contextlib.redirect_stderr(stderr):
+                mock.patch.object(shutil, 'rmtree'), contextlib.redirect_stderr(stderr):
             result = self.run_main('apply', '--groups', path)
         self.refused(result, 'group 1 was not committed')
         self.assertEqual(result[1].get('left'), [str(tmp)])

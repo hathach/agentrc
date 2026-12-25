@@ -1,4 +1,5 @@
-"""Tests for lib/attribution.py: one vocabulary, refused anywhere by attribution_in and in the footer by offending."""
+"""Tests for lib/attribution.py: one vocabulary, refused anywhere by attribution_in and agent_credit_in, and in the
+footer by offending."""
 import subprocess
 import sys
 import unittest
@@ -7,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from helpers import guard_survivors  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
-from attribution import RULE, attribution_in, offending, refusal  # noqa: E402
+from attribution import RULE, agent_credit_in, attribution_in, co_authors, offending, refusal  # noqa: E402
 
 URL = 'https://claude.ai/code/session_016hAWvdfNkaseMQCmi2VRMS'
 GENERATED = '\U0001f916 Generated with [Claude Code](https://claude.com/claude-code)'
@@ -39,6 +40,22 @@ class Vocabulary(unittest.TestCase):
         for line in HUMANS:
             self.assertEqual(offending(f'Fix x\n\nWhy.\n\n{line}\n', commit=True), [], line)
             self.assertEqual(attribution_in(f'Fix x\n\n{line}\n'), line, 'the strict check counts any co-author')
+
+    def test_agent_credit_in_reaches_anywhere_and_lets_a_person_pass(self):
+        for line in REFUSED:
+            self.assertEqual(agent_credit_in(f'Fix x\n\nprose\n{line}\nmore prose\n'), line)
+        for line in HUMANS:
+            self.assertIsNone(agent_credit_in(f'Fix x\n\n{line}\n'), line)
+        for line in (f'see {URL} for more', f'Co-authored-by: Jane Roe <{URL}>'):
+            self.assertEqual(agent_credit_in(f'Fix x\n\n{line}\n'), line, 'a session link is refused within a line')
+        for folded in ('Co-authored-by:\n Claude <noreply@anthropic.com>',
+                       'Co-authored-by: Claude\n\t<noreply@anthropic.com>'):
+            self.assertEqual(agent_credit_in(f'Fix x\n\n{folded}\n'),
+                             'Co-authored-by: Claude <noreply@anthropic.com>')
+
+    def test_co_authors_unfolds_each_line(self):
+        text = f'Fix x\n\n{HUMANS[0]}\r\nco-authored-by: Jane\n  <jane@x.org>\n\n indented\n{REFUSED[16]}\n'
+        self.assertEqual(co_authors(text), [HUMANS[0], 'co-authored-by: Jane <jane@x.org>', REFUSED[16]])
 
     def test_refusal_names_the_line_and_the_rule(self):
         self.assertEqual(refusal('the body', f'Summary.\n\n{URL}\n'), f'the body carries {URL!r}: {RULE}')
