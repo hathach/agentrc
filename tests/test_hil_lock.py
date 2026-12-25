@@ -2135,7 +2135,8 @@ class CleanupLog(LockDir):
     def test_an_unrecheckable_marker_stays_open_naming_its_command_and_survivors(self):
         """A run without a receipt (hil_reserve's survivor, the farm check's lost supervisor, recheck_dir's
         diagnostic) is named by what it recorded, never as `receipt None (supervisor pid None)` (agentrc#475)."""
-        markers = [{'unrecheckable': ['sudo', '-n', 'recover', 'reset', '3-1.1'], 'survivors': [4242, 4243]},
+        markers = [{'unrecheckable': ['sudo', '-n', 'recover', 'reset', '3-1.1'],
+                    'survivors': [4242, {'pid': 4243, 'start': '7'}]},
                    {'unrecheckable': ['JLinkExe'], 'at': 1.0},
                    {'token': 'tok', 'unrecheckable': 'no .json file', 'files': []},
                    {'unrecheckable': {'odd': 1}}]
@@ -2695,6 +2696,9 @@ class OperatorResolution(LockDir):
         for start in ('1', hil_lock.proc_start(os.getpid())):     # a recycled pid, then one without the flock
             Path(self.dir, BOARD + '.lock').write_text(json.dumps({**stale, 'start': start}))
             self.assertEqual(self.log_failure()[0], 1)
+        with mock.patch.object(hil_lock, '_holds_flock', side_effect=PermissionError(errno.EACCES, 'no')):
+            self.assertEqual(self.log_failure(), (1, f'ERROR: {BOARD}: no live `hil_lock.py hold` holds it: cannot '
+                                                     f'prove it holds the flock: [Errno 13] no\n'))
         self.assertEqual(self.open_ids(), [])
 
 

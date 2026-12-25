@@ -546,6 +546,7 @@ def _announce(cmd, r: subprocess.CompletedProcess, timeout, timed_out: bool, qui
 # --- run_tracked: completion proven by an operation-owned supervisor -------------------------
 PR_SET_CHILD_SUBREAPER = 36
 WAIT_ALL = 0x40000000       # __WALL (uapi linux/wait.h): a clone child is a child too
+REAP_POLL = 0.1             # reap_until's longest wait between looks
 SURVEY_BOUND = 1.0          # the supervisor's best-effort survivor listing, names only
 PROC_SCAN_BOUND = 5.0       # another uid's supervisors listed from /proc: past it, nothing is proven
 # On top of timeout + reap_grace + settle: the supervisor's interpreter start, survey and report.
@@ -663,8 +664,8 @@ def reap_until(deadline: float) -> bool:
     """Reap every child that exits until none is left (True) or `deadline` passes (False). In a
     subreaper every orphan of its subtree reparents to it, and a thread group leader with live
     threads is never reaped (kernel/exit.c, delay_group_leader), so ECHILD proves the subtree
-    ended. SIGCHLD is blocked meanwhile: a blocked signal is never discarded as ignored, so it
-    wakes the wait for the next exit."""
+    ended. SIGCHLD is blocked in this thread meanwhile, so an exit wakes the wait at once, unless
+    another thread that leaves it unblocked takes it first: hence a look every REAP_POLL s too."""
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})
     try:
         while True:
@@ -676,7 +677,7 @@ def reap_until(deadline: float) -> bool:
                 continue
             if (left := deadline - time.monotonic()) <= 0:
                 return False
-            signal.sigtimedwait({signal.SIGCHLD}, left)
+            signal.sigtimedwait({signal.SIGCHLD}, min(left, REAP_POLL))
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 

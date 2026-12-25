@@ -33,7 +33,11 @@ holds), udev's record of it (`ID_SERIAL_SHORT`, written when the device was adde
 without touching it). A node is covered when its class is readable and its identity matches
 a roster identity, or when it is a hub (bDeviceClass 09) whose children are all covered. An
 empty hub, an unreadable class, a node without an identity, an unmatched identity, a tree
-that differs between the walks, or a walk over budget refuses, naming each.
+that differs between the walks, or a walk over budget refuses, naming each. Exit 0 says covered,
+not that `run` takes the busport: for the root and hub scopes the last line says whether
+root-cycle or hub-cycle does. Both bind the command to the target's serial, so a hub without one,
+as a root port's often is, is covered but no target (hub-cycle takes no hub at all): pass the
+probe's own busport, which that line lists.
 
 run: the work is a keeper's, a child in its own session (exec'd afresh without hil_lock.ENV_DROP
 when it started with one, so neither hc nor a runner's job-end cleanup ends it) and a child
@@ -49,7 +53,10 @@ it ends; checks again, refusing a name created meanwhile by an older one; arms t
 `sudo -n <usb-kernel-recover>/scripts/usb_recover.sh <verb> <busport> <serial>` (the rig's
 /usr/local/sbin/usb_recover when installed) with
 the target's sysfs serial, or its udev one when sysfs did not answer (the script then warns
-and proceeds, as its own guard says). Then it reaps for one budget until no child is left
+and proceeds, as its own guard says). A root-cycle is a forced re-enumeration, not a power cycle:
+the script waits 5 s between its power-off and power-on, but the kernel re-powers the port once it
+handles the disconnect (hub_port_connect, Linux v6.12 drivers/usb/core/hub.c), about 2.4 s at most
+in the run measured (agentrc#703). Then it reaps for one budget until no child is left
 (ECHILD: every orphan of the command reparents to it, so that proves the subtree ended) and
 validates: the command exited 0 and the subtree is
 back: every pre-operation node with its sysfs serial readable and matching its identity (a
@@ -68,10 +75,10 @@ released.
 A descendant still alive after the first budget (a survivor, named from /proc; agentrc#586), or
 a fence that cannot be cleared, keeps the host instead, whatever else happened, after one
 restoration look at most: the blocker is logged on every board, a survivor as an
-`unrecheckable` receipt, so it stays open until an operator acknowledges it (`hil_lock.py
-resolve`); every record is rewritten once as a cleanup holder, so every taker refuses at once
-(hil_lock.RecoveryBlocked); the fence's phase becomes `survivors`, naming them; the BLOCKER line
-names its token; and the keeper reports exit 1 and keeps every flock, admission and the fence.
+`unrecheckable` receipt with its pid and start time, so it stays open until an operator acknowledges
+it (`hil_lock.py resolve`); every record is rewritten once as a cleanup holder, so every taker
+refuses at once (hil_lock.RecoveryBlocked); the fence's phase becomes `survivors`, naming them; the
+BLOCKER line names its token; and the keeper reports exit 1 and keeps every flock, admission and the fence.
 The fence alone records the phase: once the keeper reaped every descendant it marks it `ended`
 (retried with backoff while everything stays held), which a process ending does not prove
 restored. Only `hil_lock.py release --token <token>` then releases, after checking the fence,
@@ -504,6 +511,27 @@ def describe(rosters, nodes):
     return '\n'.join(lines)
 
 
+def target_refusal(verb, busport, n):
+    """Why `run` refuses the covered node `n` at `busport` as the target of root-cycle or hub-cycle, or ''."""
+    if n['identity'] is None:
+        return f'{busport} has no serial, in sysfs or recorded by udev, to bind the command to'
+    if verb == 'hub-cycle' and n['cls'] == HUB_CLASS:
+        return f'{busport} is a hub: hub-cycle cycles a leaf only'
+    return ''
+
+
+def describe_target(verb, busport, rosters, nodes):
+    """Whether `run <verb>` takes the checked busport, else the probes' busports under it to pass instead."""
+    n = nodes[busport]
+    if why := target_refusal(verb, busport, n):
+        probes = sorted({name for ids in rosters['probes'].values() for p in ids
+                         for name in probe_nodes(p, nodes, busport, rosters) if name.startswith(busport + '.')})
+        why += "; pass the probe's own busport" + (f' ({", ".join(probes)})' if probes else '')
+    elif verb == 'hub-cycle' and n['serial'] is None:       # usb_recover.sh refuses it, before any write
+        why = 'its serial does not answer in sysfs'
+    return f'run {verb} {busport}: ' + (f'refused, {why}' if why else 'a valid target')
+
+
 def describe_probes(probes, nodes, busport, rosters):
     return '\n'.join(f'  declared {lock}: probe {p} at {", ".join(probe_nodes(p, nodes, busport, rosters)) or "none"}'
                      for lock, p in sorted(probes.items()))
@@ -525,8 +553,8 @@ def describe_controller(addr, state, rosters, nodes):
 
 # --- processes -----------------------------------------------------------------------------
 def survivors(pgid):
-    """Live descendants after the command was reaped: our remaining children (orphans
-    reparent to a subreaper) plus anything still in the command's process group."""
+    """Live descendants after the command was reaped, as [{pid, start}] by pid: our remaining children
+    (orphans reparent to a subreaper) plus anything still in the command's process group."""
     me, group = str(os.getpid()), str(pgid)
     found = []
     for p in os.listdir(uo.PROC_ROOT):
@@ -534,7 +562,7 @@ def survivors(pgid):
         if st and st[1] not in ('Z', 'X') and (st[3] == me or st[4] == group):
             found.append({'pid': int(p), 'start': st[2]})
     # confirmed once more: a blocker must not rest on a process that was already leaving
-    return sorted(h['pid'] for h in found if uo.proc_holds(h))
+    return sorted((h for h in found if uo.proc_holds(h)), key=lambda h: h['pid'])
 
 
 def require_helper_verb(verb):
@@ -731,9 +759,10 @@ class Reservation:
         return 1
 
     def retain(self, problems, receipts, left) -> int:
-        """A blocker that keeps the host (descendants `left` alive, or a fence not cleared): logged
-        on every board with its flock kept, every record made a cleanup holder once, so a taker
-        refuses at once (RecoveryBlocked), and the fence's phase `survivors`. Returns 1."""
+        """A blocker that keeps the host (descendants alive, `left` as survivors() confirmed them, or a
+        fence not cleared): logged on every board with its flock kept, every record made a cleanup
+        holder once, so a taker refuses at once (RecoveryBlocked), and the fence's phase `survivors`,
+        naming `left`. Returns 1."""
         self.retained, self.detail, self.receipts = True, '; '.join(problems), receipts
         for lock, fh in zip(self.locks, self.handles):
             try:
@@ -743,7 +772,7 @@ class Reservation:
                 self.unlogged[lock] = f'cleanup log not written: {e}'
         self.unmarked = self._mark(self.locks)
         try:
-            hil_lock.arm_fence(self._fence('survivors', ({'pid': p, 'start': hil_lock.proc_start(p)} for p in left)))
+            hil_lock.arm_fence(self._fence('survivors', left))
         except OSError:
             pass        # still `command`: no release before `ended` either way
         notes = [f'not logged: {b}: {e}' for b, e in sorted(self.unlogged.items())]
@@ -1105,7 +1134,7 @@ def _outcome(res, verb, argv, rc, budget, unchanged, look, failed_note=None):
             problems.append(note)
     if not ended:
         left = survivors(res.pgid)
-        problems.append(f'surviving pids {left}')
+        problems.append(f'surviving pids {[s["pid"] for s in left]}')
         # a survivor has no receipt to recheck: the marker keeps its logged failure open (resolve_restored)
         unproven.append({'unrecheckable': argv, 'survivors': left})
     refused = False
@@ -1151,10 +1180,8 @@ def cmd_run_port(args, chan):
         probes = declared_probes(rosters, args.hub_board)
         require_helper_verb(args.verb)
     nodes = check(busport, rosters, args.budget, scope, args.hub_id)
-    if not hub and nodes[busport]['identity'] is None:
-        raise Refused(f'{busport} has no serial, in sysfs or recorded by udev, to bind the command to')
-    if args.verb == 'hub-cycle' and nodes[busport]['cls'] == HUB_CLASS:
-        raise Refused(f'{busport} is a hub: hub-cycle cycles a leaf only')
+    if not hub and (why := target_refusal(args.verb, busport, nodes[busport])):
+        raise Refused(why)
     _subreaper()
     res = _reserve(rosters, args.reason, chan)
     seen = {}
@@ -1548,7 +1575,9 @@ def main(argv=None):
                 print(describe(rosters, nodes))
                 print(describe_probes(probes, nodes, args.target, rosters))
             else:
-                print(describe(rosters, check(args.target, rosters, args.budget, scope)))
+                nodes = check(args.target, rosters, args.budget, scope)
+                print(describe(rosters, nodes))
+                print(describe_target('hub-cycle' if scope == 'hub' else 'root-cycle', args.target, rosters, nodes))
             return 0
         return cmd_run(args, sys.argv[1:] if argv is None else list(argv))
     except Refused as e:
