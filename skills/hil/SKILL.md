@@ -351,8 +351,9 @@ recovery stay the contract's. Linux only.
 J-Link, ST-LINK and openocd session helpers and `openocd_esp`'s flash, reset and security read. Read it before
 calling them from code; the rules an operator needs are below.
 
-- `stlink` (STM32_Programmer_CLI) selects by `sn=` alone, which v2.23.0 got wrong on a host with an ST-LINK/V2-1 and a
-  V3 (given the V2-1's serial it drove the V3; hfp, 2026-12-10), so rig ST-LINKs flash through openocd.
+- `stlink` (STM32_Programmer_CLI) is deprecated, no board uses it: it selects by `sn=` alone, which v2.23.0 got wrong
+  on a host with an ST-LINK/V2-1 and a V3 (given the V2-1's serial it drove the V3; hfp, 2026-12-10), so ST-LINKs
+  flash through openocd. It goes once tinyusb's and tinyuf2's harnesses stop calling it (agentrc#675).
 - `openocd_esp` (`scripts/hil_openocd_esp.py`) security: a USJ flash requires `security`, the Operation
   `read_security(serial, chip=, workdir=, timeout=, retains_lock=True)` returns: its child proven ended (cleanup `done`)
   and its evidence, `{"flashEncryption": "off", "secureBoot": "off", "source": <where it was read>}`, as `.security`. A
