@@ -76,8 +76,9 @@ checks it is a result for this PR, and appends it as a review whose draft is
 `pending`: each comment anchored on a line the PR diff adds or keeps, else
 moved into the body, and the draft's digest fixed before anything is posted.
 A pending draft already on the ledger for that head is refused, --reason or not: post it, or withdraw it; a head
-already posted needs --reason, why a second review is due. A review records the output file it was saved from (`output`), and a
-discussion's in its review's `discussions` and on its answer publication, the launch next asks after.
+already posted needs --reason, why a second review is due. A review records the output file it was saved from, its path
+(`output`) and its bytes' SHA-256 (`outputDigest`), and a discussion's in its review's `discussions` and on its answer
+publication: the launch next asks after, found again from a byte copy once the file is gone.
 
 withdraw marks the pending review saved on --head, never sent (no POST stored), `withdrawn` with --reason, and the
 answer publications it carries, none sent either: a draft post.py refuses for its text (attribution) stays unsent,
@@ -88,8 +89,8 @@ next prints the run's next step after a prepare on --head (its facts file names 
 {step, argv, postMode, why}, step one of review, post, repair, babysit, fixed, publish-answers, recheck, report or
 blocked; argv the exact command when the step is one (report's is the lock release), postMode auto, auto-defer or
 pending for a step that posts. It reads the ledger, the PR's live head and state, and the files the run has so far:
---review-output (this phase's pr-review launch), --manifest (the auto-fix repair's --fixed manifest) and
---babysit-reading (launch_result.py's JSON line for pr-babysit's latest launch). A post that stopped before its
+--review-output (this phase's pr-review launch, its output file or a byte copy of it), --manifest (the auto-fix
+repair's --fixed manifest) and --babysit-reading (launch_result.py's JSON line for pr-babysit's latest launch). A post that stopped before its
 resolves (resolves_left), a recheck's too, is a post step again while the ledger holds its review pending (drafted) and
 the head is the one reviewed (stopped_post). A state the recipe does not settle is `blocked`, with why, never a guess.
 next_step() is the transition, pure, so one table test reads it whole.
@@ -240,6 +241,16 @@ def publications(led):
         yield r, r
         for a in r.get('answerPublications', []):
             yield a, r
+
+
+def owed(led):
+    """What the ledger still holds for a run or the human to settle, by reason; none when its record may go."""
+    pubs = [p for p, _ in publications(led)]
+    return [what for what, held in (
+        ('an unsettled review', any(p['status'] in UNSETTLED for p in pubs)),
+        ('an unpublished answer', any(open_disputes(r['findings']) for r in led['reviews'])),
+        ('a resolve left to send', any(p['status'] in REACHED and resolves_left(p) for p in pubs)),
+        ('an unconfirmed repair note', any(x['state'] != 'published' for r in led['reviews'] for x in r.get('repairs', [])))) if held]
 
 
 def receipted(led):
@@ -745,13 +756,14 @@ def fixable(led, snapshot, head):
 
 def add_answers(review, head, answers, auto=False, output=None):
     """Append to `review` the publication of `answers` ((finding id, answer digest) pairs) to its findings;
-    `auto` marks the one an auto-post run keeps with its send intent, `output` the discussion it came from."""
+    `auto` marks the one an auto-post run keeps with its send intent, `output` the launch_id of the discussion it came
+    from."""
     pubs = review.setdefault('answerPublications', [])
     draft = {'event': None, 'body': '', 'comments': []}
     draft['digest'] = digest({'head': head, 'answers': answers, 'n': len(pubs)})
     pubs.append({'head': head, 'answers': [list(a) for a in answers], 'status': 'pending',
                  'draft': draft, 'receipts': {}, 'reviewedAt': now(), **({'auto': True} if auto else {}),
-                 **({'output': output} if output else {})})
+                 **(output or {})})
 
 
 def open_disputes(findings, head=None):
@@ -851,7 +863,7 @@ def save(led, result, reason, output=None):
     n = sum(r['head'] == result['head'] for r in led['reviews'])
     draft['digest'] = digest({**{k: draft[k] for k in ('event', 'body', 'comments', 'resolves')}, **({'n': n} if n else {})})
     review = {**result, 'findings': findings, 'draft': draft, 'status': 'pending', 'receipts': {},
-              'reason': reason, 'reviewedAt': now(), **({'output': output} if output else {})}
+              'reason': reason, 'reviewedAt': now(), **(output or {})}
     led['reviews'].append(review)
     return {'saved': True, 'head': result['head'], 'draftDigest': draft['digest'], 'event': draft['event'],
             'inline': len(draft['comments']), 'moved': len(result['draft']['comments']) - len(draft['comments']),
@@ -919,15 +931,16 @@ def bundle_sent(rev):
                for a in rev.get('answerPublications', []))
 
 
-# pr-babysit stops another launch continues from, and stops that end it (launch_result's stalled stops and a spent budget).
+# pr-babysit stops another launch continues from, and stops that end it (launch_result's stalled stops, a spent budget, and
+# Actions runs only a maintainer's approval starts).
 CONTINUED = ('yielded', 'reviews-pending', 'github-rate-limited')
-FINAL = ('budget-exhausted', 'held-awaiting-caller', *STALLED, *ENDED)
+FINAL = ('budget-exhausted', 'held-awaiting-caller', 'ci-awaiting-approval', *STALLED, *ENDED)
 
 
 def next_step(led, facts, live, publish, cmd, review=None, manifest=None, reading=None, fixable_now=None, token=None):
     """The run's next step after a prepare whose facts are `facts` (None: none on the ledger), from the ledger, the
-    PR's `live` {head, state} and the run's files so far: `review` {result} of this phase's launch, `manifest`
-    {path, reviewedHead, findings}, `reading` (launch_result.py's), fixable_now(head) (show --fixable on a fresh
+    PR's `live` {head, state} and the run's files so far: `review` {result, launch_id's output and outputDigest} of this
+    phase's launch, `manifest` {path, reviewedHead, findings}, `reading` (launch_result.py's), fixable_now(head) (show --fixable on a fresh
     snapshot); `cmd(script, *args)` spells a command."""
     release = cmd('prepare.py', '--release', '--token', token) if token else None
 
@@ -968,6 +981,31 @@ def next_step(led, facts, live, publish, cmd, review=None, manifest=None, readin
     return repair_step(led, head, repair, live, cmd, report, manifest, reading, token)
 
 
+def launch_id(path):
+    """What a save records of the launch whose output file is `path`. The bytes name it wherever a copy lies: they hold the
+    run's own times and tokens, so two launches differ in them even with one result."""
+    return {'output': Path(path).resolve().as_posix(), 'outputDigest': hashlib.sha256(Path(path).read_bytes()).hexdigest()}
+
+
+def saved_from(record, review):
+    """Whether a saved record is launch `review`'s: by its output's digest, by path in one saved before digests were."""
+    return record['outputDigest'] == review['outputDigest'] if 'outputDigest' in record else record.get('output') == review['output']
+
+
+def unplaced(records, review, head, save):
+    """The blocked step when launch `review`, which none of the `records` saved on `head` matches, may still be one of
+    them, or cannot be saved beside them; else None. `save` spells the save of another launch."""
+    if any(x.get('output') == review['output'] for x in records):
+        return step('blocked', f"{review['output']} no longer reads as it did when a launch on {head} was saved from it: pass that "
+                               f'output as it was saved; if this is another launch\'s, {save}')
+    if any('outputDigest' not in x for x in records):
+        return step('blocked', f'a launch on {head} saved before saves recorded their output\'s digest may be this one: if it is, '
+                               f'report it; else {save}')
+    if any(x.get('status') in DRAFTS for x in records):
+        return step('blocked', f'a draft on {head} was saved from another launch: post it, or withdraw it, first')
+    return None
+
+
 def launch_of(led, review, head, recheck_from, cmd, mode, live, report):
     """{step} when this phase's review launch still decides the step, else {pub}: the publication saved from it, None
     for a discussion with no answer."""
@@ -984,33 +1022,33 @@ def launch_of(led, review, head, recheck_from, cmd, mode, live, report):
         return {'step': report('the review launch returned nothing')}
     if r.get('status') != 'reviewed':
         return {'step': report(f"the review launch ended {r.get('status')}: {r.get('reason')}")}
-    save = cmd('ledger.py', 'save', '--output', review['path'])
+    save = cmd('ledger.py', 'save', '--output', review['output'])
     if r.get('mode') == 'discussion':
-        return discussion_of(led, head, review['path'], save, mode)
+        return discussion_of(led, head, review, save, mode)
     on_head = [x for x in led['reviews'] if x['head'] == head]
-    # prepare refused an unsettled draft on this head, so one there now is this run's save, recorded or not.
-    mine = [x for x in on_head if x.get('output') == review['path'] or x['status'] in DRAFTS]
+    # prepare refused an unsettled draft on this head, so one there now that names no launch is this run's save.
+    mine = [x for x in on_head if saved_from(x, review) or 'output' not in x and x['status'] in DRAFTS]
     if mine:
         return {'step': None, 'pub': mine[-1]}
-    if any(x['status'] == 'posted' and 'output' not in x for x in on_head):
-        return {'step': step('blocked', f'a review of {head} posted before saves recorded their launch may be this one: if it is, '
-                                        f"report it; else {' '.join(save)} --reason <the request's words>")}
+    blocked = unplaced(on_head, review, head, f"{' '.join(save)} --reason <the request's words>")
+    if blocked:
+        return {'step': blocked}
     again = any(x['status'] == 'posted' for x in on_head)
     return {'step': step('review', 'save the reviewed launch' + (", with --reason and the request's words: the head was "
                                                                   'posted before' if again else ''), None if again else save, mode)}
 
 
-def discussion_of(led, head, path, save, mode):
-    """launch_of for a discussion: saved once the last review lists its output, its publication the answers carrying
-    that output, or, saved before discussions recorded it, the unsettled one prepare left none of."""
+def discussion_of(led, head, review, save, mode):
+    """launch_of for a discussion: saved once the last review lists its launch, its publication the answers carrying
+    that launch, or, saved before discussions recorded it, the unsettled one prepare left none of."""
     rev = last(led) or {}
     pubs = [a for a in rev.get('answerPublications', []) if not a.get('auto') and a['head'] == head]
-    mine = [a for a in pubs if a.get('output') == path] or [a for a in pubs if 'output' not in a and a['status'] in DRAFTS]
-    if not mine and path not in rev.get('discussions', []):
-        if any('output' not in a for a in pubs):
-            return {'step': step('blocked', f'answers on {head} published before saves recorded their launch may be this one: if '
-                                            f"they are, report them; else {' '.join(save)}")}
-        return {'step': step('review', 'save the reviewed discussion', save, mode)}
+    mine = [a for a in pubs if saved_from(a, review)] or [a for a in pubs if 'output' not in a and a['status'] in DRAFTS]
+    # Saved before digests were, a discussion is its output's path alone.
+    saved = [{'output': d} if isinstance(d, str) else d for d in rev.get('discussions', [])]
+    if not mine and not any(saved_from(d, review) for d in saved):
+        return {'step': unplaced(pubs + saved, review, head, ' '.join(save)) or
+                step('review', 'save the reviewed discussion', save, mode)}
     return {'step': None, 'pub': (mine or [None])[-1]}
 
 
@@ -1129,8 +1167,7 @@ def next_of(a, repo):
     pr = gh_json('pr', 'view', str(a.pr), '--repo', repo, '--json', 'headRefOid,state')
     manifest = a.manifest and read_json(a.manifest, '--manifest')
     reading = a.babysit_reading and read_json(a.babysit_reading, '--babysit-reading')
-    review = a.review_output and {'path': Path(a.review_output).resolve().as_posix(),
-                                  'result': (load_output(a.review_output) or {}).get('result')}
+    review = a.review_output and {'result': (load_output(a.review_output) or {}).get('result'), **launch_id(a.review_output)}
 
     def cmd(script, *args):
         return [sys.executable, (HERE / script).as_posix(), *args, '--pr', str(a.pr), '--repo', repo]
@@ -1202,7 +1239,7 @@ def collect(argv):
         raise Unusable(f"the launch ended {result.get('status')!r} ({result.get('reason')}): nothing to save")
     with locked(path):
         led = load(path, repo, a.pr)
-        out = save(led, result, a.reason, Path(a.output).resolve().as_posix())  # next's launch identity
+        out = save(led, result, a.reason, launch_id(a.output))
         store(path, led)
     return {'ledger': path.as_posix(), **out}
 

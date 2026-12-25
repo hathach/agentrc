@@ -307,8 +307,9 @@ recipe does not settle, go to step 7 with their error or `why`.
       `{id, claimDigest` (from `--fixable`)`, verdict: "verified", checkedSha, note` (one line)`, evidence` (the
       retained verifier result's path)`}`, empty when none did.
    2. `babysit`: pr-babysit from the review worktree with `adoptHead` the repair tip when there are repairs (none
-      otherwise: it still answers the bots), `autoPush`, `markSonar` and the repository's reviewer and trigger
-      arguments, its own repairs reviewed under the completion rule; a relaunch next names runs under chief's rules.
+      otherwise: it still answers the bots), `autoPush`, `markSonar` and the repository's arguments, `protected`
+      included, from prepare's `babysit.args`: the base branch tip's `CLAUDE.md` (`babysit.source`), never the
+      worktree's, which is the PR's own copy; null leaves the workflow's defaults. Its own repairs are reviewed under the completion rule; a relaunch next names runs under chief's rules.
       A crash with repairs unpublished resumes this task with them, never a new prepare.
    3. `fixed`: After each launch whose reading shows the adoption `pushed` or `already-published`, its fix notes;
       when pr-babysit's own repairs moved the head past `checkedSha`, one `finding-verifier` batch checks those
