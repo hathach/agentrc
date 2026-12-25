@@ -346,7 +346,8 @@ class FoldTest(unittest.TestCase):
         commits = self.series()
         fork = self.bare('fork.git')
         self.git('config', 'fetch.prune', 'true')
-        url, up = fork.as_posix(), self.remote.as_posix()
+        # up as origin's URL spells it, backslashes on Windows: pushInsteadOf compares text
+        url, up = fork.as_posix(), str(self.remote)
         cases = {'a pushurl': [('remote.origin.pushurl', url)],
                  'a second url': [('remote.origin.url', url)],
                  'a pushInsteadOf': [(f'url.{url}.pushInsteadOf', up)],
