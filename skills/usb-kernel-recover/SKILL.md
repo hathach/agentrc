@@ -447,7 +447,8 @@ its busport with a readable serial, and the kernel log quiet of new enumeration 
   counts the subtree restored only from sysfs reads afterwards, never from that record.
 - `hil_reserve.py run root-cycle` has not been run against a real wedge; its
   hardware trial is agentrc#149. The off time above is from a healthy port.
-- `jlink_reset.py` has not been run on hardware.
+- `jlink_reset.py` has run on a healthy target only: ci.lan's stm32f407disco, 2026-12-25. It has not met a wedged
+  target or run on stm32f769disco or ra8m1_ek, the boards it is for.
 - `hil_reserve.py run hub-authorize` has run once on hardware, on a healthy hub: ci.lan's 11-2,
   2026-12-18, its four declared probes back within 3 s. It has not met a stuck hub; section 3a's
   recovery was the bare verb under a full hold.
