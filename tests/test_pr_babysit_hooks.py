@@ -1094,6 +1094,7 @@ class HooksTest(unittest.TestCase):
         self.assertIn('usage', out['error'])
 
 
+@unittest.skipUnless(shutil.which('pre-commit'), 'pre-commit is not installed')
 class EvidenceTest(unittest.TestCase):
     """hooks.py --evidence, --env and --job, and what commits.py's commit makes of them."""
     git = HooksTest.git
@@ -1380,12 +1381,12 @@ class EvidenceTest(unittest.TestCase):
         bound = {'preCommit': {'python': ['/usr/bin/python9'], 'version': 'pre-commit 4.2.0'}}
         for runs, want in (('pre-commit 4.2.0', ''), ('pre-commit 3.0.0', 'the installed hook runs pre-commit 3.0.0, not pre-commit 4.2.0')):
             with mock.patch.object(hooks, 'installed', return_value=script), mock.patch.object(hooks, 'version', return_value=runs):
-                self.assertEqual(hooks.other_pre_commit(bound), want)
+                self.assertEqual(hooks.other_pre_commit(bound, 60, time.monotonic()), want)
         with mock.patch.object(hooks, 'installed', return_value=script):
             script.write_text(text.replace('ARGS=', 'ELSE='))
-            self.assertIn('does not say which pre-commit', hooks.other_pre_commit(bound))
+            self.assertIn('does not say which pre-commit', hooks.other_pre_commit(bound, 60, time.monotonic()))
             script.write_text('#!/bin/sh\nexit 0\n')
-            self.assertEqual(hooks.other_pre_commit(bound), '', "not pre-commit's script")
+            self.assertEqual(hooks.other_pre_commit(bound, 60, time.monotonic()), '', "not pre-commit's script")
 
     def test_evidence_never_replaces_a_file(self):
         self.configure('logged')
@@ -1467,6 +1468,44 @@ class EvidenceTest(unittest.TestCase):
         temp.mkdir()
         self.env.update(TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp))
         return temp
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX process groups; Windows takes the tree with taskkill')
+    def test_a_pre_commit_that_never_tells_its_version_is_killed_at_the_deadline(self):
+        self.configure('logged')
+        bin_dir, pid, hang = (self.repo.parent / name for name in ('bin', 'version.pid', 'hang'))
+        bin_dir.mkdir()
+        (bin_dir / 'pre-commit').write_text(
+            f'#!/bin/sh\nif [ -e "{hang}" ] && [ "$1" = --version ]; then sleep 30 & echo $! > "{pid}"; wait; fi\n'
+            f'exec "{shutil.which("pre-commit")}" "$@"\n')
+        (bin_dir / 'pre-commit').chmod(0o755)
+        self.env['PATH'] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
+        self.prove()
+        self.assertEqual(self.job(30)[1]['state'], 'done')
+        ran = self.runs()
+        hang.touch()
+
+        def in_process(call):
+            """call's error in the repository, its limits cut to a second."""
+            with contextlib.chdir(self.repo), mock.patch.dict(os.environ, self.env, clear=True), \
+                    mock.patch.object(hooks, 'DEADLINE', 1), mock.patch.object(hooks, 'VERSION_GRACE', 1), \
+                    self.assertRaises(hooks.Unusable) as raised:
+                call()
+            return str(raised.exception)
+        job = [f'--job={self.repo.parent / "job"}', '--wait-seconds=0', '--timeout-seconds=60', 'a.txt']
+        for name, error in (
+                ('evidence', lambda: self.run_script('--deadline-seconds=1', f'--evidence={self.repo.parent / "e"}', 'a.txt')[1]['error']),
+                ('a finished job', lambda: in_process(lambda: hooks.collect(job))),
+                ('a commit', lambda: in_process(lambda: hooks.covered(self.evidence, ['a.txt'], {})))):
+            with self.subTest(name):
+                pid.unlink(missing_ok=True)
+                started = time.monotonic()
+                self.assertIn('pre-commit did not finish within 1 s (--version)', error())
+                self.assertLess(time.monotonic() - started, 20)
+                child = int(pid.read_text())
+                wait_for(self, lambda: not running(child), f"the version probe's child ({child}) outlived the kill")
+        self.assertEqual(self.runs(), ran, 'no hook ran')
+        hang.unlink()
+        self.assertEqual((self.job(0)[1]['state'], self.runs()), ('done', ran), 'the finished job still stands')
 
     def test_a_job_past_its_limit_is_the_deadlines_error(self):
         self.configure('logged')
