@@ -1149,6 +1149,8 @@ class Sequences(Dir):
                 ('one skip run', [{'t': 'pass', 's1': 'pass'}], ('not-run', False), 's2'),
                 ('all run', [{'t': 'pass', 's1': 'pass', 's2': 'pass'}], ('pass', True), None),
                 ('locked between', [{'board-locked': 'held'}, {'t': 'pass'}], ('not-run', False), 's1, s2'),
+                ('run between',
+                 [{'board-locked': 'held', 's1': 'pass', 's2': 'pass'}, {'t': 'pass'}], ('pass', True), None),
                 ('run later', [{'t': 'pass'}, {'s1': 'pass', 's2': 'pass'}], ('pass', True), None),
                 ('another pass', [{'t': 'pass'}, {'t': 'pass'}], ('not-run', False), 's1, s2'),
                 ('a later fail', [{'t': 'pass'}, {'t': 'fail'}], ('fail', False), None)):

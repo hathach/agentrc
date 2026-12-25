@@ -1024,8 +1024,8 @@ def sequence_verdict(schema: BodySchema, requested: list, chain: list) -> dict:
     reads every attempt's whole run. An earlier blocker stands; only an eligible
     fail-then-pass is a pass, marked flaky, citing both attempts, and only when it is the
     board's one fail so far; a fail that was not retryable, or a second fail, stays unresolved
-    for the rest of the sequence. A test the failed attempt skipped (its row's `cells`) and neither the
-    retry nor a later attempt ran leaves the board not-run instead of that pass. An attempt that left
+    for the rest of the sequence. A test the failed attempt skipped (its row's `cells`) that no
+    attempt has run since leaves the board not-run instead of that pass. An attempt that left
     the board not-run (locked, say) uses no
     retry: a later retry still answers the fail. A missing, corrupt, unsupported or mismatched
     attempt in the chain denies every pass; a withdrawn one ended without a report, so every
@@ -1038,7 +1038,7 @@ def sequence_verdict(schema: BodySchema, requested: list, chain: list) -> dict:
         verdict, flaky, retried, detail, evidence, seen = None, False, False, 'not run in any attempt', [], []
         sticky = False   # a fail no later pass may clear
         before = failed = None   # the previous attempt; the one whose fail a retry answers
-        skipped, owed = '', set()   # the attempt a flaky pass answers; its skips not run since
+        skipped, owed = '', set()   # the last attempt that failed; its skips not run since
         for c in chain:
             mine = next((r for r in (c.run or {}).get('rows', []) if r['board'] == b), None)
             unexercised = mine is not None and mine['verdict'] == 'not-run' and verdict == 'fail'
@@ -1053,9 +1053,6 @@ def sequence_verdict(schema: BodySchema, requested: list, chain: list) -> dict:
                 elif v == 'pass' and verdict == 'fail':
                     if is_retry and not retried and not sticky:
                         verdict, flaky = 'pass', True
-                        skipped = failed.attempt_id
-                        owed = {t for r in failed.run['rows'] if r['board'] == b
-                                for t, state in r.get('cells', {}).items() if state == 'skip'}
                         evidence = evidence + [f'{c.attempt_id}: {e}' for e in mine['evidence']]
                         detail = f'flaky: failed in {failed.attempt_id} ({detail}), passed on retry {c.attempt_id}'
                     else:
@@ -1071,7 +1068,11 @@ def sequence_verdict(schema: BodySchema, requested: list, chain: list) -> dict:
                 if v == 'fail' and (was == 'fail' or retried):
                     sticky = True
                 retried = retried or is_retry
-                owed -= {t for t, state in mine.get('cells', {}).items() if state != 'skip'}
+                cells = mine.get('cells', {})
+                if v == 'fail':
+                    skipped, owed = c.attempt_id, {t for t, state in cells.items() if state == 'skip'}
+                else:
+                    owed -= {t for t, state in cells.items() if state != 'skip'}
             if not unexercised:
                 failed = c
             before = c
