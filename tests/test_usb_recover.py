@@ -1,4 +1,4 @@
-"""usb_recover.sh shield/unshield/shield-status against a fake sysfs tree: modes are
+"""usb_recover.sh's verbs, and jlink_reset.py behind its shield, against a fake sysfs tree. For the shield: modes are
 recorded before any chmod and restored from the record only onto the same inodes; an
 overlapping shield is refused; a failed acquisition rolls back and keeps no record; a live
 foreign owner blocks unshield while a dead one does not. Never run as root: the seams
@@ -283,7 +283,11 @@ class Shield(Tree):
 
 
 
-SLEEP = f'#!/bin/sh\nexec {shutil.which("sleep")} 0.05\n'   # resolved before the stub shadows it on PATH
+# every delay shrunk but supervised's 0.2 s poll: it counts those to its bound, which would end early; `sleep`
+# resolved before the stub shadows it on PATH
+SHORT_SLEEP = f'[ "$1" = 0.2 ] || set -- 0.05\nexec {shutil.which("sleep")} "$1"\n'
+SLEEP = f'#!/bin/sh\n{SHORT_SLEEP}'
+WRITE_BOUND = '2'   # s: what a hung request costs a test, and what one that must succeed gets
 # a stub's re-enumeration of $TARGET: a copy (new inode) behind the same link, the original kept as $old.gone
 REENUM_SH = ('old=$(readlink "$USB_RECOVER_SYSFS/bus/usb/devices/$TARGET"); '
              'mv "$old" "$old.gone" && cp -r "$old.gone" "$old"')
@@ -496,12 +500,12 @@ if [ -n "$REENUM" ] && [ "$(wc -l < "$WRITES" 2>/dev/null)" = 2 ] && [ ! -e "$RE
   {REENUM_SH}
   touch "$REENUM.done"
 fi
-exec {shutil.which("sleep")} 0.05
-'''
-# `sh -c WRITE sh FILE VALUE`: hangs the write of $HANG_VALUE, and logs every write
+{SHORT_SLEEP}'''
+# `sh -c WRITE sh FILE VALUE`: logs every write, hangs that of $HANG_VALUE and holds that of 0 back $SLOW_ON s
 SH = f'''#!/bin/sh
 [ "$1" = -c ] && [ -n "$WRITES" ] && echo "$5" >> "$WRITES"
 [ "$1" = -c ] && [ -n "$HANG_VALUE" ] && [ "$5" = "$HANG_VALUE" ] && exec {shutil.which("sleep")} 1000
+[ "$1" = -c ] && [ -n "$SLOW_ON" ] && [ "$5" = 0 ] && {shutil.which("sleep")} "$SLOW_ON"
 exec {shutil.which("sh")} "$@"
 '''
 
@@ -526,7 +530,7 @@ class HubCycle(VerbTree):
             (self.stubs / name).write_text(text)
             (self.stubs / name).chmod(0o755)
         self.stub_env.update(UHUBCTL_CALLS=str(self.uhubctl_calls), DISABLE=str(self.disable),
-                             WRITES=str(self.write_log), USB_RECOVER_PORT_WRITE_TIMEOUT='1')
+                             WRITES=str(self.write_log), USB_RECOVER_PORT_WRITE_TIMEOUT=WRITE_BOUND)
 
     def cycle(self, *args, code=None, **env):
         return self.verb('hub-cycle', *args, code=code, **env)
@@ -590,6 +594,24 @@ class HubCycle(VerbTree):
         self.assertEqual(self.written(), ['1', '0'])
         self.assertFalse(marker.exists())
 
+    def test_a_signal_just_after_the_off_was_reaped_does_not_fail_the_power_on(self):
+        """bash (5.2.37 trap.c:557) notes a signal for `wait` until another builtin runs, so the next `wait`
+        answers 128+n for a request that exited 0. An exported `wait` holds the shell there, on assignments and
+        [[ ]] only, once the off's own has returned."""
+        reaped = Path(self.td.name) / 'reaped'
+        wait = ('() { builtin wait "$@"; waited=$?; if [[ ! -e "$REAPED" ]]; then > "$REAPED"; '
+                'until [[ -n "$interrupted" ]]; do waited=$waited; done; fi; return $waited; }')
+        p = self.start('hub-cycle', '13-1.6', REAPED=str(reaped), **{'BASH_FUNC_wait%%': wait})
+        for _ in range(500):
+            if reaped.exists():
+                break
+            time.sleep(0.01)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 1, out)
+        self.assertIn('failed (off 0, on 0, interrupted); power-on restored', out)
+        self.assertEqual(self.written(), ['1', '0'])
+
     def test_a_failed_on_write_is_reported_not_restored(self):
         out = self.cycle('13-1.6', code=1, HANG_VALUE='0')
         self.assertIn('power-on NOT restored', out)
@@ -610,7 +632,8 @@ class HubCycle(VerbTree):
         self.assertEqual(self.disable.read_text().strip(), '0')
 
     def test_an_interrupted_cycle_powers_the_port_back_on_and_fails(self):
-        p = self.start('hub-cycle', '13-1.6', HANG_VALUE='1')
+        """A slow power-on included: the restore gets its whole bound."""
+        p = self.start('hub-cycle', '13-1.6', HANG_VALUE='1', SLOW_ON='1')
         for _ in range(200):
             if self.written():
                 break
@@ -645,8 +668,7 @@ if [ -n "$SETTLE_REPLACE" ] && [ "$1" = 1 ]; then
   {REENUM_SH}
   echo new > "$old/authorized"
 fi
-exec {shutil.which("sleep")} 0.05
-'''
+{SHORT_SLEEP}'''
 
 
 @unittest.skipIf(os.geteuid() == 0, 'the fake-tree seams are ignored under root')
@@ -667,7 +689,7 @@ class HubAuthorize(VerbTree):
         for name, text in (('sh', AUTH_SH), ('sleep', AUTH_SLEEP)):
             (self.stubs / name).write_text(text)
             (self.stubs / name).chmod(0o755)
-        self.stub_env.update(WRITES=str(self.write_log), TARGET='13-1', USB_RECOVER_PORT_WRITE_TIMEOUT='1',
+        self.stub_env.update(WRITES=str(self.write_log), TARGET='13-1', USB_RECOVER_PORT_WRITE_TIMEOUT=WRITE_BOUND,
                              USB_RECOVER_TEST_KILL_SIG='USR2')
 
     def token(self, name='13-1', **change):
@@ -817,7 +839,7 @@ class HubAuthorize(VerbTree):
         self.assertEqual(self.values(), ['0', '1'])
 
 
-# root_port_cycle.py: logs each run; RPC_<VERB> = ok (default) | fail | refuse | hang (killed at the
+# root_port_cycle.py: logs each run; RPC_<VERB> = ok (default) | fail | refuse | exit143 | hang (killed at the
 # bound) | survive (ignores USR2, the tests' KILL_SIG, so it outlives the "SIGKILL") | slow (0.5 s,
 # then ok); hang and slow touch $RPC_CALLS.hang on entry; a clean `on` re-enumerates the target
 RPC = f'''#!/bin/sh
@@ -826,6 +848,7 @@ eval "mode=\\${{RPC_$1:-ok}}"
 case "$mode" in
   fail) exit 1 ;;
   refuse) echo "root_port_cycle: $1 refused: stub" >&2; exit 3 ;;
+  exit143) exit 143 ;;
   hang) touch "$RPC_CALLS.hang"; exec {shutil.which("sleep")} 30 ;;
   survive) echo $$ > "$RPC_CALLS.pid"; trap '' USR2; exec {shutil.which("sleep")} 30 >/dev/null 2>&1 ;;
   slow) touch "$RPC_CALLS.hang"; {shutil.which("sleep")} 0.5 ;;
@@ -839,8 +862,7 @@ exit 0
 # OFF_HANG stretches the off delay (`sleep 5`) so a test can interrupt it
 ROOT_SLEEP = f'''#!/bin/sh
 [ -n "$OFF_HANG" ] && [ "$1" = 5 ] && touch "$RPC_CALLS.hang" && exec {shutil.which("sleep")} 30
-exec {shutil.which("sleep")} 0.05
-'''
+{SHORT_SLEEP}'''
 
 
 @unittest.skipIf(os.geteuid() == 0, 'the fake-tree seams are ignored under root')
@@ -859,7 +881,7 @@ class RootCycle(VerbTree):
             (self.stubs / name).chmod(0o755)
         self.stub_env.update(USB_RECOVER_ROOT_PORT_CYCLE=str(self.stubs / 'root_port_cycle.py'),
                              RPC_CALLS=str(self.calls), UHUBCTL_CALLS=str(self.uhubctl_calls),
-                             USB_RECOVER_PORT_WRITE_TIMEOUT='1', USB_RECOVER_TEST_KILL_SIG='USR2')
+                             USB_RECOVER_PORT_WRITE_TIMEOUT=WRITE_BOUND, USB_RECOVER_TEST_KILL_SIG='USR2')
 
     def cycle(self, *args, code, **env):
         return self.verb('root-cycle', *args, code=code, **env)
@@ -932,7 +954,7 @@ class RootCycle(VerbTree):
                     self.assertIn(f'pid {pid} survived; nothing switched, no further request', out)
 
     def test_a_failed_or_hung_off_still_powers_the_port_back_on_and_fails(self):
-        for mode, code in (('fail', 1), ('hang', 124), ('refuse', 3)):
+        for mode, code in (('fail', 1), ('hang', 124), ('refuse', 3), ('exit143', 143)):
             with self.subTest(mode=mode):
                 self.calls.unlink(missing_ok=True)
                 out = self.cycle('13-1.6', code=1, RPC_off=mode, REENUM='1')
@@ -940,7 +962,7 @@ class RootCycle(VerbTree):
                 self.assertEqual(self.ran(), ['check', 'off', 'on'])
 
     def test_a_failed_or_refused_on_is_reported_not_restored_and_never_exit_3(self):
-        for mode, code in (('fail', 1), ('refuse', 3)):
+        for mode, code in (('fail', 1), ('refuse', 3), ('exit143', 143)):
             with self.subTest(mode=mode):
                 out = self.cycle('13-1.6', code=1, RPC_on=mode)
                 self.assertIn(f'failed (off 0, on {code}); power-on NOT restored ({code})', out)
@@ -990,6 +1012,134 @@ class RootCycle(VerbTree):
                 self.assertEqual(rc, 1, out)
                 self.assertIn(f'{says}; power-on restored', out)
                 self.assertEqual(self.ran(), ['check', 'off', 'on'])
+
+
+JLINK_RESET = SCRIPT.with_name('jlink_reset.py')
+TRANSCRIPT = Path(__file__).resolve().parent / 'data/hil_flash/jlink/V9.78-stm32f407disco-halt-r-go.txt'
+# `sudo -n usb_recover.sh VERB ...`: runs it; fails $SUDO_FAIL's verb instead, and sends TERM to its caller once
+# $SUDO_TERM's verb ended, before the caller can see that
+SUDO = '''#!/bin/sh
+shift
+[ "$2" = "$SUDO_FAIL" ] && { echo "stub: $2 failed"; exit 1; }
+"$@"; rc=$?
+[ "$2" = "$SUDO_TERM" ] && kill -TERM $PPID
+exit $rc
+'''
+# logs its argv, command file (its last argument) and the leaf's serial mode; $JLINK_HANG hangs it once they are logged
+JLINKEXE = f'''#!/bin/sh
+for f; do :; done
+{{ echo "$f"; stat -c %a "$LEAF/serial"; echo "$*"; cat "$f"; }} > "$JLINK_LOG.part"
+mv "$JLINK_LOG.part" "$JLINK_LOG"
+[ -n "$JLINK_HANG" ] && exec {shutil.which("sleep")} 30
+cat "$JLINK_OUT"
+'''
+
+
+@unittest.skipIf(os.geteuid() == 0, 'the fake-tree seams are ignored under root')
+class JLinkReset(Tree):
+    """jlink_reset.py with the real shield under a sudo stub: JLinkExe runs only behind it, and every way out
+    afterwards puts the modes back."""
+
+    def setUp(self):
+        super().setUp()
+        root = Path(self.td.name)
+        self.stubs, self.tmp, self.log = root / 'bin', root / 'tmp', root / 'jlink-log'
+        self.stubs.mkdir()
+        self.tmp.mkdir()
+        for name, text in (('sudo', SUDO), ('JLinkExe', JLINKEXE)):
+            (self.stubs / name).write_text(text)
+            (self.stubs / name).chmod(0o755)
+        for name, cls in (('13-1', '09'), ('13-1.6', '00')):
+            (self.dev / name / 'bDeviceClass').write_text(f'{cls}\n')
+        self.before = self.modes('usb13', '13-1', '13-1.6')
+        self.env = {**os.environ, 'PATH': f'{self.stubs}:{os.environ["PATH"]}', 'TMPDIR': str(self.tmp),
+                    'USB_RECOVER_SYSFS': str(self.sys), 'USB_RECOVER_STATE': str(self.state),
+                    'LEAF': str(self.dev / '13-1.6'), 'JLINK_LOG': str(self.log), 'JLINK_OUT': str(TRANSCRIPT)}
+
+    def start(self, *args, **env):
+        p = subprocess.Popen([sys.executable, str(JLINK_RESET), *args], env={**self.env, **env}, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=default_signals)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def reset(self, *args, code, **env):
+        p = self.start(*(args or ('13-1.6', '000773661813', '-device', 'stm32f407vg')), **env)
+        out, _ = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, code, out)
+        return out
+
+    def assert_unshielded(self):
+        self.assertEqual(self.modes('usb13', '13-1', '13-1.6'), self.before)
+        self.assertFalse((self.state / '13-1.6').exists())
+        self.assertEqual(list(self.tmp.iterdir()), [], 'a command file was left behind')
+
+    def test_the_reset_runs_behind_the_shield_and_is_read_from_the_output(self):
+        out = self.reset(code=0)
+        self.assertIn('Reset: Reset device via AIRCR.SYSRESETREQ.', out)
+        self.assertIn('reset through J-Link 000773661813', out)
+        path, serial_mode, argv, *script = self.log.read_text().splitlines()
+        self.assertEqual(serial_mode, '0')
+        self.assertIn('-USB 000773661813 -device stm32f407vg ', argv)
+        self.assertEqual(script, ['halt', 'r', 'go', 'exit'])
+        self.assertEqual(Path(path).parent, self.tmp)
+        self.assert_unshielded()
+
+    def test_no_jlinkexe_without_a_shield(self):
+        self.run_script('shield', '13-1.7', str(self.owner.pid))        # another recovery's, over the shared hub
+        held = self.modes('usb13', '13-1', '13-1.6')
+        out = self.reset(code=3)
+        self.assertIn('already covered by the shield on 13-1.7', out)
+        self.assertIn('nothing was reset', out)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.modes('usb13', '13-1', '13-1.6'), held)
+
+    def test_what_is_no_dut_to_shield_is_refused_before_the_shield(self):
+        dut = ('000773661813', '-device', 'stm32f407vg')
+        for args, says in ((('13-1.9', *dut), 'no DUT at 13-1.9'), (('13-1', *dut), '13-1 is a hub'),
+                           (('../x', *dut), 'is not a busport'), (('13-1.6', 'a b', *dut[1:]), 'is not a probe serial'),
+                           (('13-1.6', dut[0], '-speed', '4000'), 'name no -device')):
+            with self.subTest(says=says):
+                self.assertIn(says, self.reset(*args, code=3))
+        self.reset('13-1.6', '000773661813', code=2)
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.log.exists())
+
+    def test_a_session_that_exits_0_without_the_reset_fails_and_is_unshielded(self):
+        bad = Path(self.td.name) / 'bad.txt'
+        bad.write_text(TRANSCRIPT.read_text().replace('Reset: Reset device via AIRCR.SYSRESETREQ.\n', ''))
+        out = self.reset(code=1, JLINK_OUT=str(bad))
+        self.assertIn("NOT shown to be reset: 'r' did not complete", out)
+        self.assert_unshielded()
+
+    def test_an_interrupted_session_is_unshielded(self):
+        for sig, code in ((signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 143)):
+            with self.subTest(sig=sig.name):
+                self.log.unlink(missing_ok=True)
+                p = self.start('13-1.6', '000773661813', '-device', 'stm32f407vg', JLINK_HANG='1')
+                for _ in range(1000):
+                    if self.log.exists():
+                        break
+                    time.sleep(0.01)
+                p.send_signal(sig)
+                out, _ = p.communicate(timeout=30)
+                self.assertEqual(p.returncode, code, out)
+                self.assertIn('unshielded 13-1.6', out)
+                self.assert_unshielded()
+
+    def test_a_signal_during_the_shield_or_the_unshield_waits_for_it(self):
+        out = self.reset(code=143, SUDO_TERM='shield')
+        self.assertIn('unshielded 13-1.6', out)
+        self.assertFalse(self.log.exists(), 'JLinkExe ran after the interrupt')
+        self.assert_unshielded()
+        self.assertIn('unshielded 13-1.6', self.reset(code=143, SUDO_TERM='unshield'))
+        self.assert_unshielded()
+
+    def test_a_failed_unshield_fails_the_run_and_names_its_command(self):
+        out = self.reset(code=1, SUDO_FAIL='unshield')
+        self.assertIn(f'STILL SHIELDED: run `sudo {SCRIPT} unshield 13-1.6`', out)
+        self.run_script('unshield', '13-1.6')                            # its owner is gone: no pid needed
+        self.assert_unshielded()
 
 
 if __name__ == '__main__':

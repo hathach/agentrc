@@ -54,9 +54,7 @@ it ends; checks again, refusing a name created meanwhile by an older one; arms t
 /usr/local/sbin/usb_recover when installed) with
 the target's sysfs serial, or its udev one when sysfs did not answer (the script then warns
 and proceeds, as its own guard says). A root-cycle is a forced re-enumeration, not a power cycle:
-the script waits 5 s between its power-off and power-on, but the kernel re-powers the port once it
-handles the disconnect (hub_port_connect, Linux v6.12 drivers/usb/core/hub.c), about 2.4 s at most
-in the run measured (agentrc#703). Then it reaps for one budget until no child is left
+the kernel may re-power the port early (ROOT_OFF_SECS in usb_recover.sh; agentrc#703). Then it reaps for one budget until no child is left
 (ECHILD: every orphan of the command reparents to it, so that proves the subtree ended) and
 validates: the command exited 0 and the subtree is
 back: every pre-operation node with its sysfs serial readable and matching its identity (a
