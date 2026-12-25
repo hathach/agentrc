@@ -162,7 +162,8 @@ nothing in it through a link.
   manual hold serialize through `hil_lock.session_mutex(<lock>)`, taken
   before the hold is validated. The shared probe check is
   `hil_flash.probe_users`, whose docstring has its coverage: a recognized
-  selector naming another probe excludes that process by its intended probe,
+  selector naming another probe (for openocd on an Espressif FTDI cfg, its
+  bus-port too) excludes that process by its intended probe,
   with no guarantee against discovery opens of other candidates, and an
   STM32_Programmer_CLI counts as using an ST-LINK (an `stlink` flasher's, or
   openocd's on `interface/stlink.cfg`) unless it selects only other ST-LINKs

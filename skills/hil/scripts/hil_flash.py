@@ -58,6 +58,7 @@ hil_load = _hil_load()
 hil_load.require(__file__, FILES)
 hil_process = hil_load.load_file('skills/hil/scripts/hil_process.py')
 usb_observe = hil_load.load_file('skills/hil/scripts/usb_observe.py')
+route_mod = hil_load.load_file('skills/hil/scripts/openocd_esp_route.py')
 
 _VID_PID_WARNED: set = set()   # one warning per probe, not per command
 
@@ -1077,14 +1078,75 @@ _OPENOCD_SERIAL = re.compile(r'\s*(?:adapter\s+serial|hla_serial|cmsis_dap_seria
                              r'(?:"([A-Za-z0-9_.:+-]+)"|\{([A-Za-z0-9_.:+-]+)\}|([A-Za-z0-9_.:+-]+))\s*;?\s*')
 
 
-def _selections(program: str, argv: list) -> tuple:
-    """(serials, ports) a probe tool's argv selects its probe by through a mechanism whose scope
-    is exact, each read only where the tool reads it: J-Link -USB <sn>, -SelectEmuBySN <sn> and
-    -select USB=<sn>; an openocd -c that is only `adapter serial`, `hla_serial` or
-    `cmsis_dap_serial` <sn>; esptool --port/-p; lm4flash -s; st-flash --serial. Empty for every
+# an openocd -c argument that is one `adapter usb location` and nothing else, its bus-port as sysfs writes it
+_PORT = r'([1-9][0-9]*-[1-9][0-9]*(?:\.[1-9][0-9]*)*)'
+_OPENOCD_LOCATION = re.compile(rf'\s*adapter\s+usb\s+location\s+(?:"{_PORT}"|\{{{_PORT}\}}|{_PORT})\s*;?\s*')
+# The cfgs whose `adapter driver ftdi` claims only the adapter at the location (mpsse.c:178-188 open_matching_device,
+# the same in openocd-esp32 v0.12.0-esp32-20260703 and the rig's openocd 4c9931aa8), as openocd's scripts dir names
+# them. cmsis-dap never compares it, and esp_usb_jtag's revive does not (hil_openocd_esp's docstring).
+_OPENOCD_FTDI_CFG = re.compile(r'(?:interface/ftdi/esp\w+|board/esp32\w+(?:-lpcore)?-ftdi|board/esp32s2-kaluga-1)\.cfg')
+_OPENOCD_TARGET_CFG = re.compile(r'target/\w[\w.-]*\.cfg')
+# what may set another driver, location or cfg search path in a -c argument _openocd_locations does not read
+_OPENOCD_UNREAD = re.compile(r'location|driver|source|script|\bcd\b')
+_OPENOCD_OPTIONS = {'-f': 'file', '--file': 'file', '-c': 'command', '--command': 'command', '-s': 'search',
+                    '--search': 'search', '-l': 'log_output', '--log_output': 'log_output'}
+
+
+def _openocd_options(argv: list) -> dict | None:
+    """{long option: [value]} of an openocd argv, None for a word not read here (getopt also takes attached
+    values, clusters and abbreviations)."""
+    out, words = {o: [] for o in _OPENOCD_OPTIONS.values()}, iter(argv[1:])
+    for word in words:
+        name, eq, value = word.partition('=')
+        if word in _OPENOCD_OPTIONS:
+            value = next(words, None)
+        elif re.fullmatch(r'-d[0-9]*|--debug(=[0-9]+)?', word):
+            continue
+        elif not (eq and name.startswith('--') and name in _OPENOCD_OPTIONS):
+            return None
+        if value is None:
+            return None
+        out[_OPENOCD_OPTIONS[name]].append(value)
+    return out
+
+
+def _openocd_locations(argv: list, exe: str) -> list:
+    """The bus-ports an openocd argv, run as `exe`, selects its probe by, any of which may be the one in force (the
+    last set wins, adapter.c:329 adapter_usb_set_location): empty unless every option is read (_openocd_options),
+    every -c that may name a location is one openocd can match, the first cfg is an _OPENOCD_FTDI_CFG and any other a
+    target's (none of openocd's sets a location, and a second driver is ignored, adapter.c
+    handle_adapter_driver_command). A cfg must be openocd's own by its name: relative to the scripts dir, or the path
+    in `exe`'s own install that hil_openocd_esp's server_argv gives, the one dir a -s may name too.
+    Not seen: a file of that relative name in the process's cwd, OPENOCD_SCRIPTS or its user's config dirs, all
+    searched before openocd's scripts (configuration.c:61 find_file, options.c:227 add_default_dirs); another uid's
+    cwd and environment are as unreadable as its fds."""
+    opts = _openocd_options(argv)
+    if opts is None:
+        return []
+    own = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(exe)), '../share/openocd/scripts')) \
+        if os.path.isabs(exe) else None         # as hil_openocd_esp.find_openocd derives it
+    cfgs = [c.removeprefix(f'{own}/') for c in opts['file']]
+    if not (cfgs and _OPENOCD_FTDI_CFG.fullmatch(cfgs[0]) and all(map(_OPENOCD_TARGET_CFG.fullmatch, cfgs[1:]))
+            and all(d == own for d in opts['search'])):
+        return []
+    out = []
+    for command in opts['command']:
+        if m := _OPENOCD_LOCATION.fullmatch(command):
+            out.append(next(filter(None, m.groups())))
+        elif _OPENOCD_UNREAD.search(command):
+            return []
+    return out if all(map(usb_observe.usb_location_ok, out)) else []
+
+
+def _selections(program: str, argv: list, exe: str) -> tuple:
+    """(serials, ttys, bus-ports) a probe tool's argv, run as `exe`, selects its probe by through a
+    mechanism whose scope is exact, each read only where the tool reads it: J-Link -USB <sn>,
+    -SelectEmuBySN <sn> and -select USB=<sn>; an openocd -c that is only `adapter serial`,
+    `hla_serial` or `cmsis_dap_serial` <sn>, or `adapter usb location` <bus-port>
+    (_openocd_locations); esptool --port/-p; lm4flash -s; st-flash --serial. Empty for every
     other tool and selection, and for any other syntax (pyocd and STM32_Programmer_CLI discovery
     open candidate probes before their serial filter; see probe_users for STM32_Programmer_CLI)."""
-    serials, ports = [], []
+    serials, ttys, busports = [], [], []
     if program.startswith('JLink'):
         serials += _option_values(argv, ('-usb', '-selectemubysn'), fold=True)
         serials += [v[4:] for v in _option_values(argv, ('-select',), fold=True)
@@ -1092,13 +1154,14 @@ def _selections(program: str, argv: list) -> tuple:
     elif program.startswith('openocd'):
         serials += [v for c in _option_values(argv, ('-c', '--command'), joined=True)
                     if (m := _OPENOCD_SERIAL.fullmatch(c)) for v in m.groups() if v]
+        busports = _openocd_locations(argv, exe)
     elif program.startswith('esptool'):
-        ports += _option_values(argv, ('--port', '-p'), joined=True)
+        ttys += _option_values(argv, ('--port', '-p'), joined=True)
     elif program == 'lm4flash':
         serials += _option_values(argv, ('-s',))
     elif program == 'st-flash':
         serials += _option_values(argv, ('--serial',), joined=True)
-    return serials, ports
+    return serials, ttys, busports
 
 
 def _usb_filters(flasher: dict) -> list:
@@ -1117,11 +1180,11 @@ def _usb_filters(flasher: dict) -> list:
     return [{}]
 
 
-def _probe_nodes(uid: str, filters: list) -> set:
-    """The usbfs nodes of the enumerated devices under `filters` whose serial is `uid` (exact or
-    J-Link padded); empty when none is enumerated. Inconclusive when none matched while a
-    device's serial could not be read."""
-    found, unknown = _serial_devices(uid, filters, usb_observe.jlink_serial_match)
+def _probe_nodes(uid: str, filters: list, match) -> set:
+    """The usbfs nodes of the enumerated devices under `filters` whose serial `match` takes for `uid`;
+    empty when none is enumerated. Inconclusive when none matched while a device's serial could not
+    be read."""
+    found, unknown = _serial_devices(uid, filters, match)
     if not found and unknown:
         raise ProbeCheckInconclusive(f'probe {uid}: not found, and the serial of {", ".join(unknown)} is unreadable')
     return {f'/dev/bus/usb/{d["busnum"]:03d}/{d["devnum"]:03d}' for d in found}
@@ -1130,7 +1193,7 @@ def _probe_nodes(uid: str, filters: list) -> set:
 def _serial_devices(uid: str, filters: list, match) -> tuple:
     """([usb_devices entry], [bus-port]): the enumerated devices under `filters` whose serial
     `match(uid, serial)` accepts, read from udev's record, else the bounded `serial` read, and those
-    whose serial could not be read. A device without a serial string is neither. A udev serial that
+    whose serial could not be read. A device without a serial string (no_serial_string) is neither. A udev serial that
     `_stlink_serial_match` takes, even one equal to `uid`, is confirmed on the raw `serial`, which only
     openocd's own compare judges: usb_id's normalization is lossy ('A/B' and 'A_B' both record 'A_B')."""
     raw_match = _stlink_raw_serial_match if match is _stlink_serial_match else match
@@ -1142,7 +1205,7 @@ def _serial_devices(uid: str, filters: list, match) -> tuple:
                 unknown.append(dev['busport'])
                 continue
             sn = usb_observe.udev_serial(bus, num)
-            if sn is None and not os.path.lexists(attr):
+            if sn is None and route_mod.no_serial_string(dev['dir']):
                 continue                # no serial string: not a probe a roster names by one
             if sn is None or (match is not raw_match and match(uid, sn)):
                 sn = usb_observe.read_sysfs(attr, raw=True)
@@ -1170,8 +1233,20 @@ def _probe_devices(flasher: dict) -> set:
     except (RuntimeError, OSError, ImportError) as e:
         raise ProbeCheckInconclusive(f'probe {uid}: {e}') from e
     if name in ('jlink', 'stlink', 'openocd', 'lm4flash', 'pyocd'):
-        return _probe_nodes(uid, _usb_filters(flasher))
+        match = _stlink_serial_match if name == 'openocd' and _on_stlink(flasher) else usb_observe.jlink_serial_match
+        return _probe_nodes(uid, _usb_filters(flasher), match)
     raise ValueError(f'probe_users: no probe lookup for flasher {name!r}')
+
+
+def _node_busport(node: str) -> str | None:
+    """The bus-port of the USB device a usbfs or tty node belongs to now, by its devt; None when it has none."""
+    try:
+        rdev = os.stat(node).st_rdev
+        path = os.path.realpath(os.path.join(usb_observe.SYS_DEV_CHAR, f'{os.major(rdev)}:{os.minor(rdev)}'),
+                                strict=True)
+    except OSError:
+        return None
+    return next((p for p in reversed(path.split('/')) if usb_observe.BUSPORT_RE.fullmatch(p)), None)
 
 
 def _ancestors() -> set:
@@ -1272,13 +1347,16 @@ def _walk(flasher: dict, devices: set) -> list:
             if fds is not None:
                 user = any(t in devices for t in fds)
             elif PROBE_TOOLS.fullmatch(program):
-                serials, ports = _selections(program, prog_argv)
-                if not (serials or ports):
+                serials, ttys, busports = _selections(program, prog_argv, argv[0])
+                ours = {_node_busport(d) for d in devices} if busports else set()
+                if not (serials or ttys or (ours and None not in ours)):
                     raise ProbeCheckInconclusive(
                         f'pid {pid} ({program}): its fds are unreadable and its command line selects no probe '
-                        f'exactly, so it may hold {uid}')
+                        f'exactly{f", only bus-port {busports[-1]} while ours is unknown" if busports else ""}, '
+                        f'so it may hold {uid}')
                 # a serial naming ours matched as a token above; an exempt process is never a user here
-                user = pid not in exempt and any(os.path.realpath(p) in devices for p in ports)
+                user = pid not in exempt and (any(os.path.realpath(p) in devices for p in ttys)
+                                              or not ours.isdisjoint(busports))
         if user:
             users.append({'pid': pid, 'cmd': shlex.join(argv)})
     return users
@@ -1307,12 +1385,14 @@ def probe_users(flasher: dict) -> list:
     A process whose fds we cannot read and whose effective program (argv[0]'s basename, or a
     Python interpreter's `-m` module or script) is a probe tool (PROBE_TOOLS) counts as not ours
     only when its command line selects a different probe through an exact-scope selection
-    (_selections); otherwise the check is inconclusive. Any other process with unreadable fds is
+    (_selections); otherwise the check is inconclusive. An openocd selecting by `adapter usb location`
+    is compared with the probe's bus-port at that moment: a user when equal, whatever serial it also
+    names, inconclusive when ours is unknown. Any other process with unreadable fds is
     skipped: a non-tool of another uid holding the probe without naming it is not seen.
 
     A recognized selector naming another probe lets the check exclude that process when its fds
     are unreadable. This identifies its intended probe, not every device it currently has open:
-    OpenOCD discovery opens other candidates before comparing serials, and those opens, including
+    OpenOCD discovery opens other candidates before comparing serials or locations, and those opens, including
     ones prolonged by a stopped or stalled process, can be missed. The check gives no exclusion
     guarantee against discovery activity. A pyOCD process is never excluded this way, a
     deliberately more conservative policy.
