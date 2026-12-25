@@ -152,6 +152,15 @@ class Staged(Base):
         self.assertIn('agentrc/manifest.json', digests)
         self.assertEqual(src.portable(src.identity('staged', tree / 'agentrc', [SCRIPT])), src.portable(ident))
 
+    def test_a_destination_that_is_no_plain_directory_name_is_refused(self):
+        ident = src.identity('installed', self.inst, [SCRIPT])
+        tree = self.tmp / 'tree'
+        tree.mkdir()
+        for name in ('', '.', '..', '../x', 'a/b', '/x', str(self.tmp / 'x'), 'a\\b', 'C:x', None):
+            with self.subTest(name=name), self.assertRaisesRegex(src.SourceError, 'plain directory name'):
+                src.stage(ident, tree, name=name)
+        self.assertEqual((list(tree.iterdir()), (self.tmp / 'x').exists()), ([], False))
+
     def test_every_gap_refused(self):
         def manifest(edit, name):
             ident, staged, _ = self.stage(name)
