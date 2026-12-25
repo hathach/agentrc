@@ -59,7 +59,7 @@ class FoldTest(unittest.TestCase):
 
     def hook(self, body, name='pre-commit'):
         hook = self.repo / '.git' / 'hooks' / name
-        hook.write_text(f'#!/bin/sh\n{body}\n')
+        hook.write_text(f'#!/bin/sh\n{body}\n', newline='\n')
         hook.chmod(0o755)
 
     def state(self):
@@ -1386,15 +1386,14 @@ class FoldTest(unittest.TestCase):
         for result in (self.recover(old), self.apply(commits)):
             self.refused(result, 'cannot read what the last apply recorded', record.name)
 
-    @unittest.skipIf(os.name == 'nt', 'a Windows lock is its process\'s alone')
     def test_the_commit_a_killed_apply_left_running_keeps_its_lock(self):
         commits = self.series()
         old = self.head()
         folder, started, go = tmpdir(self), tmpdir(self) / 'started', tmpdir(self) / 'go'
         self.addCleanup(go.touch)
-        self.hook(f'''test -f hid || exit 1; touch "{started}"
-until test -e "{go}"; do sleep 0.05; done
-test -f hid || touch "{started}.torn"''')
+        self.hook(f'''test -f hid || exit 1; touch "{started.as_posix()}"
+until test -e "{go.as_posix()}"; do sleep 0.05; done
+test -f hid || touch "{started.as_posix()}.torn"''')
         groups = self.groups_file(commits)
         proc = subprocess.Popen([sys.executable, str(SCRIPT), 'apply', '--groups', groups], cwd=self.repo,
                                 env={**ENV, 'TMPDIR': str(folder)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1414,17 +1413,19 @@ test -f hid || touch "{started}.torn"''')
         self.refused(wait_for(self, recovered, seconds=60), 'the apply was cut short', f'refs/heads/task holds {old}, the old tip')
         self.assertEqual((list(folder.glob('fold-*')), Path(f'{started}.torn').exists()), ([], False))
         self.assertEqual(self.apply(commits)[0], 0)
+        self.assertEqual({p.suffix for p in (self.repo / '.git' / 'fold-commits').iterdir()}, {'.json', '.lock'})
 
-    @unittest.skipIf(os.name == 'nt', 'a Windows lock is its process\'s alone')
     def test_a_process_a_hook_left_behind_holds_no_finished_applys_lock(self):
         commits = self.series()
-        pid = tmpdir(self) / 'pid'
-        self.hook(f'sleep 60 > /dev/null 2>&1 < /dev/null & echo $! > "{pid}"')
+        go, done = tmpdir(self) / 'go', tmpdir(self) / 'done'
+        self.addCleanup(wait_for, self, done.exists, seconds=60)
+        self.addCleanup(go.touch)
+        # cd /: Windows removes no folder a process runs in
+        self.hook(f'''(cd /; until test -e "{go.as_posix()}"; do sleep 0.05; done; touch "{done.as_posix()}") \\
+> /dev/null 2>&1 < /dev/null &''')
         self.assertEqual(self.apply(commits)[0], 0)
-        left = int(pid.read_text())
-        self.addCleanup(os.kill, left, signal.SIGKILL)
         self.assertEqual(self.recover(commits[-1])[1]['outcome'], 'folded')
-        self.assertTrue(pid_alive(left))
+        self.assertFalse(done.exists())
 
     @unittest.skipIf(os.name == 'nt', 'Windows delivers no such signal to another process')
     def test_a_signal_while_a_hook_runs_refuses_and_cleans_up(self):

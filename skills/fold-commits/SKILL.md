@@ -25,8 +25,10 @@ prints the receipt if the branch moved, else refuses saying where the branch
 is, and removes the temporary worktree that run left. While it says an apply
 is still running, wait and run it again; when that does not end,
 `fuser -v` on the lock file it names shows what a hook left running: report
-it. `left` names what could not be removed. Only once it says the branch
-holds the old tip, plan again.
+it. On Windows only the apply and its git command hold the file it names:
+where a timeout or a kill ended that git too, see that no hook it started
+still runs before `recover`. `left` names what could not be removed. Only
+once it says the branch holds the old tip, plan again.
 
 ## Judgment
 

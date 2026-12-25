@@ -34,8 +34,9 @@ A SIGINT, SIGTERM or SIGHUP, unless ignored when apply started, ends the git com
 and refuses; from just before the branch moves it is ignored, so the fold ends with its receipt. Either way the
 temporary worktree is removed first, within CLEANUP seconds. A SIGKILL leaves the branch at the old or the new tip, the
 same content either way, and the locked temporary worktree. The git command it was running goes on without it, a commit
-with its hooks, and on POSIX keeps the branch's lock until it and every process it started have ended, a daemon a hook
-left included. On Windows the lock ends with apply: there, see that its git has ended before the next recover or apply.
+with its hooks, and keeps the branch held until it has ended, which it does after its hooks. On POSIX every process it
+started holds the branch too, a daemon a hook left included. On Windows git hands its hooks no such hold: where that git
+command was killed as well, see that none of its hooks still runs before the next recover or apply.
 
 recover tells a caller that got no JSON line what the apply of the groups planned on --head did: SHA is that plan's
 head. It prints the receipt apply would have when the branch and its backup are where that fold put them, else it
@@ -94,6 +95,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
 import attribution  # noqa: E402
 import windows  # noqa: E402
 
+if os.name == 'nt':
+    import msvcrt
+
 GIT_LOCATION = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
                 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX', 'GIT_NAMESPACE')
 AUTOSQUASH = re.compile(r'(?:fixup|squash|amend)! ')
@@ -126,8 +130,8 @@ def redacted(text):
 
 # signal: the first one stoppable() caught; held: from now on one is neither caught nor obeyed
 stop = SimpleNamespace(signal=None, held=False)
-# the descriptor of the lock alone() holds, which each git command run under it inherits: the lock outlives a kill of
-# this process alone for as long as that command and its hooks run
+# the descriptor that holds the branch for alone(), which each git command run under it inherits: the hold outlives a
+# kill of this process alone for as long as that command and its hooks run
 lock = SimpleNamespace(fd=None)
 
 
@@ -166,7 +170,9 @@ def tried(*argv, cwd=None, input=None, strict=False, apart=False, timeout=None):
     apart = apart or stop.held
     group = ({} if not apart else {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt'
              else {'start_new_session': True})
-    if lock.fd is not None and os.name != 'nt':
+    if lock.fd is not None and os.name == 'nt':
+        group['startupinfo'] = subprocess.STARTUPINFO(lpAttributeList={'handle_list': [msvcrt.get_osfhandle(lock.fd)]})
+    elif lock.fd is not None:
         group['pass_fds'] = (lock.fd,)
     # A file, not a pipe: communicate() called again after a timeout stops feeding one. Bytes in: a text-mode stdin
     # writes each \n as \r\n on Windows, which git's --stdin protocols refuse.
@@ -632,18 +638,46 @@ def recorded(branch):
 
 
 @contextlib.contextmanager
+def inheritable(path):
+    """path open, its descriptor for the processes started in the block; Busy while one a killed call started has it. A
+    process cannot inherit a Windows file lock (LockFileEx), but it can an open handle, and Windows removes no file that
+    is open without FILE_SHARE_DELETE, as os.open leaves it. locked() keeps every other call out meanwhile."""
+    def take():
+        path.unlink(missing_ok=True)
+        return os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        fd = windows.retry(take)
+    except PermissionError as e:
+        if e.winerror == 32:    # ERROR_SHARING_VIOLATION
+            raise Busy(str(path)) from None
+        raise
+    try:
+        os.set_inheritable(fd, True)
+        yield fd
+    finally:
+        os.close(fd)
+        with contextlib.suppress(OSError):  # the next call removes it
+            windows.retry(path.unlink)
+
+
+@contextlib.contextmanager
 def alone(record, branch):
-    """The lock beside record, which the system drops once this process, however it ends, and what a kill of it alone
-    left running have ended."""
+    """The branch held by the lock beside record, on Windows by a second file there too: the system lets go of both once
+    this process, however it ends, and the git command a kill of it alone left running have ended."""
+    path = record.with_suffix('.lock')
     with contextlib.ExitStack() as held:
         # around taking it alone: an error of the block is the block's
         try:
-            lock.fd = held.enter_context(locked(record, timeout=0)).fileno()
+            fd = held.enter_context(locked(record, timeout=0)).fileno()
+            if os.name == 'nt':
+                path = record.with_suffix('.running')
+                fd = held.enter_context(inheritable(path))
         except Busy:
             raise Refused(f"an apply on {branch}, or a git command a killed one left, is still running: it holds "
-                          f"{record.with_suffix('.lock')}") from None
+                          f"{path}") from None
         except OSError as e:
-            raise Refused(f"cannot lock {record.with_suffix('.lock')}: {e.strerror or e}") from None
+            raise Refused(f"cannot lock {path}: {e.strerror or e}") from None
+        lock.fd = fd
         try:
             yield
         finally:
