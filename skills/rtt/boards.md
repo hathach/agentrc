@@ -60,8 +60,7 @@ always pass them (`--probe` / `adapter serial`).
 - **ea4088_quickstart**: probe has no VCOM and the BSP has no UART — RTT is
   the ONLY console; measured there: 6/6 JLinkExe attaches, boot burst
   delivered, 24.6 KiB/s drain; in TinyUSB the HIL suite runs its
-  device_info-class tests over this console (the cdc/msc-fixture host tests
-  don't speak RTT yet).
+  host tests over this console, the cdc/msc-fixture ones included.
   NEVER point OpenOCD at this J-Link-firmware probe (jaylink knocks it off
   USB; physical replug). JLinkGDBServer never finds the CB headless on this
   part; JLinkRTTLogger 0/6.
