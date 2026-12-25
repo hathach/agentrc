@@ -1177,11 +1177,12 @@ class EvidenceTest(unittest.TestCase):
         (self.repo / 'b.txt').write_text('staged beside\n')
         self.git('add', 'b.txt')
         index = self.git('ls-files', '-s')
-        for name, text, covers in (('a.txt', 'trailing \n', ['indexed']), ('new.txt', 'trailing \n', ['indexed']),
-                                   ('a.txt', 'clean\n', ['staged', 'indexed']),
-                                   ('new.txt', 'clean\n', ['staged', 'indexed'])):
+        # bytes: git's whitespace check takes the \r of a text-mode line end on Windows for trailing whitespace
+        for name, text, covers in (('a.txt', b'trailing \n', ['indexed']), ('new.txt', b'trailing \n', ['indexed']),
+                                   ('a.txt', b'clean\n', ['staged', 'indexed']),
+                                   ('new.txt', b'clean\n', ['staged', 'indexed'])):
             with self.subTest(name, text=text):
-                (self.repo / name).write_text(text)
+                (self.repo / name).write_bytes(text)
                 self.evidence.unlink(missing_ok=True)
                 out = self.run_script(f'--evidence={self.evidence}', name)[1]
                 self.assertEqual((out['covers'], out['passed'], out['baselineFailed']),
@@ -1190,7 +1191,7 @@ class EvidenceTest(unittest.TestCase):
                 (self.repo / name).unlink()
                 self.git('restore', '--source=HEAD', '--', 'a.txt')
         self.git('reset', '-q', '--hard')
-        (self.repo / 'a.txt').write_text('clean\n')
+        (self.repo / 'a.txt').write_bytes(b'clean\n')
         self.prove()
         line = self.commit(f'--evidence={self.evidence}', 'a.txt')[1]
         self.assertTrue(line['committed'], 'the private index is no part of the environment the evidence binds')
