@@ -1280,7 +1280,9 @@ class EvidenceTest(unittest.TestCase):
                 ran, line = self.runs(), self.commit(f'--evidence={self.evidence}', 'a.txt', env=then)[1]
                 self.assertEqual((line['committed'], self.runs()), (False, ran), line)
                 self.assertIn({'added': 'NEW', 'removed': 'TOKEN', 'changed': 'CHECK_MODE'}[why], line['detail'])
-        call = dict.fromkeys(('_', 'SHLVL', 'PWD', 'OLDPWD', '__CLAUDE_CC_COMMAND_TEXT'), 'other')
+        # a job's mark as Windows' os.environ has it, its id in upper case
+        mark = f'{hooks.detached.MARK}0123456789ABCDEF'
+        call = dict.fromkeys(('_', 'SHLVL', 'PWD', 'OLDPWD', '__CLAUDE_CC_COMMAND_TEXT', mark), 'other')
         line = self.commit(f'--evidence={self.evidence}', 'a.txt', env={**secret, **call})[1]
         self.assertTrue(line['committed'], line)
 

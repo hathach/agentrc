@@ -169,9 +169,9 @@ USAGE = ('usage: hooks.py [--env NAME=VALUE ...] [--deadline-seconds N] [--evide
 # Where a job has its runs keep their temporary files, so its runner can remove what a kill left; None: the temp dir.
 SCRATCH = None
 # The inherited variables evidence leaves out: what a shell sets anew per call or directory, the text of Claude Code's own
-# command, a relay's files for one script, and detached.py's mark on the job that ran the hooks.
+# command, a relay's files for one script, and detached.py's mark on the job that ran the hooks, in upper case on Windows.
 PER_CALL = re.compile(r'(?:_|SHLVL|PWD|OLDPWD|__CLAUDE_CC_COMMAND_TEXT|AGENTRC_EMIT.*|AGENTRC_STDIN.*'
-                      rf'|{detached.MARK}[0-9a-f]+)\Z')
+                      rf'|{detached.MARK}[0-9a-fA-F]+)\Z')
 # The hook types besides pre-commit a `git commit` runs, all under its one SKIP.
 LATER_STAGES = ('prepare-commit-msg', 'commit-msg', 'post-commit')
 # In every hook script `pre-commit install` writes, whose INSTALL_PYTHON and ARGS lines name what it runs.
