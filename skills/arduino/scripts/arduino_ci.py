@@ -276,7 +276,7 @@ def firmware_sketch(rec, board, example, src, tree, image):
     if not isinstance(headers, list) or not all(isinstance(h, dict) and isinstance(h.get('counterpart'), str) and
                                                 isinstance(h.get('matches'), bool) for h in headers):
         raise Refused(f'{name}: malformed foreignHeaders')
-    build_dir = f'build/hil/{board}/{name}'
+    build_dir = f'build/hil/{board}/{R.B.build_key(example)}'
     odd = [f for f in s['sha256'] if f.rpartition('/')[0] != build_dir or not isinstance(s['sha256'][f], str) or
            not (f.endswith(('.elf', '.hex', '.bin')) or f.endswith('/flash_args'))]
     if odd:

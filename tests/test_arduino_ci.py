@@ -744,6 +744,27 @@ class FirmwareOnly(Checkout):
                 self.write_record()
                 self.assertRefused(why)
 
+    def test_a_cores_hil_sketch_under_a_sketch_root_is_taken_from_the_dir_its_build_wrote(self):
+        """#686: build_all names that dir by the sketch's whole path, the record keys it on the basename."""
+        example, elf = 'libraries/USB/examples/scan', elf32(0x4000)
+        root = fake.core(self.tmp / 'core')
+        profile = fake.core_profile(root, self.agentrc, HIL_SKETCHES={'device': (example,)})
+        tree = self.tmp / 'taken'
+
+        def compiled(board, sketch, build_dir, *a):
+            build_dir.mkdir(parents=True)
+            (build_dir / 'scan.ino.elf').write_bytes(elf)
+            return {'board': board, 'example': sketch, 'buildDir': R.B.rel(build_dir)}
+        with mock.patch.object(R.B, 'P', profile), mock.patch.object(C, 'P', mock.Mock(BUILD=profile)), \
+                mock.patch.object(R.B, 'compile_sketch', compiled):
+            (built,) = R.B.build_all(1, {'rig_m4': [example]}, root / 'build/hil', [], {})
+            at = built['buildDir']
+            rec = {'sketches': {'scan': {'fqbn': R.B.fqbn('rig_m4', example), 'vidPid': '239a:cafe',
+                                         'sha256': {f'{at}/scan.ino.elf': hashlib.sha256(elf).hexdigest()}}}}
+            name, entry = C.firmware_sketch(rec, 'rig_m4', example, root, tree, 'elf')
+        self.assertEqual((at, name, entry['buildDir']), ('build/hil/rig_m4/libraries--USB--examples--scan', 'scan', at))
+        self.assertEqual((tree / at / 'scan.ino.elf').read_bytes(), elf)
+
     def test_refuses_a_file_the_image_does_not_use(self):
         elf = elf32(self.BP.BOARDS[BOARD]['span'][0])
         for extra in ('extra.elf', 'flash_args', 'app.bin'):
