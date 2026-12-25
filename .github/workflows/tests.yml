@@ -71,7 +71,8 @@ jobs:
         run: shellcheck -S warning skills/hil-farm-setup/scripts/*.sh skills/hil-farm-setup/scripts/fw/*.sh
       - name: optional tools found
         run: python -c "import shutil; [print(t, shutil.which(t)) for t in 'python node git bash jq awk pdfinfo pdftotext tshark editcap capinfos openocd kicad-cli xvfb-run pre-commit'.split()]"
-      - run: python -X utf8 -m pytest -n 8 --dist worksteal -p no:cacheprovider --durations=20 --shard ${{ matrix.shard }}/${{ matrix.shards }} tests
+      # -P and no plugin autoload: BUILD.md says why
+      - run: python -X utf8 -P -m pytest --disable-plugin-autoload -p xdist -n 8 --dist worksteal -p no:cacheprovider --durations=20 --shard ${{ matrix.shard }}/${{ matrix.shards }} tests
 
   # the one check the branch ruleset requires: red unless every job in needs succeeded, so a new job joins needs
   ci-ok:

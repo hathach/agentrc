@@ -9,6 +9,12 @@ def pytest_configure(config):
     # before xdist starts its workers, which inherit the environment but not the controller's -X utf8
     os.environ['PYTHONUTF8'] = '1'
     import helpers  # noqa: F401  drops git's location variables (GIT_LOCATION) before xdist starts its workers
+    # a worker is a `python -c`, which would import a pytest.py of the checkout before the installed one (#661); its
+    # tests' own scripts import their neighbours, so they run without
+    if hasattr(config, 'workerinput'):
+        os.environ.pop('PYTHONSAFEPATH', None)
+    elif config.getoption('tx', None):
+        os.environ['PYTHONSAFEPATH'] = '1'
 
 
 def pytest_addoption(parser):
