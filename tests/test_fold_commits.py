@@ -1329,8 +1329,8 @@ class FoldTest(unittest.TestCase):
         with mock.patch.dict(os.environ, ENV, clear=True), contextlib.chdir(self.repo):
             record = fold.recorded('task')[1]
             with fold.alone(record, 'task'):
-                self.refused(self.recover(old), 'an apply on task is still running')
-                self.refused(self.apply(commits), 'an apply on task is still running')
+                self.refused(self.recover(old), 'an apply on task, or a git command a killed one left, is still running')
+                self.refused(self.apply(commits), 'an apply on task, or a git command a killed one left, is still running')
         self.assertEqual(self.apply(commits)[0], 0)
 
     def test_only_an_error_of_taking_the_lock_is_the_locks(self):
@@ -1353,6 +1353,46 @@ class FoldTest(unittest.TestCase):
         self.git('reset', '-q', '--hard', old)
         for result in (self.recover(old), self.apply(commits)):
             self.refused(result, 'cannot read what the last apply recorded', record.name)
+
+    @unittest.skipIf(os.name == 'nt', 'a Windows lock is its process\'s alone')
+    def test_the_commit_a_killed_apply_left_running_keeps_its_lock(self):
+        commits = self.series()
+        old = self.head()
+        folder, started, go = tmpdir(self), tmpdir(self) / 'started', tmpdir(self) / 'go'
+        self.addCleanup(go.touch)
+        self.hook(f'''test -f hid || exit 1; touch "{started}"
+until test -e "{go}"; do sleep 0.05; done
+test -f hid || touch "{started}.torn"''')
+        groups = self.groups_file(commits)
+        proc = subprocess.Popen([sys.executable, str(SCRIPT), 'apply', '--groups', groups], cwd=self.repo,
+                                env={**ENV, 'TMPDIR': str(folder)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            wait_for(self, started.exists, seconds=60)
+        finally:
+            proc.kill()
+            proc.wait()
+        for result in (self.recover(old), self.apply(commits)):
+            self.refused(result, 'an apply on task, or a git command a killed one left, is still running')
+        self.assertEqual(len(list(folder.glob('fold-*'))), 1)
+        go.touch()
+
+        def recovered():
+            result = self.recover(old, hook_moves=True)
+            return 'still running' not in result[1]['error'] and result
+        self.refused(wait_for(self, recovered, seconds=60), 'the apply was cut short', f'refs/heads/task holds {old}, the old tip')
+        self.assertEqual((list(folder.glob('fold-*')), Path(f'{started}.torn').exists()), ([], False))
+        self.assertEqual(self.apply(commits)[0], 0)
+
+    @unittest.skipIf(os.name == 'nt', 'a Windows lock is its process\'s alone')
+    def test_a_process_a_hook_left_behind_holds_no_finished_applys_lock(self):
+        commits = self.series()
+        pid = tmpdir(self) / 'pid'
+        self.hook(f'sleep 60 > /dev/null 2>&1 < /dev/null & echo $! > "{pid}"')
+        self.assertEqual(self.apply(commits)[0], 0)
+        left = int(pid.read_text())
+        self.addCleanup(os.kill, left, signal.SIGKILL)
+        self.assertEqual(self.recover(commits[-1])[1]['outcome'], 'folded')
+        self.assertTrue(pid_alive(left))
 
     @unittest.skipIf(os.name == 'nt', 'Windows delivers no such signal to another process')
     def test_a_signal_while_a_hook_runs_refuses_and_cleans_up(self):

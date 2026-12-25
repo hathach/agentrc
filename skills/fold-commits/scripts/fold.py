@@ -33,15 +33,17 @@ branch while apply runs: a push landing after that second plan is not seen.
 A SIGINT, SIGTERM or SIGHUP, unless ignored when apply started, ends the git command running, a commit with its hooks,
 and refuses; from just before the branch moves it is ignored, so the fold ends with its receipt. Either way the
 temporary worktree is removed first, within CLEANUP seconds. A SIGKILL leaves the branch at the old or the new tip, the
-same content either way, and the locked temporary worktree.
+same content either way, and the locked temporary worktree. The git command it was running goes on without it, a commit
+with its hooks, and on POSIX keeps the branch's lock until it and every process it started have ended, a daemon a hook
+left included. On Windows the lock ends with apply: there, see that its git has ended before the next recover or apply.
 
 recover tells a caller that got no JSON line what the apply of the groups planned on --head did: SHA is that plan's
 head. It prints the receipt apply would have when the branch and its backup are where that fold put them, else it
 refuses, with apply's own error if it had one and where the branch is. It reads the record apply keeps for each branch
 under fold-commits/ in the common git directory, written before the temporary worktree is made, again before the branch
 moves and at the end, and removes what a killed run left: only a worktree with the lock reason that run gave it. It
-refuses while an apply on the branch still runs. The next apply on the branch replaces the record, removing first what
-it names.
+refuses while an apply on the branch, or what a killed one left running, still runs. The next apply on the branch
+replaces the record, removing first what it names.
 
 Refused, with nothing changed: a detached HEAD, staged or unstaged changes to tracked files outside .idea/, a remote
 that cannot be fetched, a place pushes go that cannot be listed or fetched from, or that insteadOf rewrites to another
@@ -58,8 +60,8 @@ the script cannot prove is left to the user; what a hook reads outside that fold
 worktree that would run another hooks folder than the checkout for any group's commit (a conditional include, a hook
 that sets core.hooksPath), a hooks path, the name of a remote or of a ref the fold reads, a fetch refspec, or a commit's
 author or message once git re-encodes it, that is not UTF-8, a given message UTF-8 cannot encode (a lone surrogate),
-another apply still running on the branch, and git's location variables set (GIT_DIR, GIT_INDEX_FILE, ...: a hook's
-environment).
+another apply, or what a killed one left, still running on the branch, and git's location variables set (GIT_DIR,
+GIT_INDEX_FILE, ...: a hook's environment).
 
 stdout ends with one JSON line. plan: {"outcome": "planned" | "nothing", "branch", "base", "head", "onto", "commits":
 [{"sha", "subject", "author", "date", "paths"}], "remotes", "alsoOn"}, onto the parent the range would be rebuilt on,
@@ -109,6 +111,9 @@ class Refused(Exception):
 
 # signal: the first one stoppable() caught; held: from now on one is neither caught nor obeyed
 stop = SimpleNamespace(signal=None, held=False)
+# the descriptor of the lock alone() holds, which each git command run under it inherits: the lock outlives a kill of
+# this process alone for as long as that command and its hooks run
+lock = SimpleNamespace(fd=None)
 
 
 @contextlib.contextmanager
@@ -146,6 +151,8 @@ def tried(*argv, cwd=None, input=None, strict=False, apart=False, timeout=None):
     apart = apart or stop.held
     group = ({} if not apart else {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt'
              else {'start_new_session': True})
+    if lock.fd is not None and os.name != 'nt':
+        group['pass_fds'] = (lock.fd,)
     # A file, not a pipe: communicate() called again after a timeout stops feeding one. Bytes in: a text-mode stdin
     # writes each \n as \r\n on Windows, which git's --stdin protocols refuse.
     with tempfile.TemporaryFile() if input is not None else contextlib.nullcontext() as stdin:
@@ -612,16 +619,21 @@ def recorded(branch):
 
 @contextlib.contextmanager
 def alone(record, branch):
-    """The lock beside record, which the system drops with the process that holds it, however that ends."""
+    """The lock beside record, which the system drops once this process, however it ends, and what a kill of it alone
+    left running have ended."""
     with contextlib.ExitStack() as held:
         # around taking it alone: an error of the block is the block's
         try:
-            held.enter_context(locked(record, timeout=0))
+            lock.fd = held.enter_context(locked(record, timeout=0)).fileno()
         except Busy:
-            raise Refused(f"an apply on {branch} is still running: it holds {record.with_suffix('.lock')}") from None
+            raise Refused(f"an apply on {branch}, or a git command a killed one left, is still running: it holds "
+                          f"{record.with_suffix('.lock')}") from None
         except OSError as e:
             raise Refused(f"cannot lock {record.with_suffix('.lock')}: {e.strerror or e}") from None
-        yield
+        try:
+            yield
+        finally:
+            lock.fd = None
 
 
 def save(record, run):

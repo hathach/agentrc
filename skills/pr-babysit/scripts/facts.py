@@ -188,7 +188,8 @@ class Busy(Unusable):
 @contextmanager
 def locked(path, timeout=None):
     """path's .lock beside it held exclusively for the block, waiting while another process holds it: for good, or up
-    to timeout seconds, then Busy."""
+    to timeout seconds, then Busy. Yields the lock's file: a process given its descriptor on POSIX keeps the lock past
+    this one's kill, never past the block's end."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_suffix('.lock')
     deadline = None if timeout is None else time.monotonic() + timeout
@@ -205,7 +206,11 @@ def locked(path, timeout=None):
                     break
                 except BlockingIOError:
                     wait()
-            yield
+            try:
+                yield fd
+            finally:
+                # Not left to the close: a process that inherited the descriptor would go on holding it.
+                fcntl.flock(fd, fcntl.LOCK_UN)
         else:
             # msvcrt locks are mandatory and per handle: lock a byte past the content; LK_LOCK gives up after ~10 s.
             os.lseek(fd.fileno(), 1 << 30, os.SEEK_SET)
@@ -218,7 +223,7 @@ def locked(path, timeout=None):
                         raise
                     wait()
             try:
-                yield
+                yield fd
             finally:
                 # Windows may release a closed handle's lock only after a delay.
                 os.lseek(fd.fileno(), 1 << 30, os.SEEK_SET)
