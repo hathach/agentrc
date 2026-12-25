@@ -411,6 +411,38 @@ class FoldTest(unittest.TestCase):
                 for each in ((key, value), *more):
                     self.git('config', '--unset', each[0])
 
+    def test_a_refusal_holds_no_password_of_a_url(self):
+        # git's own words: of an unescaped / the part before it is the host, named again after the URL
+        for said, want in (
+                ("could not read Password for 'https://SECRET@h.io': terminal prompts disabled",
+                 "could not read Password for 'https://***@h.io': terminal prompts disabled"),
+                ("unable to access 'https://ci:SEC@RET@h.io/r/': Could not resolve host: h.io",
+                 "unable to access 'https://***@h.io/r/': Could not resolve host: h.io"),
+                ("unable to access 'https://ci:SEC'RET@h.io/r/': no", "unable to access 'https://***@h.io/r/': no"),
+                ("unable to access 'https://SEC/RET@h.io/r/': Could not resolve host: SEC",
+                 "unable to access 'https://***@h.io/r/': Could not resolve host: ***"),
+                ("unable to access 'https://ci:12/RET@h.io/r/': Failed to connect to ci port 12 after 9 ms",
+                 "unable to access 'https://***@h.io/r/': Failed to connect to *** port *** after 9 ms"),
+                ("https://h.io/a failed\nmail me@h.io", "https://h.io/a failed\nmail me@h.io")):
+            with self.subTest(said):
+                self.assertEqual(str(fold.Refused(said)), want)
+        self.series()
+        for key, what in (('remote.origin.url', 'cannot fetch origin'),
+                          ('remote.origin.pushurl', 'cannot list where a push to origin goes')):
+            with self.subTest(key):
+                before = self.git('config', '--get', 'remote.origin.url').strip()
+                self.git('config', key, 'https://ci:SEC/RET@127.0.0.1/r')   # refused for its port, nothing connected to
+                code, out = self.plan()
+                self.git('config', 'remote.origin.url', before)
+                self.refused((code, out), what, "unable to access 'https://***@127.0.0.1/r/'")
+                self.assertNotRegex(out['error'], 'SEC|RET')
+
+    def test_a_refusal_naming_the_command_holds_no_password_either(self):
+        with mock.patch.dict(os.environ, ENV, clear=True), contextlib.chdir(self.repo), \
+                self.assertRaisesRegex(fold.Refused, r'^git rev-parse --verify https://\*\*\*@host/r: fatal: ') as raised:
+            fold.git('rev-parse', '--verify', 'https://ci:SECRET@host/r')
+        self.assertNotIn('SECRET', str(raised.exception))
+
     def test_a_remote_whose_refspec_leaves_the_pushed_branch_out_protects_it(self):
         commits = self.series()
         fork = self.bare('fork.git')

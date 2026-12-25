@@ -98,6 +98,7 @@ GIT_LOCATION = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 
                 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX', 'GIT_NAMESPACE')
 AUTOSQUASH = re.compile(r'(?:fixup|squash|amend)! ')
 SHA = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
+LOGIN = re.compile(r'(?<=://)\S+(?=@)')
 KEPT = 20   # lines of a failed command's output a refusal quotes
 SIGNALS = [getattr(signal, name) for name in ('SIGINT', 'SIGTERM', 'SIGHUP') if hasattr(signal, name)]
 POLL = 0.2      # seconds between looks for a stop signal while a git command runs
@@ -107,6 +108,20 @@ CLEANUP = 20    # seconds the removal of the temporary worktree may take
 
 class Refused(Exception):
     left = ()   # what fold's cleanup could not remove
+
+    def __init__(self, why):
+        super().__init__(redacted(why))     # git's words, or a command's arguments, may hold a URL's password
+
+
+def redacted(text):
+    """text with what each URL in it holds before an @, a password or token, as ***. git ends the host at an unescaped /
+    in one, so what precedes that is a host and a port to it, which its error names again."""
+    named = {part for login in LOGIN.findall(text) if '/' in login
+             for part in re.split('[:@]', login.split('/')[0]) if part}
+    text = LOGIN.sub('***', text)
+    for part in named:
+        text = re.sub(rf'(?<!\w){re.escape(part)}(?!\w)', '***', text)
+    return text
 
 
 # signal: the first one stoppable() caught; held: from now on one is neither caught nor obeyed
@@ -350,8 +365,7 @@ def read_url(url):
 
 def listed(source, what):
     """The objects the refs at source point at that this repository has, once what its branches and tags hold is fetched
-    into no ref: one unknown here may be built on commits of this branch. The refusals name what, never the URL, which
-    can hold a password."""
+    into no ref: one unknown here may be built on commits of this branch. The refusals name what, not the URL."""
     found = tried('ls-remote', '--', source)
     if found.returncode:
         raise Refused(f'cannot list where {what} goes, so what it holds is unknown: {said(found)}')
