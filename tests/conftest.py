@@ -1,6 +1,7 @@
-"""pytest only (unittest discover never loads this): the workers' environment, and `--shard i/k`, which runs every
-k-th test by node id, so k CI jobs split the suite between them."""
+"""pytest only (unittest discover never loads this): the workers' environment, unittest's module cleanups, and
+`--shard i/k`, which runs every k-th test by node id, so k CI jobs split the suite between them."""
 import os
+import unittest
 
 import pytest
 
@@ -15,6 +16,15 @@ def pytest_configure(config):
         os.environ.pop('PYTHONSAFEPATH', None)
     elif config.getoption('tx', None):
         os.environ['PYTHONSAFEPATH'] = '1'
+
+
+@pytest.fixture(scope='module', autouse=True)
+def module_cleanups():
+    """Run what a module gave unittest.addModuleCleanup or enterModuleContext, which pytest never does: a patched
+    os.environ would last into the worker's next modules. A conftest fixture is set up before pytest's own for
+    setUpModule, so this runs after tearDownModule, and after a setUpModule that raised, as in unittest."""
+    yield
+    unittest.doModuleCleanups()
 
 
 def pytest_addoption(parser):

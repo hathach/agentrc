@@ -1,5 +1,6 @@
 """The suite's three commands (BUILD.md, the pre-commit hook, CI) load no pytest plugin or pytest.py a file in the
-checkout plants (#661), each run here as written on a scratch suite carrying this repository's conftest.py."""
+checkout plants (#661), each run here as written on a scratch suite carrying this repository's conftest.py, which also
+keeps one module's cleanups from leaking into the next."""
 import os
 import re
 import shlex
@@ -25,6 +26,61 @@ import sys
 print('SHADOWED', file=sys.stderr, flush=True)
 sys.exit(3)
 '''
+CLEANUPS = {   # run in this order by one worker; test_it.py, after them, registers none
+    'test_a_passes.py': '''
+import unittest
+from helpers import events
+
+
+def setUpModule():
+    unittest.addModuleCleanup(events.append, 'cleanup')
+
+
+def tearDownModule():
+    events.append('tearDownModule')
+
+
+def test_it():
+    assert events == []
+''',
+    'test_b_fails_halfway.py': '''
+import unittest
+from helpers import events
+
+
+def setUpModule():
+    unittest.addModuleCleanup(events.append, 'halfway')
+    raise RuntimeError('setUpModule failed')
+
+
+def test_it():
+    pass
+''',
+    'test_c_cleanup_raises.py': '''
+import unittest
+from helpers import events
+
+
+def fail():
+    raise RuntimeError('cleanup failed')
+
+
+def setUpModule():
+    unittest.addModuleCleanup(events.append, 'after the raise')
+    unittest.addModuleCleanup(fail)
+
+
+def test_it():
+    assert events == ['tearDownModule', 'cleanup', 'halfway']
+''',
+    'test_d_sees_them_all.py': '''
+from helpers import events
+
+
+def test_it():
+    assert events == ['tearDownModule', 'cleanup', 'halfway', 'after the raise']
+''',
+}
 
 
 def setUpModule():
@@ -94,6 +150,14 @@ class Isolation(unittest.TestCase):
         for name, done in self.run_all('-n', '0'):
             with self.subTest(name):
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_a_modules_cleanups_run_before_the_next_module_as_unittest_runs_them(self):
+        (self.top / 'tests' / 'helpers.py').write_text('events = []\n')
+        for name, text in CLEANUPS.items():
+            (self.top / 'tests' / name).write_text(text)
+        _, done = next(self.run_all('-n', '0'))
+        self.assertRegex(done.stdout, r'(?m)^=*\s*5 passed, 2 errors', done.stdout + done.stderr)
+        self.assertRegex(done.stdout, r'(?m)^E +RuntimeError: cleanup failed')
 
 
 if __name__ == '__main__':
