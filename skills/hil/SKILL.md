@@ -567,7 +567,8 @@ blocker.
   operator or its caller retries. Keep every attempt's report; a clean retry
   never erases an earlier run-level failure. An eligible retry that fails then
   passes reads as a pass marked flaky, quoting both reports, or as not-run
-  while a test the failed attempt skipped has not run since.
+  while a test the failed attempt skipped has not run since. A failed row
+  without `cells` gets no such check: read that attempt's skips.
 - `locked` is an admission refusal, not a test failure: admit again once the
   holder releases, within the budget, or report the board not covered, naming
   the holder.

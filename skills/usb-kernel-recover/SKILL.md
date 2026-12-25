@@ -193,7 +193,8 @@ openocd -c "tcl_port disabled" -c "gdb_port disabled" -c "telnet_port disabled" 
 
 For an ST-LINK, this rung's first openocd command (not the `catch halt` one, which is the RP2350's) with
 `-f interface/stlink.cfg` in its `<flasher args>`, never `STM32_Programmer_CLI sn=`, which can reset another
-ST-LINK's board. Only a board on the `stlink` flasher uses it, under the `hil` skill's Flashers rule.
+ST-LINK's board. The exception is a board whose recovery flasher is `stlink` (`hil` skill, Flashers): it resets
+through `STM32_Programmer_CLI`.
 
 Any other runs only behind the shield (section 2), then unshield. For a J-Link board without a `flasher_recover`,
 one script shields, runs JLinkExe only if that took, and unshields on every way out, an interrupt's included:
@@ -231,7 +232,7 @@ DWC2** — measured 2026-08-16 on stm32f407disco: `r; g` gave
 project's harness automates it (the contract's Recovery names the flags). Delivery
 must be convoy-safe: **openocd pinned with `vid_pid`** or over `interface/jlink.cfg` or
 `interface/stlink.cfg` (as in Reset above), or esptool (`-p <ttyACM>`); `STM32_Programmer_CLI`
-only as in Reset above.
+only for the `stlink` boards excepted there.
 JLinkExe needs the shield (section 2).
 A harness may also send Reset_TT to a full- or low-speed device's hub before a flash;
 that is the harness's own pre-flash lever, not a rung here.
