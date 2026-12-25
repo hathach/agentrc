@@ -86,6 +86,7 @@ _META_TYPES = {'version': int, 'body_schema': str, 'body_version': int, 'attempt
                'selection': list, 'host': str, 'roster': dict}
 _META_OPTIONAL = {'build': dict, 'legacy_text': str}
 _ROW_KEYS = {'board', 'verdict', 'detail', 'evidence'}
+CELL_STATES = ('pass', 'fail', 'skip')
 
 
 class ReportError(Exception):
@@ -962,7 +963,8 @@ def _validation(schema: BodySchema) -> None:
 
 def apply_run_rules(schema: BodySchema, requested: list, rows: list, termination: str, caveat: str) -> dict:
     """One attempt's verdict from the project's rows, one {board, verdict, detail, evidence}
-    per requested board (`hil` skill, Verdicts): a missing row is a blocker; an abort or
+    per requested board (`hil` skill, Verdicts), with an optional `cells`, {test: CELL_STATES
+    entry} of what this attempt ran or skipped: a missing row is a blocker; an abort or
     timeout makes every board a blocker; no selection leaves every non-blocker board
     not-run, a board without a row too; any other run-level caveat denies a pass, as an inconclusive run (blocker).
     No requested board is not-run, never a pass."""
@@ -975,8 +977,11 @@ def apply_run_rules(schema: BodySchema, requested: list, rows: list, termination
         raise ValueError(f'requested boards must be distinct names: {requested}')
     got = {}
     for r in rows:
-        if not isinstance(r, dict) or set(r) != _ROW_KEYS:
-            raise ValueError(f'a row has exactly {sorted(_ROW_KEYS)}: {r!r}')
+        if not isinstance(r, dict) or set(r) - {'cells'} != _ROW_KEYS:
+            raise ValueError(f'a row has exactly {sorted(_ROW_KEYS)}, and may have cells: {r!r}')
+        cells = r.get('cells', {})
+        if not isinstance(cells, dict) or not all(isinstance(k, str) and v in CELL_STATES for k, v in cells.items()):
+            raise ValueError(f'row {r["board"]!r}: cells maps a test to one of {CELL_STATES}')
         if r['verdict'] not in VERDICTS or not isinstance(r['detail'], str) or \
                 not (isinstance(r['evidence'], list) and all(isinstance(e, str) for e in r['evidence'])):
             raise ValueError(f'row {r["board"]!r}: verdict one of {VERDICTS}, detail a string, evidence a list of strings')
@@ -1019,7 +1024,9 @@ def sequence_verdict(schema: BodySchema, requested: list, chain: list) -> dict:
     reads every attempt's whole run. An earlier blocker stands; only an eligible
     fail-then-pass is a pass, marked flaky, citing both attempts, and only when it is the
     board's one fail so far; a fail that was not retryable, or a second fail, stays unresolved
-    for the rest of the sequence. An attempt that left the board not-run (locked, say) uses no
+    for the rest of the sequence. A test the failed attempt skipped (its row's `cells`) and neither the
+    retry nor a later attempt ran leaves the board not-run instead of that pass. An attempt that left
+    the board not-run (locked, say) uses no
     retry: a later retry still answers the fail. A missing, corrupt, unsupported or mismatched
     attempt in the chain denies every pass; a withdrawn one ended without a report, so every
     requested board is a blocker."""
@@ -1031,6 +1038,7 @@ def sequence_verdict(schema: BodySchema, requested: list, chain: list) -> dict:
         verdict, flaky, retried, detail, evidence, seen = None, False, False, 'not run in any attempt', [], []
         sticky = False   # a fail no later pass may clear
         before = failed = None   # the previous attempt; the one whose fail a retry answers
+        skipped, owed = '', set()   # the attempt a flaky pass answers; its skips not run since
         for c in chain:
             mine = next((r for r in (c.run or {}).get('rows', []) if r['board'] == b), None)
             unexercised = mine is not None and mine['verdict'] == 'not-run' and verdict == 'fail'
@@ -1045,6 +1053,9 @@ def sequence_verdict(schema: BodySchema, requested: list, chain: list) -> dict:
                 elif v == 'pass' and verdict == 'fail':
                     if is_retry and not retried and not sticky:
                         verdict, flaky = 'pass', True
+                        skipped = failed.attempt_id
+                        owed = {t for r in failed.run['rows'] if r['board'] == b
+                                for t, state in r.get('cells', {}).items() if state == 'skip'}
                         evidence = evidence + [f'{c.attempt_id}: {e}' for e in mine['evidence']]
                         detail = f'flaky: failed in {failed.attempt_id} ({detail}), passed on retry {c.attempt_id}'
                     else:
@@ -1060,6 +1071,7 @@ def sequence_verdict(schema: BodySchema, requested: list, chain: list) -> dict:
                 if v == 'fail' and (was == 'fail' or retried):
                     sticky = True
                 retried = retried or is_retry
+                owed -= {t for t, state in mine.get('cells', {}).items() if state != 'skip'}
             if not unexercised:
                 failed = c
             before = c
@@ -1072,6 +1084,9 @@ def sequence_verdict(schema: BodySchema, requested: list, chain: list) -> dict:
         elif verdict == 'pass' and broken:
             verdict, flaky = 'blocker', False
             detail = 'earlier evidence unavailable: ' + '; '.join(f'{x["attempt_id"]} {x["outcome"]}' for x in broken)
+        elif flaky and owed:
+            verdict, flaky = 'not-run', False
+            detail += f'; skipped in {skipped} and not run since: {", ".join(sorted(owed))}'
         rows.append({'board': b, 'verdict': verdict, 'flaky': flaky, 'detail': detail,
                      'evidence': evidence, 'attempts': seen})
     current = chain[-1].run if chain else None
