@@ -511,9 +511,11 @@ def checked(message, n, owed, trailed):
         raise Refused(f'group {n}: its message credits an agent or links a session: {credit}')
     if dropped := [line for who, line in owed.items() if who not in people(message)]:
         raise Refused(f"group {n}: its message drops a person its commits credit: {'; '.join(dropped)}")
-    if trailed and (misplaced := [line for who, line in trailed.items() if who not in trailers(message)]):
-        raise Refused(f'group {n}: its message credits a person where git reads no trailer: '
-                      f"{'; '.join(misplaced)}; end the message with a paragraph of trailers alone")
+    if trailed:
+        read = trailers(message)
+        if misplaced := [line for who, line in trailed.items() if who not in read]:
+            raise Refused(f'group {n}: its message credits a person where git reads no trailer: '
+                          f"{'; '.join(misplaced)}; end the message with a paragraph of trailers alone")
     return message
 
 
