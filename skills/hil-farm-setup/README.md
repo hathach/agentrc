@@ -71,7 +71,7 @@ while a runner runs, and applies:
    ```
 
    The script packs the tree reproducibly and refuses one that does not hash to the pin. The farm fetches every other
-   input itself. Only the deprecated `stlink` flasher uses this tool, and the pin goes with it (agentrc#675).
+   input itself.
 3. On the host, as the admin, clone this repository as root at the commit to deploy, so no other user can change what
    root runs:
 
