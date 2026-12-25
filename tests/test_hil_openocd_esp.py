@@ -31,7 +31,7 @@ import warnings
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import cut_comm_stat, guard_survivors, proc_open  # noqa: E402
+from helpers import cut_comm_stat, guard_survivors, proc_open, wait_for  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'skills' / 'hil' / 'scripts'
@@ -3487,12 +3487,6 @@ class CrashPoints(SessionCase):
         self.assertEqual(r.returncode, -signal.SIGKILL, r.stderr)
         return str(next(self.work.glob('hil_openocd_esp_*'), self.work) / 'receipt.json')
 
-    def eventually(self, ready, what):
-        deadline = time.monotonic() + 20
-        while not ready():
-            self.assertLess(time.monotonic(), deadline, what)
-            time.sleep(0.02)
-
     def assertRefused(self, *named):
         """The next take starts nothing, naming what is left."""
         servers = self.pids()
@@ -3511,7 +3505,7 @@ class CrashPoints(SessionCase):
 
     def test_a_server_with_no_receipt_yet_refuses_and_its_argv_names_the_listed_dir(self):
         path = self.crash(self.SPAWN.format(', after=True'))
-        self.eventually(self.pids, 'the server never ran')
+        wait_for(self, self.pids, 'the server never ran', 20)
         self.assertRefused(path)
         with self.assertRaises(FileNotFoundError):
             self.end(path)
@@ -3568,7 +3562,7 @@ class CrashPoints(SessionCase):
                 self.crash(f"def write(path, rec):\n    {wait}\n    raise OSError(28, 'No space left on device')\n"
                            "oe.esp_session.write_receipt = write\n"
                            "kill_at(oe, 'latch', lambda serial, op, what: op is not None)", **env)
-                self.eventually(self.pids, 'the server never ran')
+                wait_for(self, self.pids, 'the server never ran', 20)
                 self.assertRefused(named)
                 self.reap()
                 self.events_file.unlink()
@@ -3609,7 +3603,7 @@ class CrashPoints(SessionCase):
         state = self.read_crash("kill_at(oe.hil_process, '_follow', lambda *a: wait_until(lambda: os.path.exists(started)))")
         self.assertRefused(f'esptool children in state dir {state}')
         self.gate.touch()
-        self.eventually(lambda: not oe.pending_refusal(SERIAL), 'the ended child still refuses')
+        wait_for(self, lambda: not oe.pending_refusal(SERIAL), 'the ended child still refuses', 20)
         self.assertEqual(oe.pending(SERIAL).read(), [])
 
 

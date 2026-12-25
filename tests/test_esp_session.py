@@ -17,7 +17,7 @@ from unittest import mock
 SCRIPT = Path(__file__).resolve().parents[1] / 'skills' / 'target-debug' / 'scripts' / 'esp_session.py'
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from helpers import (SURVIVOR_GUARD_OFF, console_pids, cut_comm_stat, end, guard_survivors, make_stub,  # noqa: E402
-                     pid_alive, proc_open, proc_stat, reap_if_ours, tmpdir)
+                     pid_alive, proc_open, proc_stat, reap_if_ours, tmpdir, wait_for, windows)
 
 # openocd-esp32 stand-in: --version banner; init/shutdown sessions; a server that logs its examination and
 # listening lines and answers the Tcl commands esp_session sends, with core states in FAKE_STATE.
@@ -203,7 +203,8 @@ class EspSessionTest(unittest.TestCase):
 
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self._dir.cleanup)
+        # Windows may hold a stub's image a moment past its process's exit; a stub still running outlasts the 10 s
+        self.addCleanup(windows.retry, self._dir.cleanup, tries=500)
         self.d = Path(self._dir.name)
         for name, body in (('openocd', FAKE_OPENOCD), ('fake-gdb', FAKE_GDB)):
             make_stub(self.d, name, body.split('\n', 1)[1])
@@ -460,6 +461,8 @@ class EspSessionTest(unittest.TestCase):
         self.assertIn('not killed', out['error'])
         time.sleep(0.2)
         self.assertTrue(pid_alive(out['pid']))
+        # the 1 s may end before the server recorded the pids end_servers needs
+        wait_for(self, self.server_pids, 'the server never recorded its pid', 20)
         self.end_servers()
 
     def test_the_tcl_side_resumes_what_gdb_left_halted(self):
@@ -705,13 +708,15 @@ def held():
 
 
 class Peer:
-    """The server end of one Tcl connection: it answers the token query itself, records every other
-    frame in `got`, and writes only what the test sends."""
+    """The server end of one Tcl connection: it answers the token query itself, once `on_token()` returned,
+    records every other frame in `got`, each answered with the next queued `reply`, and writes nothing else but
+    what the test sends."""
 
-    def __init__(self, test, token='tok'):
+    def __init__(self, test, token='tok', on_token=lambda: None):
         srv = self.srv = socket.create_server(('127.0.0.1', 0))
         test.addCleanup(srv.close)
         self.port, self.got, self.conn, self.ready = srv.getsockname()[1], [], None, threading.Event()
+        self.replies = []
 
         def run():
             try:
@@ -727,15 +732,23 @@ class Peer:
                     while b'\x1a' in buf:
                         frame, buf = buf.split(b'\x1a', 1)
                         if b'ESPS_SESSION' in frame:
+                            on_token()
                             conn.sendall(token.encode() + b'\x1a')
                         else:
                             self.got.append(frame.decode())
+                            if self.replies:
+                                conn.sendall(self.replies.pop(0))
         t = threading.Thread(target=run, daemon=True)
         t.start()
         test.addCleanup(t.join, 5)
         test.addCleanup(self.hang_up)
 
+    def reply(self, data):
+        """Queue data as the answer to the next command recorded."""
+        self.replies.append(data)
+
     def send(self, data):
+        """Send data now, to a client known to have read everything sent before."""
         self.ready.wait(5)
         self.conn.sendall(data)
 
@@ -830,20 +843,26 @@ class TclKept(unittest.TestCase):
 
     def test_an_answered_command_is_kept_until_its_owner_acks_it(self):
         tcl = self.tcl()
-        threading.Timer(0.2, self.peer.send, (b'HIL-OK one\x1a',)).start()
+        self.peer.reply(b'HIL-OK one\x1a')
         self.assertEqual(tcl('cmd', seq=1), 'HIL-OK one')
         self.assertEqual((tcl.phase, tcl.seq), ('answered', 1))
         with self.assertRaisesRegex(es.ToolError, 'unresolved'):
             tcl('next', seq=2)
         tcl.ack(1)
-        threading.Timer(0.2, self.peer.send, (b'HIL-OK two\x1a',)).start()
+        self.peer.reply(b'HIL-OK two\x1a')
         self.assertEqual(tcl('next', seq=2), 'HIL-OK two')
         self.peer.wait_for(2)
         self.assertEqual(self.peer.got, ['cmd', 'next'])
 
+    def test_a_queued_reply_waits_for_its_command_behind_a_late_token_answer(self):
+        self.peer = Peer(self, on_token=lambda: time.sleep(0.3))
+        self.peer.reply(b'HIL-OK\x1a')
+        self.assertEqual(self.tcl()('cmd', seq=1), 'HIL-OK')
+        self.assertEqual(self.peer.got, ['cmd'])
+
     def test_an_unnumbered_command_is_released_at_once(self):
         tcl = self.tcl()
-        threading.Timer(0.2, self.peer.send, (b'x\x1a',)).start()
+        self.peer.reply(b'x\x1a')
         self.assertEqual(tcl('q'), 'x')
         self.assertEqual((tcl.phase, tcl.seq), (None, None))
         self.assertIsNotNone(tcl.sock)
@@ -881,7 +900,7 @@ class TclKept(unittest.TestCase):
                 peer = Peer(self)
                 tcl = es.Tcl(peer.port, 'tok', deadline=time.monotonic() + 5, keep_on_interrupt=keep, hold=held)
                 self.addCleanup(tcl.close)
-                threading.Timer(0.1, peer.send, (b'HIL-OK\x1a',)).start()
+                peer.reply(b'HIL-OK\x1a')
                 tcl('cmd')
                 self.assertFalse(tcl.unsent)
                 with mock.patch.object(es.Tcl, '_bound', bound), self.assertRaises(TimeoutError):
@@ -920,7 +939,7 @@ class TclKept(unittest.TestCase):
     def test_bytes_read_as_an_interrupt_lands_are_kept(self):
         """A partial answer read as the interrupt arrives is appended before the deferred interrupt acts."""
         tcl = self.tcl(self.interrupt_at('recv', 2))    # the first is the token's answer
-        threading.Timer(0.2, self.peer.send, (b'HIL-OK pa',)).start()
+        self.peer.reply(b'HIL-OK pa')
         self.interrupted(tcl)
         self.assertEqual(tcl.phase, 'sent')
         self.peer.send(b'rt\x1a')
@@ -928,7 +947,7 @@ class TclKept(unittest.TestCase):
 
     def test_a_complete_answer_read_as_an_interrupt_lands_is_answered(self):
         tcl = self.tcl(self.interrupt_at('recv', 2))
-        threading.Timer(0.2, self.peer.send, (b'HIL-OK all\x1a',)).start()
+        self.peer.reply(b'HIL-OK all\x1a')
         self.interrupted(tcl, seq=3)
         self.assertEqual((tcl.phase, tcl.seq), ('answered', 3))
         self.assertEqual(tcl.finish(time.monotonic() + 0.5), (3, 'HIL-OK all'), 'nothing more read')
@@ -939,7 +958,7 @@ class TclKept(unittest.TestCase):
     def test_readiness_then_eagain_waits_again(self):
         events = []
         tcl = self.tcl(lambda name, n: events.append((name, n)), eagain=(1, 2))   # the token's, the command's
-        threading.Timer(0.2, self.peer.send, (b'HIL-OK ok\x1a',)).start()
+        self.peer.reply(b'HIL-OK ok\x1a')
         self.assertEqual(tcl('cmd', seq=1), 'HIL-OK ok')
         self.assertEqual((tcl.phase, tcl.sock is None), ('answered', False))
         self.assertEqual(events, [('sendall', 1), ('eagain', 1), ('recv', 1),
@@ -960,14 +979,14 @@ class TclKept(unittest.TestCase):
             with self.subTest(frame=frame):
                 self.peer = Peer(self)
                 tcl = self.tcl()
-                threading.Timer(0.2, self.peer.send, (frame,)).start()
+                self.peer.reply(frame)
                 with self.assertRaisesRegex(es.ToolError, 'bytes after the end'):
                     tcl('cmd', seq=1)
                 self.assertDropped(tcl)
 
     def test_a_bad_frame_read_as_an_interrupt_lands_is_still_rejected(self):
         tcl = self.tcl(self.interrupt_at('recv', 2))
-        threading.Timer(0.2, self.peer.send, (b'HIL-OK a\x1aextra',)).start()
+        self.peer.reply(b'HIL-OK a\x1aextra')
         self.interrupted(tcl)
         self.assertDropped(tcl)
         with self.assertRaisesRegex(es.ToolError, 'no transaction to finish'):

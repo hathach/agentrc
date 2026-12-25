@@ -19,7 +19,7 @@ import tempfile
 import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import guard_survivors  # noqa: E402
+from helpers import guard_survivors, wait_for  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'skills' / 'usb-kernel-recover' / 'scripts' / 'usb_recover.sh'
 ATTRS = ['bNumInterfaces', 'bmAttributes', 'bMaxPower', 'configuration', 'bConfigurationValue',
@@ -602,10 +602,7 @@ class HubCycle(VerbTree):
         wait = ('() { builtin wait "$@"; waited=$?; if [[ ! -e "$REAPED" ]]; then > "$REAPED"; '
                 'until [[ -n "$interrupted" ]]; do waited=$waited; done; fi; return $waited; }')
         p = self.start('hub-cycle', '13-1.6', REAPED=str(reaped), **{'BASH_FUNC_wait%%': wait})
-        for _ in range(500):
-            if reaped.exists():
-                break
-            time.sleep(0.01)
+        wait_for(self, reaped.exists, 'the off request never returned')
         p.send_signal(signal.SIGTERM)
         out, _ = p.communicate(timeout=10)
         self.assertEqual(p.returncode, 1, out)
@@ -1117,10 +1114,7 @@ class JLinkReset(Tree):
             with self.subTest(sig=sig.name):
                 self.log.unlink(missing_ok=True)
                 p = self.start('13-1.6', '000773661813', '-device', 'stm32f407vg', JLINK_HANG='1')
-                for _ in range(1000):
-                    if self.log.exists():
-                        break
-                    time.sleep(0.01)
+                wait_for(self, self.log.exists, 'JLinkExe never started')
                 p.send_signal(sig)
                 out, _ = p.communicate(timeout=30)
                 self.assertEqual(p.returncode, code, out)

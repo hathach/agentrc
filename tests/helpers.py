@@ -76,6 +76,16 @@ def console_pids():
         pids = (ctypes.c_uint32 * n)()
 
 
+def wait_for(case, done, failure='timed out', seconds=10):
+    """Return done()'s first true value, or fail `case` with `failure` after `seconds`."""
+    deadline = time.monotonic() + seconds
+    while not (got := done()):
+        if time.monotonic() > deadline:
+            case.fail(failure)
+        time.sleep(0.02)
+    return got
+
+
 def pid_alive(pid):
     if os.name != 'nt':
         try:
