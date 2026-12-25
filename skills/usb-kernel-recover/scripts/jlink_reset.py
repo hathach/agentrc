@@ -83,8 +83,7 @@ def main(argv):
 
     def recover(verb):
         r = run(['sudo', '-n', RECOVER, verb, busport, str(os.getpid())], timeout=SHIELD_TIMEOUT)
-        say((r.stdout or '').strip() or f'{verb}: no output, exit {r.returncode}')
-        return r.returncode
+        return r.returncode, (r.stdout or '').strip() or f'{verb}: no output, exit {r.returncode}'
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         if signal.getsignal(sig) != signal.SIG_IGN:
@@ -93,16 +92,20 @@ def main(argv):
         signal.signal(signal.SIGHUP, lambda *_: signal.raise_signal(signal.SIGTERM))
     hold = flash.hil_process.InterruptHold()                   # an interrupt waits out the shield and the unshield
     try:
-        if recover('shield'):
+        failed, output = recover('shield')
+        if failed:
+            say(output)
             say(f'refused: not shielded, so nothing was reset; `sudo {RECOVER} shield-status` shows any record left')
             return 3
         try:
+            say(output)     # in here: a closed stderr raises, and the shield is up
             hold.deliver()
             op = flash.reset_jlink({'name': 'jlink', 'uid': serial, 'args': shlex.join(args)}, timeout=JLINK_TIMEOUT,
                                    run=run, workdir=tempfile.gettempdir())
         finally:
             hold.deferring = True
-            stuck = recover('unshield')
+            stuck, output = recover('unshield')
+            say(output)
             if stuck:
                 say(f'STILL SHIELDED: run `sudo {RECOVER} unshield {busport}`')
     finally:

@@ -1096,6 +1096,26 @@ class FoldTest(unittest.TestCase):
         self.refused(self.apply({'commits': [first, second], 'message': f'one\n\n{jane}\n{joe}\n'}),
                      'group 1, as its hooks left it: its message drops a person its commits credit: ', 'Joe Roe')
 
+    def test_a_credit_git_reads_as_a_trailer_stays_one(self):
+        jane, joe = 'Co-authored-by: Jane Doe <jane@x.org>', 'Co-authored-by: Joe Roe <joe@x.org>'
+        first = self.commit(f'one\n\n{jane}', b='1\n')
+        second = self.commit(f'two\n\n{joe}\n\nJoe found it.', b='1\n2\n')     # Joe's line is no trailer
+        old = self.head()
+        said = 'its message credits a person where git reads no trailer: '
+        self.refused(self.apply({'commits': [first, second], 'message': f'one\n\n{jane}\n\nMore.\n\n{joe}\n'}),
+                     f'group 1: {said}{jane}')
+        for message in (f'one\n\n{joe}\n\nMore.\n\n{jane}\n', f'one\n\nBefore\n---\nafter.\n\n{jane}\n{joe}\n'):
+            with self.subTest(message=message):
+                code, out = self.apply({'commits': [first, second], 'message': message})
+                self.assertEqual((code, out['outcome']), (0, 'folded'), out)
+                self.git('reset', '-q', '--hard', old)
+        code, out = self.apply({'commits': [first], 'message': f'one, reworded\n\n{jane}\n'}, [second])
+        self.assertEqual((code, out['outcome']), (0, 'folded'), out)
+        self.git('reset', '-q', '--hard', old)
+        self.hook('printf "\\nChecked.\\n" >> "$1"', name='commit-msg')
+        self.refused(self.apply({'commits': [first, second], 'message': f'one\n\n{joe}\n{jane}\n'}),
+                     f'group 1, as its hooks left it: {said}{jane}')
+
     def test_a_reused_autosquash_subject_needs_a_message(self):
         commits = [self.commit('fixup! later', b='1\n'), self.commit('later', c='1\n')]
         self.refused(self.apply(commits), 'group 1: "fixup! later" is an autosquash subject')
@@ -1289,7 +1309,7 @@ class FoldTest(unittest.TestCase):
         temporary directory it made."""
         code = ('import os, sys; sys.path.insert(0, sys.argv[1]); import fold; real = fold.tried\n'
                 'def tried(*argv, **kw):\n'
-                '    if sys.argv[2] in argv and (argv[0] != "rev-parse" or "refs/heads/task" in argv): os._exit(9)\n'
+                '    if sys.argv[2] in argv: os._exit(9)\n'
                 '    return real(*argv, **kw)\n'
                 'fold.tried = tried; fold.main(["apply", "--groups", sys.argv[3]])')
         folder = tmpdir(self)
@@ -1303,7 +1323,7 @@ class FoldTest(unittest.TestCase):
     def test_recover_tells_what_a_killed_apply_did_and_removes_its_worktree(self):
         commits = self.series()
         old = self.head()
-        for before, folded in (('commit', False), ('update-ref', False), ('rev-parse', True)):
+        for before, folded in (('commit', False), ('update-ref', False), ('refs/fold/task', True)):
             with self.subTest(f'killed before {before}'):
                 self.git('reset', '-q', '--hard', old)
                 self.git('update-ref', '-d', 'refs/fold/task')
@@ -1334,6 +1354,22 @@ class FoldTest(unittest.TestCase):
         self.refused(self.recover(self.base), f'no apply of groups planned on {self.base}')
         later = self.commit('later', later='x\n')
         self.refused(self.recover(old), f"cut short into {out[1]['new']}", f'holds {later}, not the old tip {old}')
+
+    def test_an_apply_overtaken_before_its_lock_keeps_the_record_of_the_one_that_folded(self):
+        commits = self.series()
+        old = self.head()
+        path, real, first = self.groups_file(commits), fold.alone, []
+
+        def overtaken(record, branch):
+            first.append(self.apply(commits))
+            return real(record, branch)
+        with mock.patch.object(fold, 'alone', overtaken):
+            result = self.run_main('apply', '--groups', path)
+        (code, out), = first
+        self.assertEqual((code, out['outcome']), (0, 'folded'), out)
+        self.refused(result, f"refs/heads/task holds {out['new']}, not the old tip {old}")
+        self.assertEqual(self.head(), out['new'])
+        self.assertEqual(self.recover(old), (0, out))
 
     def test_recover_leaves_a_worktree_the_fold_did_not_make(self):
         commits = self.series()

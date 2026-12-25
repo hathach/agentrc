@@ -1567,9 +1567,25 @@ class ProbeUsers(unittest.TestCase):
                             here),
                            ([*self.KALUGA, elsewhere, '-f', '/home/x/mine.cfg'], here),    # may set its own
                            (['openocd-esp32', *self.KALUGA[1:3], '-l', elsewhere], here),  # no command
-                           (['openocd', '-c', elsewhere], here)):
+                           (['openocd', '-c', elsewhere], here),
+                           # init opened a probe before the location was read
+                           ([*self.KALUGA, 'init', '-c', elsewhere], here),
+                           ([*self.KALUGA, 'catch {init}', '-c', elsewhere], here),
+                           ([*self.KALUGA, 'program_esp x.bin 0x0', '-c', elsewhere], here),
+                           ([*self.KALUGA, elsewhere, '-c', 'init', '-c', elsewhere], here)):
             with self.subTest(argv=argv), mock.patch.object(hf, '_node_busport', lambda node: port):
                 self.assert_inconclusive(argv)
+
+    def test_a_selection_is_matched_in_linear_time(self):
+        for pattern, selection in ((hf._OPENOCD_LOCATION, 'adapter usb location 21-1.3'),
+                                   (hf._OPENOCD_SERIAL, 'adapter serial OTHER')):
+            for end in ('', ' ', ';', ' ;', '; ', ' ; '):
+                with self.subTest(selection=selection, end=end):
+                    self.assertTrue(pattern.fullmatch(selection + end))
+            with self.subTest(selection=selection):
+                start = time.process_time()
+                self.assertIsNone(pattern.fullmatch(selection + ' ' * 40000 + 'x'))     # quadratic: about 10 s
+                self.assertLess(time.process_time() - start, 1)
 
     def test_a_port_selection_is_inconclusive_while_our_probe_is_not_enumerated(self):
         self.entry([*self.KALUGA, 'adapter usb location 21-1.3'], readable=False)

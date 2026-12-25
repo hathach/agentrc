@@ -1075,12 +1075,12 @@ def _option_values(argv: list, flags: tuple, *, fold=False, joined=False) -> lis
 
 # an openocd -c argument that is one serial selection and nothing else
 _OPENOCD_SERIAL = re.compile(r'\s*(?:adapter\s+serial|hla_serial|cmsis_dap_serial)\s+'
-                             r'(?:"([A-Za-z0-9_.:+-]+)"|\{([A-Za-z0-9_.:+-]+)\}|([A-Za-z0-9_.:+-]+))\s*;?\s*')
+                             r'(?:"([A-Za-z0-9_.:+-]+)"|\{([A-Za-z0-9_.:+-]+)\}|([A-Za-z0-9_.:+-]+))(?:\s*;)?\s*')
 
 
 # an openocd -c argument that is one `adapter usb location` and nothing else, its bus-port as sysfs writes it
 _PORT = r'([1-9][0-9]*-[1-9][0-9]*(?:\.[1-9][0-9]*)*)'
-_OPENOCD_LOCATION = re.compile(rf'\s*adapter\s+usb\s+location\s+(?:"{_PORT}"|\{{{_PORT}\}}|{_PORT})\s*;?\s*')
+_OPENOCD_LOCATION = re.compile(rf'\s*adapter\s+usb\s+location\s+(?:"{_PORT}"|\{{{_PORT}\}}|{_PORT})(?:\s*;)?\s*')
 # The cfgs whose `adapter driver ftdi` claims only the adapter at the location (mpsse.c:178-188 open_matching_device,
 # the same in openocd-esp32 v0.12.0-esp32-20260703 and the rig's openocd 4c9931aa8), as openocd's scripts dir names
 # them. cmsis-dap never compares it, and esp_usb_jtag's revive does not (hil_openocd_esp's docstring).
@@ -1088,6 +1088,8 @@ _OPENOCD_FTDI_CFG = re.compile(r'(?:interface/ftdi/esp\w+|board/esp32\w+(?:-lpco
 _OPENOCD_TARGET_CFG = re.compile(r'target/\w[\w.-]*\.cfg')
 # what may set another driver, location or cfg search path in a -c argument _openocd_locations does not read
 _OPENOCD_UNREAD = re.compile(r'location|driver|source|script|\bcd\b')
+# what may run openocd's init in a -c argument: its own name, or the program and program_esp* procs that call it
+_OPENOCD_INIT = re.compile(r'(?<!no)init|program')
 _OPENOCD_OPTIONS = {'-f': 'file', '--file': 'file', '-c': 'command', '--command': 'command', '-s': 'search',
                     '--search': 'search', '-l': 'log_output', '--log_output': 'log_output'}
 
@@ -1113,8 +1115,9 @@ def _openocd_options(argv: list) -> dict | None:
 def _openocd_locations(argv: list, exe: str) -> list:
     """The bus-ports an openocd argv, run as `exe`, selects its probe by, any of which may be the one in force (the
     last set wins, adapter.c:329 adapter_usb_set_location): empty unless every option is read (_openocd_options),
-    every -c that may name a location is one openocd can match, the first cfg is an _OPENOCD_FTDI_CFG and any other a
-    target's (none of openocd's sets a location, and a second driver is ignored, adapter.c
+    every -c that may name a location is one openocd can match and runs before any that may init (which opens the
+    probe, and after which openocd refuses a location: COMMAND_CONFIG), the first cfg is an _OPENOCD_FTDI_CFG and
+    any other a target's (none of openocd's sets a location, and a second driver is ignored, adapter.c
     handle_adapter_driver_command). A cfg must be openocd's own by its name: relative to the scripts dir, or the path
     in `exe`'s own install that hil_openocd_esp's server_argv gives, the one dir a -s may name too.
     Not seen: a file of that relative name in the process's cwd, OPENOCD_SCRIPTS or its user's config dirs, all
@@ -1129,12 +1132,16 @@ def _openocd_locations(argv: list, exe: str) -> list:
     if not (cfgs and _OPENOCD_FTDI_CFG.fullmatch(cfgs[0]) and all(map(_OPENOCD_TARGET_CFG.fullmatch, cfgs[1:]))
             and all(d == own for d in opts['search'])):
         return []
-    out = []
+    out, initialized = [], False
     for command in opts['command']:
         if m := _OPENOCD_LOCATION.fullmatch(command):
+            if initialized:
+                return []
             out.append(next(filter(None, m.groups())))
         elif _OPENOCD_UNREAD.search(command):
             return []
+        elif _OPENOCD_INIT.search(command):
+            initialized = True
     return out if all(map(usb_observe.usb_location_ok, out)) else []
 
 

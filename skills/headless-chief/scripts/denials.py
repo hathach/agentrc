@@ -29,10 +29,10 @@ class Evidence(chief_run.Denials):
 
     def __init__(self):
         super().__init__(None)
-        self.found, self.kind = {}, None
+        self.found, self.kind, self.answers = {}, None, {}
 
     def entry(self, kind, e, results):
-        self.kind = kind
+        self.kind, self.answers = kind, results
         super().entry(kind, e, results)
 
     def add(self, call, tool, kind, reason):
@@ -45,7 +45,8 @@ class Evidence(chief_run.Denials):
         if self.kind == 'system':
             rec.update(event=True, by=self.BY.get(kind, kind), reason=reason)
         else:
-            rec.update(reject=True, by=rec['by'] or self.BY.get(kind, kind), result=reason, kind=kind)
+            rec.update(reject=True, by=rec['by'] or self.BY.get(kind, kind), kind=kind,
+                       result=reason if call in self.answers else None)
 
 
 def gather(out):
@@ -75,9 +76,13 @@ def gather(out):
     for d in seen.found.values():
         if not d.pop('called'):
             missing.append(f'{d["id"]}: no tool_use with this id, so its input is unknown')
+        elif d['input'] is None:
+            missing.append(f'{d["id"]}: its tool_use holds no input')
         rejected, kind = d.pop('reject', False), d.pop('kind', None)
         if not rejected:
             missing.append(f'{d["id"]}: no reject permission_decision')
+        elif d['result'] is None:
+            missing.append(f'{d["id"]}: no tool_result, so its refusal is unknown')
         if not d.pop('event', False) and kind not in NO_EVENT:
             missing.append(f'{d["id"]}: no permission_denied event')
     if run is not None:

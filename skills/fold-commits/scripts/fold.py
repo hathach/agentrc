@@ -44,7 +44,7 @@ refuses, with apply's own error if it had one and where the branch is. It reads 
 under fold-commits/ in the common git directory, written before the temporary worktree is made, again before the branch
 moves and at the end, and removes what a killed run left: only a worktree with the lock reason that run gave it. It
 refuses while an apply on the branch, or what a killed one left running, still runs. The next apply on the branch
-replaces the record, removing first what it names.
+replaces the record, removing first what it names, unless the branch moved before that apply held it.
 
 Refused, with nothing changed: a detached HEAD, staged or unstaged changes to tracked files outside .idea/, a remote
 that cannot be fetched, a place pushes go that cannot be listed or fetched from, or that insteadOf rewrites to another
@@ -54,7 +54,8 @@ no local ref (no destination, or a glob one outside refs/), so that nothing here
 empty commit in the range, groups that miss, repeat or add a commit, a group of several authors, a message, as given or
 as the commit hooks left it, with no subject, an autosquash subject (fixup!, squash!, amend!) or a line crediting an
 agent or linking a session (lib/attribution.py's agent_credit_in: a person's Co-authored-by passes), or without the
-Co-authored-by of a person that a commit of its group credits, a core.hooksPath that is empty, holds `..`, or is
+Co-authored-by of a person that a commit of its group credits, as a trailer git reads where that commit has it as one,
+a branch that moved before apply held it, a core.hooksPath that is empty, holds `..`, or is
 relative and not a folder HEAD tracks with nothing untracked or ignored under it, with no link or special file on its
 way or under it, and the same names, bytes and executability in every group's rebuilt tree as in the checkout (a layout
 the script cannot prove is left to the user; what a hook reads outside that folder is not compared), a temporary
@@ -487,8 +488,14 @@ def people(message):
     return {who: line for who, line in lines.items() if who}
 
 
-def checked(message, n, owed):
-    """message, refused when it cannot stand as group n's; owed is what people() says the group's commits credit."""
+def trailers(message):
+    """people() of what git reads as message's trailers; --no-divider: a commit message ends at no ---."""
+    return people(git('interpret-trailers', '--parse', '--no-divider', input=message))
+
+
+def checked(message, n, owed, trailed):
+    """message, refused when it cannot stand as group n's; owed is what people() says the group's commits credit,
+    trailed what trailers() does."""
     try:
         message.encode('utf-8')
     except UnicodeEncodeError as e:
@@ -504,6 +511,9 @@ def checked(message, n, owed):
         raise Refused(f'group {n}: its message credits an agent or links a session: {credit}')
     if dropped := [line for who, line in owed.items() if who not in people(message)]:
         raise Refused(f"group {n}: its message drops a person its commits credit: {'; '.join(dropped)}")
+    if trailed and (misplaced := [line for who, line in trailed.items() if who not in trailers(message)]):
+        raise Refused(f'group {n}: its message credits a person where git reads no trailer: '
+                      f"{'; '.join(misplaced)}; end the message with a paragraph of trailers alone")
     return message
 
 
@@ -741,7 +751,11 @@ def workplace(branch, head):
     """(a new temporary directory, the run its record holds, what writes that again): the record is there before
     anything is made, and says at the end what the run did. Signals are held while the directory is removed."""
     common, record = recorded(branch)
+    ref, _ = places(branch)
     with alone(record, branch):
+        # another apply may have ended since the survey: its record is all that recover has of it
+        if (now := holds(ref)) != head:
+            raise Refused(f'{standing(ref, now, head)}: it moved before this apply held it')
         if (earlier := load(record)) and (left := abandoned(common, earlier['tmp'])):
             raise Refused(f"cannot remove what an earlier apply left: {', '.join(left)}")
         try:
@@ -791,8 +805,9 @@ def fold(path):
             raise Refused(f"group {n} mixes authors: {', '.join(authors)}")
         # format: puts no newline after the message, which --cleanup=verbatim would keep
         texts = [metadata('format:%B', sha) for sha in g['commits']]
-        credited.append(people('\n\n'.join(texts)))     # a blank line: a text's first line continues no trailer
-        messages.append(checked(g.get('message', texts[0]), n, credited[-1]))
+        # a blank line: a text's first line continues no trailer; one by one: git reads a message's last paragraph alone
+        credited.append((people('\n\n'.join(texts)), {who: line for t in texts for who, line in trailers(t).items()}))
+        messages.append(checked(g.get('message', texts[0]), n, *credited[-1]))
     if named == list(by) and all(len(g['commits']) == 1 and 'message' not in g for g in groups):
         return {'outcome': 'nothing', 'branch': found['branch'], 'onto': found['onto'], 'old': head, 'new': head}
     old_tree = git('rev-parse', f'{head}^{{tree}}').strip()
@@ -844,7 +859,7 @@ def fold(path):
             for what, left, kept in (('author', author, first['author']), ('author date', date, first['date'])):
                 if left != kept:
                     raise Refused(f'group {n}: a hook left {new} with {what} {left}, not {kept}')
-            message = checked(message, f'{n}, as its hooks left it', owed)
+            message = checked(message, f'{n}, as its hooks left it', *owed)
             made.append({'sha': new, 'subject': message.split('\n', 1)[0].strip(), 'from': g['commits']})
         new_tree = git('rev-parse', f'{new}^{{tree}}').strip()
         if new_tree != old_tree:

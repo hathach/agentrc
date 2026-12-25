@@ -22,9 +22,13 @@ def setUpModule():
     guard_survivors(__name__)
 
 
-def call(i, command):
+def tool_use(i, **given):
     return {'type': 'assistant', 'message': {'id': f'm{i}', 'content': [
-        {'type': 'tool_use', 'id': f't{i}', 'name': 'Bash', 'input': {'command': command}}]}}
+        {'type': 'tool_use', 'id': f't{i}', 'name': 'Bash', **given}]}}
+
+
+def call(i, command):
+    return tool_use(i, input={'command': command})
 
 
 def event(i, reason, **more):
@@ -97,6 +101,10 @@ class DenialEvidence(unittest.TestCase):
                   'tool_result_meta': [{'id': 'ok', 'permission_decision': {'decision': 'accept'}}]}
         for name, events, why in (
                 ('no tool_use', [event(0, 'r'), reject(0)], 't0: no tool_use'),
+                ('a tool_use without input', [tool_use(0), event(0, 'r'), reject(0)], 't0: its tool_use holds no input'),
+                ('a null input', [tool_use(0, input=None), event(0, 'r'), reject(0)], 't0: its tool_use holds no input'),
+                ('no tool_result', [call(0, 'a'), event(0, 'r'), {**reject(0), 'message': {'content': []}}],
+                 't0: no tool_result'),
                 ('no reject', [accept, call(0, 'a'), event(0, 'r')], 't0: no reject permission_decision'),
                 ('no event', [call(0, 'a'), reject(0)], 't0: no permission_denied event')):
             with self.subTest(name):
@@ -104,6 +112,11 @@ class DenialEvidence(unittest.TestCase):
                 got = self.evidence(1)
                 self.assertEqual([w for w in got['incomplete'] if why in w], got['incomplete'])
                 self.assertEqual(len(got['denials']), 1, 'what was read is still printed')
+
+    def test_an_empty_input_or_result_is_complete_evidence(self):
+        self.record(tool_use(0, input={}), event(0, 'r'), reject(0, said=''))
+        (d,) = self.evidence(0)['denials']
+        self.assertEqual((d['input'], d['result']), ({}, ''))
 
     def test_a_run_json_that_disagrees_with_the_stream_is_named_incomplete(self):
         events = call(0, 'a'), event(0, 'r'), reject(0)

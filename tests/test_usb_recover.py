@@ -1129,6 +1129,17 @@ class JLinkReset(Tree):
         self.assertIn('unshielded 13-1.6', self.reset(code=143, SUDO_TERM='unshield'))
         self.assert_unshielded()
 
+    def test_a_closed_stderr_after_the_shield_still_unshields(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        self.addCleanup(os.close, writer)
+        p = subprocess.run([sys.executable, str(JLINK_RESET), '13-1.6', '000773661813', '-device', 'stm32f407vg'],
+                           env=self.env, stdout=subprocess.DEVNULL, stderr=writer, timeout=30)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertTrue(self.state.exists(), 'the shield never ran')
+        self.assertFalse(self.log.exists(), 'JLinkExe ran after the failed print')
+        self.assert_unshielded()
+
     def test_a_failed_unshield_fails_the_run_and_names_its_command(self):
         out = self.reset(code=1, SUDO_FAIL='unshield')
         self.assertIn(f'STILL SHIELDED: run `sudo {SCRIPT} unshield 13-1.6`', out)
