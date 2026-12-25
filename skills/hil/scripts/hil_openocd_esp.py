@@ -415,6 +415,15 @@ def _refuse_pending(serial):
         raise RuntimeError(why)
 
 
+def _unreceipted(serial, what, cleanup) -> dict:
+    """The entry of an operation that left no receipt."""
+    return {'receipt': {'unreceipted': f'{what}: cleanup {cleanup}', 'serial': serial}}
+
+
+def _session_name(serial) -> str:
+    return f'openocd_esp on probe {serial}'
+
+
 def latch(serial, op, what):
     """List what Operation `op` left not proven ended under `serial`: its receipts, or an
     unreceipted entry naming `what` when it left none; nothing when `op` is None or its cleanup is
@@ -424,8 +433,7 @@ def latch(serial, op, what):
     until one lists them (pending_refusal)."""
     if op is None or op.cleanup == 'done':
         return []
-    entries = [{'receipt': r} for r in op.receipts] or \
-        [{'receipt': {'unreceipted': f'{what}: cleanup {op.cleanup}', 'serial': serial}}]
+    entries = [{'receipt': r} for r in op.receipts] or [_unreceipted(serial, what, op.cleanup)]
     try:
         pending(serial).add(entries)
     except BaseException as e:
@@ -1165,14 +1173,14 @@ class Session:
                         self.withdraw_error = _withdraw_own(self.serial, self.receipt, self.withdraw_deadline)
         return cleanup
 
-    def _relist(self, record):
+    def _relist(self, record, cleanup):
         """The receipt file was never written, so its write-ahead path would read unreadable for
-        good: list the session by its in-memory `record` instead (None when it ended, whose
-        latch lists what an unproven end needs), then withdraw the path. Kept as it is when the
-        record cannot take that: the path still refuses."""
+        good: list the session by its in-memory `record` instead (None when its server exited: by
+        the entry its latch would list), then withdraw the path. Kept as it is when the record
+        cannot take that: the path still refuses."""
         try:
-            if record is not None:
-                pending(self.serial).add([{'receipt': record, 'uid': os.geteuid()}])
+            pending(self.serial).add([_unreceipted(self.serial, _session_name(self.serial), cleanup) if record is None
+                                      else {'receipt': record, 'uid': os.geteuid()}])
             pending(self.serial).withdraw(self.receipt)
         except (OSError, hil_lock.PendingRefused):
             pass
@@ -1185,7 +1193,7 @@ class Session:
         cleanup = self.cleanup()
         receipt = None if cleanup != 'pending' else self.receipt if self.receipt_written else self.rec
         if self.listed and not self.receipt_written and self.proc is not None:
-            self._relist(receipt)
+            self._relist(receipt, cleanup)
         rc = None if error is not None else 124 if self.timed_out else 1 if self.failure else 0
         try:
             with open(self.log, errors='replace') as f:
@@ -1997,7 +2005,7 @@ def _latched(flasher, work, *, segments=None, **kw):
     _refuse_pending(serial)
     hold, box, op = hil_process.InterruptHold(), [], None
     try:
-        op = _held_run(hold, serial, f'openocd_esp on probe {serial}',
+        op = _held_run(hold, serial, _session_name(serial),
                        lambda: _run(flasher, work, box=box, hold=hold, **kw),
                        lambda: getattr(box[0], 'finished', None) if box else None, segments)
         return op
