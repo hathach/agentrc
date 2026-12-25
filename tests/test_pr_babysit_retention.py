@@ -188,6 +188,17 @@ class RetentionTest(unittest.TestCase):
             self.assertEqual((rows[path][0], rows[path][1][:len(why)]), ('stays', why))
         self.assertEqual(({p for p in kept if p.exists()}, done.exists()), (set(kept), False))
 
+    def test_a_recent_ledger_keeps_its_prs_state_listed_or_not(self):
+        self.pulls = {n: ('MERGED', f'topic-{n}') for n in (1, 2)}
+        kept, going = self.state(1), self.state(2)
+        ledgers = [self.ledger(1, days=NEW), self.ledger(2)]
+        rc, rows, totals = self.run_it('--apply')
+        self.assertEqual((rc, set(rows), set(totals)), (0, {kept, going}, {'states'}))
+        self.assertEqual(rows[kept], ('stays', 'another record of its PR is not older than 14 days'))
+        self.assertEqual((rows[going][0], self.asked), ('removed', [2]))
+        self.assertTrue(all(p.exists() for p in (kept, *ledgers)))
+        self.assertEqual(self.run_it('--ledgers')[1][kept], rows[kept])
+
     def test_a_record_changed_since_the_listing_or_in_use_stays(self):
         self.pulls = {n: ('MERGED', f'topic-{n}') for n in range(1, 5)}
         rewritten, going, saved, held = self.state(1), self.state(2), self.ledger(3), self.ledger(4)

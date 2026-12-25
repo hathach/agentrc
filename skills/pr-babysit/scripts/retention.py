@@ -3,11 +3,12 @@
 
   retention.py --older-than DAYS [--checkout DIR]... [--ledgers] [--apply]
 
-Reads launch_result.py's kept states (its STATES directory), and with --ledgers the pr-review ledgers in the git
-common dir of each --checkout, a checkout of a repository whose PRs the records are of. Prints one line per record,
-`removable`, `stays` or, under --apply, `removed`: its size, age, PR, path and why. The last stdout line is one JSON
-object, {"states": {removable|stays|removed: {files, bytes}}, "ledgers": ...}. Nothing is deleted without --apply,
-which deletes what its own listing calls removable, and nothing runs this by itself.
+Reads launch_result.py's kept states (its STATES directory) and the pr-review ledgers in the git common dir of each
+--checkout, a checkout of a repository whose PRs the records are of. Without --ledgers a ledger is neither listed nor
+deleted, but its age still counts for its PR's other records. Prints one line per record listed, `removable`, `stays`
+or, under --apply, `removed`: its size, age, PR, path and why. The last stdout line is one JSON object, {"states":
+{removable|stays|removed: {files, bytes}}, "ledgers": ...}. Nothing is deleted without --apply, which deletes what its
+own listing calls removable, and nothing runs this by itself.
 
 A record is removable only when all of this holds; anything else, a record that does not read included, stays:
 - it is a regular file in the form its writer gives it (a state: named by its digest and content, with a pinned PR);
@@ -162,10 +163,10 @@ def in_use(rec, pull, clones):
     return None
 
 
-def judge(records, older_than, clones):
-    """Set each record's `why`: the reason it stays, or None, removable."""
+def judge(records, older_than, clones, unlisted=()):
+    """Set each record's `why`: the reason it stays, or None, removable. Of unlisted records only the age counts."""
     newest = {}
-    for rec in records:
+    for rec in (*records, *unlisted):
         if rec['pr']:
             key = rec['key'] = (rec['pr'][0].lower(), rec['pr'][1])
             newest[key] = min(rec['age'], newest.get(key, rec['age']))
@@ -224,10 +225,11 @@ def collect(argv):
     clones, now = [clone(d) for d in a.checkout], time.time()
     states = launch_result.STATES
     records = collected('states', states.iterdir() if states.is_dir() else [], now)
+    found = {f for _, _, common in clones for f in (common / 'agentrc' / 'pr-review').glob('*/*.json')}
+    ledgers = collected('ledgers', found, now)
     if a.ledgers:
-        found = {f for _, _, common in clones for f in (common / 'agentrc' / 'pr-review').glob('*/*.json')}
-        records += collected('ledgers', found, now)
-    judge(records, a.older_than, clones)
+        records += ledgers
+    judge(records, a.older_than, clones, () if a.ledgers else ledgers)
     totals = {kind: Counter() for kind in ('states', *(['ledgers'] if a.ledgers else []))}
     sizes = {kind: Counter() for kind in totals}
     for rec in records:
