@@ -38,11 +38,14 @@ args = sys.argv[1:]
 '''
 WLINK_IAP = STUB + '''
 if not args:
-    print('wlink-iap -p <port> [-s <serial>] -V' if state.get('patched', True) else 'wlink-iap -f <file>')
+    print(f"agentrc patch {state['patch']}\\n\\nwlink-iap -p <port> -V" if state['patch'] else 'wlink-iap -f <file>')
     sys.exit(2)
 port = args[args.index('-p') + 1]
 if '-V' in args:
     v = state['version'][port]
+    if 'fail' in v:
+        print(v['fail'], file=sys.stderr)
+        sys.exit(1)
     print(f"model={v['model']} version={v['v'] // 10}.{v['v'] % 10} v={v['v']}")
     sys.exit(0)
 if '-f' in args:
@@ -84,6 +87,7 @@ v = 39
 sha256 = "{hashlib.sha256(IMAGE_V39).hexdigest()}"
 '''
 LINKE = 'WCH-LinkE-CH32V305'
+PATCH_ID = hashlib.sha256((SKILL / 'patches/wlink-iap.patch').read_bytes()).hexdigest()[:8]
 ROOT_OPENS_ANY_NODE = unittest.skipIf(not hasattr(os, 'geteuid') or os.geteuid() == 0,
                                       'needs POSIX node permissions that root does not bypass')
 
@@ -108,7 +112,7 @@ class ProbeTest(unittest.TestCase):
         (self.tmp / 'tools.toml').write_text(TOOLS)
         for image, data in (('v42.bin', IMAGE_V42), ('v39.bin', IMAGE_V39)):
             (self.tmp / image).write_bytes(data)
-        self.state = {'version': {}}
+        self.state = {'version': {}, 'patch': PATCH_ID}
         self.save()
         for patch in (mock.patch.object(probe.usb_observe, 'SYS_USB_DEVICES', str(self.sysfs)),
                       mock.patch.object(probe, 'DEV_USB', str(self.dev_usb)),
@@ -182,11 +186,100 @@ class ProbeTest(unittest.TestCase):
 
     def test_probes_version_refuses_unpatched_wlink_iap(self):
         self.linke('5-2.4', 'AAA', 42)
-        self.state['patched'] = False
+        for patch, message in ((None, 'not the patched build'), ('0badc0de', f'not built from patch {PATCH_ID}')):
+            with self.subTest(patch=patch):
+                self.state['patch'] = patch
+                self.save()
+                code, out, err = self.main('probes', '--version')
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn(message, err)
+        self.assertEqual([c for c in self.calls('wlink-iap') if c], [])    # no probe was opened
+
+    def test_probes_version_lists_the_others_when_one_fails(self):
+        self.linke('5-2.4', 'AAA', 42)
+        self.linke('5-2.5', 'BBB', 39)
+        self.linke('5-2.6', 'CCC', 43)
+        self.state['version']['5-2.5'] = {'fail': 'Claim interface failed:\nLIBUSB_ERROR_BUSY'}
         self.save()
-        code, _, err = self.main('probes', '--version')
-        self.assertEqual(code, 1)
-        self.assertIn('not the patched build', err)
+        code, out, _ = self.main('probes', '--version', '--json')
+        self.assertEqual(code, 3)
+        got = {d['serial']: (d.get('v'), 'error' in d) for d in json.loads(out)}
+        self.assertEqual(got, {'AAA': (42, False), 'BBB': (None, True), 'CCC': (43, False)})
+        code, out, _ = self.main('probes', '--version')
+        self.assertEqual(code, 3)
+        rows = out.splitlines()
+        self.assertEqual(len(rows), 3, out)
+        self.assertIn('version not read: ', rows[1])
+        self.assertIn('Claim interface failed: LIBUSB_ERROR_BUSY', rows[1])
+        self.assertIn('(v43)', rows[2])
+
+    def test_probes_opens_only_the_named_probes(self):
+        self.linke('5-2.4', 'AAA', 42)
+        self.linke('5-2.5', 'BBB', 39)
+        self.linke('5-2.6', 'CCC', 43)
+        for args, ports in ((('--serial', 'BBB'), ['5-2.5']), (('--port', '5-2.6'), ['5-2.6']),
+                            (('--serial', 'CCC', '--serial', 'AAA'), ['5-2.4', '5-2.6'])):
+            with self.subTest(args):
+                (self.bin / 'log.jsonl').unlink(missing_ok=True)
+                code, out, err = self.main('probes', '--version', '--json', *args)
+                self.assertEqual(code, 0, err)
+                self.assertEqual([d['port'] for d in json.loads(out)], ports)
+                self.assertEqual([c[1] for c in self.calls('wlink-iap') if '-V' in c], ports)
+
+    def test_probes_refuses_a_name_that_is_not_one_device(self):
+        self.linke('5-2.4', 'AAA', 42)
+        self.linke('5-2.5', 'DUP', 42)
+        self.linke('5-2.6', 'DUP', 42)
+        self.device('5-2.7', '4348', '55e0')                       # serial-less: an empty --serial must not name it
+        for args, message in ((('--serial', 'AAA', '--serial', 'ZZZ'), '0 WCH devices with serial ZZZ'),
+                              (('--serial', 'DUP'), '2 WCH devices with serial DUP'),
+                              (('--serial', ''), "0 WCH devices with serial ''"),
+                              (('--port', '5-9'), '0 WCH devices with port 5-9')):
+            with self.subTest(args):
+                code, out, err = self.main('probes', '--version', *args)
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn(message, err)
+        self.assertEqual([c for c in self.calls('wlink-iap') if '-V' in c], [])
+
+    # run
+
+    SLEEPER = [sys.executable, '-c', 'import time; time.sleep(20)']
+
+    def killed(self, real_kill):
+        """Popen.kill patched to record its process and call real_kill; the list of processes."""
+        procs = []
+
+        def kill(p):
+            if p not in procs:
+                procs.append(p)
+            real_kill(p)
+        patch = mock.patch.object(probe.subprocess.Popen, 'kill', kill)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return procs
+
+    def test_run_kills_and_reaps_a_command_that_times_out(self):
+        procs = self.killed(probe.subprocess.Popen.kill)
+        with self.assertRaisesRegex(probe.Refused, r'did not finish in 0\.1 s$'):
+            probe.run(self.SLEEPER, timeout=0.1)
+        self.assertIsNotNone(procs[0].returncode)
+
+    def test_run_reports_a_command_that_outlives_its_kill(self):
+        real_kill = probe.subprocess.Popen.kill
+        procs = self.killed(lambda p: None)                        # as SIGKILL on a task in uninterruptible sleep
+        with mock.patch.object(probe, 'KILL_GRACE', 0.1, create=True), self.assertRaises(probe.Refused) as cm:
+            probe.run(self.SLEEPER, timeout=0.1)
+        p, = procs
+        self.addCleanup(p.communicate)
+        self.addCleanup(real_kill, p)
+        self.assertRegex(str(cm.exception), rf'did not finish in 0\.1 s; pid {p.pid} outlived its kill')
+
+    def test_a_wlink_that_times_out_costs_only_the_indexes(self):
+        self.linke('5-2.4', 'AAA', 42)
+        with mock.patch.object(probe, 'run', side_effect=probe.Refused('wlink list did not finish in 30 s; pid 7')):
+            code, out, err = self.main('probes', '--json')
+        self.assertEqual((code, [d['index'] for d in json.loads(out)]), (0, [None]))
+        self.assertIn('pid 7', err)
 
     # fw-update
 
@@ -334,6 +427,18 @@ class ProbeTest(unittest.TestCase):
                                lambda path, *a: None if '5-2.4' in path else real(path, *a)):   # did not answer
             got = [(d['port'], d['serial']) for d in probe.usb_devices()]
         self.assertEqual(got, [('5-2.4', ''), ('5-2.5', '')])
+
+    def test_usb_devices_drops_a_serial_read_across_a_re_enumeration(self):
+        d = self.linke('5-2.4', 'AAA', 42)
+        real = probe.usb_observe.read_sysfs
+
+        def replug_then_read(path, *a):
+            d.rename(self.tmp / 'unplugged')
+            self.device('5-2.4', '1a86', '8010', 'BBB')
+            return real(path, *a)
+        with mock.patch.object(probe.usb_observe, 'read_sysfs', replug_then_read):
+            got = [(d['port'], d['serial']) for d in probe.usb_devices()]
+        self.assertEqual(got, [('5-2.4', '')])
 
     # config
 

@@ -19,6 +19,7 @@ below), wlink-rs as its upstream release (0.1.3 or later knows CH32V4x7);
 ```bash
 S=<skill dir>/scripts/probe.py
 $S probes --version                    # every WCH probe: port, serial, mode, wlink index, firmware vNN
+$S probes --version --serial S         # that probe only; --serial or --port, repeatable
 $S fw-update --serial S --image F      # image must be listed in tools.toml for that model
 $S fw-recover --port 5-2.5 --model WCH-LinkE-CH32V305 --image F   # probe stuck in IAP mode
 $S config --chip CH582 --show --wait 60
@@ -31,8 +32,11 @@ $S config --chip CH582 --set CFG_RESET_EN=1 --wait 60
   (`wlink -d N`) changes with plugging; a bare command once erased the wrong
   board. `probe.py` and the patched backends refuse anything ambiguous.
 - **Read a probe's version without its target.** `probes --version` asks the
-  probe only. `wlink status` attaches and halts the target: never use it to
-  learn a firmware version.
+  probe only, but opens every probe it lists: on a farm, name the ones whose
+  locks you hold (`--serial`/`--port`). A probe that cannot be read, one another
+  process holds say, shows its error in its row and the exit status is 3; the
+  others are still listed. `wlink status` attaches and halts the target: never
+  use it to learn a firmware version.
 - **Firmware images are pinned.** A newer image goes into `tools.toml` with its
   source and revision before any probe gets it. There is no "latest": a probe
   on a version no listed image provides stays there until its image is found.
@@ -69,14 +73,16 @@ is pointed at it, so the previous build stays for comparison:
 (set -e; T=<skill dir>; B=$(mktemp -d); cd "$B"   # fresh tree; any failure stops before install
  W=$(sha256sum $T/patches/wlink-iap.patch | cut -c1-8); C=$(sha256sum $T/patches/wchisp.patch | cut -c1-8)
  git clone -q https://github.com/cjacker/wlink-iap; git -C wlink-iap checkout -q 8c36f5e06730938414e06beb09e0ec196fb127f0
- git -C wlink-iap apply $T/patches/wlink-iap.patch; make -C wlink-iap   # needs libusb-1.0 dev headers
+ git -C wlink-iap apply $T/patches/wlink-iap.patch
+ echo "#define PATCH_ID \"$W\"" > wlink-iap/src/patch_id.h; make -C wlink-iap   # needs libusb-1.0 dev headers
  git clone -q https://github.com/ch32-rs/wchisp; git -C wchisp checkout -q 139315fc2bed971c2311c9d022aab9c13752eece
  git -C wchisp apply $T/patches/wchisp.patch; (cd wchisp && cargo build --release)
  install -m755 wlink-iap/src/wlink-iap ~/bin/wlink-iap-8c36f5e-$W; ln -sfn wlink-iap-8c36f5e-$W ~/bin/wlink-iap
  install -m755 wchisp/target/release/wchisp ~/bin/wchisp-0.3.0-139315f-$C; ln -sfn wchisp-0.3.0-139315f-$C ~/bin/wchisp)
 ```
 
-`probe.py` refuses an unpatched build.
+`probe.py` refuses an unpatched build, and a wlink-iap whose usage text names
+another patch hash than this skill's `patches/wlink-iap.patch`.
 
 ## Where things are
 
