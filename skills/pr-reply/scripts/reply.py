@@ -129,13 +129,13 @@ import gh_repo  # noqa: E402
 from gh_cli import gh  # noqa: E402
 from gh_reads import reads_as_sent  # noqa: E402
 from seal import RATE_LIMITED, emit, fnv1a, sealed  # noqa: E402
+import waiting_person  # noqa: E402
 
 THREADS_QUERY = ('query($o:String!,$r:String!,$p:Int!,$c:String){repository(owner:$o,name:$r){'
                  'pullRequest(number:$p){reviewThreads(first:100,after:$c){pageInfo{hasNextPage endCursor}'
                  'nodes{id isResolved comments(first:1){nodes{databaseId}}}}}}}')
 RESOLVE_MUTATION = 'mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}'
 BODY_MAX = 300
-TRUSTED = ('OWNER', 'MEMBER', 'COLLABORATOR')  # harvest.py's: who a run must not talk over
 
 
 class ApiError(Exception):
@@ -230,25 +230,21 @@ class Poster:
         return [c for c in self.review_comments() if root in (c['id'], c.get('in_reply_to_id'))]
 
     def waiting_person(self, target, post=False):
-        """From a fresh listing, the first comment in target's thread by a person (a trusted account, no Bot, neither ours
-        nor the PR author's) that no later comment by the PR author answers, else None; with post, target itself is
-        left out, since the reply answers it. Our comments answer no one, as in harvest.py: a person's comment that
-        lands while our reply is posted is then never taken for answered by it. Nor does a Bot-typed author's comment,
-        which harvest.py skips."""
+        """From a fresh listing, the first comment in target's thread that waits for the PR author's answer by
+        lib/waiting_person.py, harvest.py's rule too, else None; with post, target itself is left out, since the reply
+        answers it. Our comments answer no one: a person's comment that lands while our reply is posted is then never
+        taken for answered by it."""
         self._review = None
-        thread = self.thread(target)
+        thread = [waiting_person.Comment(c['id'], user.get('login'), c.get('author_association'), user.get('type') == 'Bot', c)
+                  for c in sorted(self.thread(target), key=lambda c: c['id'], reverse=True) for user in [c.get('user') or {}]]
 
-        def person(c, author):
-            return (c.get('user') or {}).get('type') != 'Bot' and c.get('author_association') in TRUSTED and \
-                c['user']['login'] not in (self.me, author)
+        def found(author):
+            return [c.raw for c in waiting_person.waiting(thread, author, self.me, target['id'] if post else None)]
         # The PR author is read only when a comment could be a person's.
-        if not any(person(c, None) for c in thread):
+        if not found(''):
             return None
-        author = self.author()
-        answers = [c['id'] for c in thread
-                   if author != self.me and c['user']['login'] == author and c['user'].get('type') != 'Bot']
-        latest = max(answers, default=0)
-        return next((c for c in thread if person(c, author) and c['id'] > latest and not (post and c['id'] == target['id'])), None)
+        waits = found(self.author())
+        return waits[-1] if waits else None
 
     def unanswered(self, target, what, post=False):
         """Why a reply (post) or resolve in target's thread must wait for a person, None when it need not."""
