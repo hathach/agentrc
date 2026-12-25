@@ -96,7 +96,7 @@ class PreflightTest(unittest.TestCase):
             'prRepo': 'someone/tinyusb',
             'prUrl': VIEW['url'], 'prState': 'OPEN', 'remote': 'origin', 'upstreamBranch': 'fix', 'pushUrls': ['git@github.com:someone/tinyusb.git'],
             'head': self.git('rev-parse', 'HEAD').strip(), 'dirty': ['?? junk.o'],
-            'pr': 7, 'badPushUrl': ''})
+            'pr': 7, 'badPushUrl': '', 'bashHooks': []})
         self.assertEqual(self.gh_calls()[-1], 'api repos/{owner}/{repo}/git/ref/heads/master', 'the base repository gh resolves for the PR')
         self.assertEqual(set(self.gh_calls('gh.repo')), {'hathach/tinyusb'}, 'every gh call names the repository')
 
@@ -327,6 +327,38 @@ class PreflightTest(unittest.TestCase):
             self.assertEqual(self.pin()[1]['error'], 'this interpreter does not know its own path (sys.executable is empty)')
         for argv in (['--recheck', '--module', 'yaml'], ['--pr', '7', '--module', 'os.path']):
             self.assertIn('usage', self.pin(*argv)[1]['error'], argv)
+
+    def test_bash_hooks_names_the_local_hooks_a_host_without_bash_cannot_run(self):
+        # #662: a repair whose commit the repository's hooks can never pass.
+        (self.repo / 'tools').mkdir()
+        (self.repo / 'tools' / 'gen').write_text('#!/usr/bin/env bash\necho\n')
+        (self.repo / 'tools' / 'py').write_text('#!/usr/bin/env python3\n')
+        hook = lambda id, entry, language='system', extra='': (
+            f"      - {{id: {id}, name: x, entry: '{entry}', language: {language}{extra}}}\n")
+        config = self.repo / '.pre-commit-config.yaml'
+        config.write_text('repos:\n  - repo: https://github.com/o/r\n    rev: v1\n    hooks:\n      - id: remote\n'
+                          '  - repo: local\n    hooks:\n' +
+                          hook('named', 'bash tools/x') + hook('full', '/usr/bin/sh -c true') + hook('dotsh', './x.sh --all') +
+                          hook('shebang', 'tools/gen', 'script') + hook('python', 'tools/py', 'script') +
+                          hook('suite', 'python -m pytest tests', 'python') + hook('grep', 'bash', 'pygrep') +
+                          hook('push', 'bash x', extra=', stages: [pre-push]') + hook('commit', 'bash x', extra=', stages: [commit]') +
+                          hook('unread', '"open'))
+        with mock.patch.object(preflight.windows, 'bash', return_value=None):
+            code, out = self.pin()
+            self.assertEqual((code, out['bashHooks']), (0, ['named', 'full', 'dotsh', 'shebang', 'commit']))
+            config.write_text(config.read_text().replace('repos:', 'default_stages: [pre-push]\nrepos:', 1))
+            self.assertEqual(self.pin()[1]['bashHooks'], ['commit'])
+            for unreadable in ('repos: [', 'repos: 1', '- x', ''):
+                config.write_text(unreadable)
+                self.assertEqual(self.pin()[1]['bashHooks'], [], unreadable)
+            config.unlink()
+            self.assertEqual(self.pin()[1]['bashHooks'], [])
+
+    def test_bash_hooks_names_none_where_a_bash_is_on_path(self):
+        (self.repo / '.pre-commit-config.yaml').write_text(
+            'repos:\n  - repo: local\n    hooks: [{id: a, name: a, entry: bash x, language: system}]\n')
+        with mock.patch.object(preflight.windows, 'bash', return_value='C:/Git/bin/bash.exe'):
+            self.assertEqual(self.pin()[1]['bashHooks'], [])
 
     def test_usage(self):
         for argv in (['--pr', 'x'], ['--pr', '7', '--recheck'], ['--frob'], ['--recheck', '--needs', 'x'], ['--recheck', '--repo', 'o/r']):

@@ -238,7 +238,7 @@ const quotedAfter = (prefix) => (prompt) => {
   const m = String(prompt).match(new RegExp(`${prefix.source.replace(/\\\.py/g, '\\.py"?')} ((?:${q.source} ?)+)`))
   return m ? [...m[1].matchAll(q)].map(t => ps ? nativeWord(t[0].slice(1, -1).replaceAll("''", "'")) : t[0].slice(1, -1).replaceAll(`'\\''`, `'`)) : []
 }
-const pathLine = quotedAfter(new RegExp(`commits\\.py commit (?:--skip-hooks ${SHQ.source} )?--receipt ${SHQ.source} --request ${SHQ.source}`))
+const pathLine = quotedAfter(new RegExp(`commits\\.py commit --evidence ${SHQ.source} (?:--env=${SHQ.source} )*--receipt ${SHQ.source} --request ${SHQ.source}`))
 const auditScope = quotedAfter(/commits\.py head --parent [0-9a-f]{40}/)
 // A deterministic 40-hex blob id per path, shared by the hook snapshot and the audit's ls-tree.
 const blobOf = (f) => [...f].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 0xffffffff, 7).toString(16).padStart(40, '0')
@@ -257,7 +257,9 @@ const failedChecks = (ci) => (ci.realFailures || []).map((rf, i) => {
 const receiptOf = (head, prHead, detail, pushed = true) => ({
   pushed, detail, heads: PIN.pushUrls.map(url => ({ url, head })), prState: 'OPEN', ...(prHead === undefined ? {} : { prHead }),
 })
-const hookQuoted = quotedAfter(/hooks\.py/)
+const hookQuoted = quotedAfter(/hooks\.py[^`]*? --/)
+// The --job directory of a hooks.py or build.py command.
+const jobOf = (prompt) => flagValues(prompt, 'job')[0]
 // reply.py's printed receipts leave out a null resolved or error.
 const printed = (receipts) => receipts.map(r => Object.fromEntries(Object.entries(r).filter(([k, v]) => v !== null || !['resolved', 'error'].includes(k))))
 const lsTreeOf = (paths) => paths.map(f => `100644 blob ${blobOf(f)}\t${f}`)
@@ -286,6 +288,7 @@ async function run(opts = {}) {
   let observed = null // the last validator observedAt, a trigger's default finishing time
   let brokenWriter = false // a writer reported a failed build since the last candidate build
   let buildWaits = 0 // build.py --job calls answered so far
+  let hookWaits = 0 // hooks.py --job calls answered so far
   const receiptFiles = opts.receiptFiles ?? new Map() // reply.py or sonar.py --receipt path -> the line its first run saved there
   const sonarMarked = new Set() // comments whose SonarCloud issue a sonar.py run marked
   const replied = opts.replied ?? new Set() // comments a reply.py run posted to, which a rerun finds there (rerunReuses)
@@ -595,13 +598,18 @@ async function run(opts = {}) {
     }
     if (label.startsWith('hooks#')) {
       if (opts.hooks === null) return null // a dead hook agent
+      // hooks.py --job's line: running for the first opts.hooksRunning waits, then the finished runs and their evidence.
+      if (hookWaits++ < (opts.hooksRunning ?? 0)) return { state: 'running', revision: head, elapsed: 540 * hookWaits }
       // The tree as the hooks find it: exactly the owned paths, modified. A case
       // that wants a hook to regenerate something overrides `after`.
       const owned = hookQuoted(prompt)
       const status = owned.map(f => ` M ${f}`)
       const snap = owned.map(f => `644 ${blobOf(f)} ${f}`)
-      const base = { ran: true, passed: true, modifiedBy: [], failed: [], baselineFailed: [], notRerun: [], before: status, after: status, snapshotBefore: snap, snapshotAfter: snap }
-      return { ...base, ...(typeof opts.hooks === 'function' ? opts.hooks(base) : opts.hooks) }
+      const base = { state: 'done', revision: head, evidence: `${jobOf(prompt)}/evidence.json`, covers: ['lint'],
+        ran: true, passed: true, modifiedBy: [], failed: [], baselineFailed: [], notRerun: [], before: status, after: status, snapshotBefore: snap, snapshotAfter: snap }
+      const line = { ...base, ...(typeof opts.hooks === 'function' ? opts.hooks(base, label) : opts.hooks) }
+      for (const k of Object.keys(line)) if (line[k] === undefined) delete line[k] // a member the script left out
+      return line
     }
     if (label.startsWith('commit#')) {
       if (opts.commit === null) return null // a dead commit agent
@@ -730,6 +738,11 @@ async function run(opts = {}) {
         : { outcome: 'notDue', detail: 'Review rate limited', retryAt: null, again }
       return answer === null ? null : conforms(options.schema, { at: answer.error ? '' : observed, ...structuredClone(answer) }, label)
     }
+    if (label.startsWith('crleave#')) {
+      // coderabbit_trigger.py --request --register's line on a head with nothing left to ask.
+      const answer = 'crLeave' in opts ? opts.crLeave : { outcome: 'notLimited', detail: 'reviewed', retryAt: null }
+      return answer === null ? null : conforms(options.schema, { at: observed ?? at(0), ...answer }, label)
+    }
     if (label.startsWith('crrequest#')) {
       // coderabbit_trigger.py --request's line: requested unless opts.crRequest(label) answers otherwise.
       const answer = typeof opts.crRequest === 'function' ? opts.crRequest(label, observed) : 'crRequest' in opts ? opts.crRequest
@@ -740,7 +753,7 @@ async function run(opts = {}) {
       // The repository's build for the batch, resolved when the caller named none.
       const plan = typeof opts.buildPlan === 'function' ? opts.buildPlan(label) : opts.buildPlan
       if (plan === null) return null
-      return conforms(options.schema, { command: 'make -C <BUILD> all', setup: null, requires: [], contract: ['AGENTS.md'], reason: 'stub contract', error: null, ...plan }, label)
+      return conforms(options.schema, { command: 'make -C <BUILD> all', setup: null, requires: [], contract: ['AGENTS.md'], reason: 'stub contract', error: null, families: [], familyList: null, ...plan }, label)
     }
     if (label.startsWith('build#')) {
       // build.py --job's line: running for the first opts.buildRunning waits, then the receipt: the build fails when a
@@ -755,7 +768,8 @@ async function run(opts = {}) {
       const base = baseSha && MERGE_BASE
       return conforms(options.schema, bare({
         state: 'done', revision: head, snapshot: 'snap', snapshotAfter: 'snap',
-        command: asked('command')[0].replaceAll('<BUILD>', '/tmp/b').replaceAll('<BASE>', base ?? '<BASE>'), baseSha, base, setup: asked('setup')[0] ?? '', requires: asked('require'), stage: 'build',
+        command: asked('command')[0].replaceAll('<BUILD>', '/tmp/b').replaceAll('<BASE>', base ?? '<BASE>'), baseSha, base, setup: asked('setup')[0] ?? '', requires: asked('require'),
+        ...(asked('require-path').length ? { requirePaths: asked('require-path') } : {}), stage: 'build',
         buildDir: '/tmp/b', exit,
         log: '/tmp/candidate.log', retained: [],
         ...(typeof over === 'function' ? over(label, String(prompt)) : over),
@@ -963,8 +977,20 @@ test('a malformed or unknown argument throws before any agent runs', async () =>
     [{ protected: '^test/hil/(' }, /protected is not a valid regex/],
     [{ protected: '   ' }, /non-empty regex string/],
     [{ protected: 7 }, /non-empty regex string/],
+    [{ protected: ['^a/', ''] }, /non-empty regex string/],
+    [{ protected: ['^a/', '('] }, /protected is not a valid regex/],
+    ...[{}, 7, [{ key: 'x', cells: ['a'], rig: 'r', reason: 'y' }], [{ key: '0'.repeat(16), cells: [], rig: 'r', reason: 'y' }],
+      [{ key: '0'.repeat(16), cells: ['a'], reason: 'y' }], [{ key: '0'.repeat(16), cells: [1], rig: 'r', reason: 'y' }],
+      [{ key: '0'.repeat(16), cells: ['a'], rig: ' ', reason: 'y' }], [{ key: '0'.repeat(16), cells: ['a'], rig: 'r', reason: 'y', scope: 's' }],
+      [1, 2].map(() => ({ key: '0'.repeat(16), cells: ['a'], rig: 'r', reason: 'y' }))].map(skippedFailures => [{ skippedFailures }, /skippedFailures must be \[/]),
+    [{ skippedFailures: [{ key: '0'.repeat(16), cells: ['a'], rig: 'r', reason: 'y' }], acceptedFailures: [{ key: '0'.repeat(16), reason: 'r', scope: 's' }] },
+      /skipped and accepted/],
+    [{ generated: ['^a/'] }, /generated must be a non-empty regex string/],
     [{ generated: '^hw/bsp/(' }, /generated is not a valid regex/],
     [{ generated: '' }, /generated must be a non-empty regex string/],
+    // #638: each a NAME: value hooks.py's --env takes
+    ...['A=b', ['A=b'], { '1A': 'x' }, { 'A B': 'x' }, { A: 1 }, { A: 'x\ny' }, { SKIP: 'x' }, { GIT_DIR: 'x' }, { AGENTRC_EMIT: 'x' }, { AGENTRC_STDIN: 'x' }, { A: 'x', a: 'y' }]
+      .map(hooksEnv => [{ hooksEnv }, /hooksEnv must be \{ NAME: value \}/]),
     [{ autoPush: false, markSonar: true }, /markSonar publishes to SonarCloud: it needs autoPush/],
     // #311
     [{ repository: PICO }, /unknown argument\(s\) \["repository"\]: pr-babysit takes only pr, repo, python, shell, reviewers/],
@@ -1585,7 +1611,8 @@ test('the committer gets the claims without their hints, and the message on stdi
   // The message file is one the workflow names, outside .git, and the commit runs only after its write (#510).
   const [, file] = commit.match(/with your file tool to exactly (\/tmp\/pr-babysit-receipts-x\/commit_1-review\.1\.[0-9a-f]{8}\.in), outside the checkout/)
   assert.ok(commit.includes(`Only once that write has returned, run exactly \`AGENTRC_EMIT=`), commit)
-  assert.ok(commit.includes(`commits.py commit --receipt '/tmp/pr-babysit-receipts-x/commit#1-review.json' --request 'commit#1-review' 'src/a.c' < '${file}'\``), commit)
+  assert.ok(evidenceOnly(commit), commit)
+  assert.ok(commit.includes(` --receipt '/tmp/pr-babysit-receipts-x/commit#1-review.json' --request 'commit#1-review' 'src/a.c' < '${file}'\``), commit)
   assert.doesNotMatch(commit, /temporary file|mktemp|rm -f/)
 })
 
@@ -1846,6 +1873,45 @@ test('a build receipt counts only as the run that was asked for', async () => {
     assert.equal(result.reason, 'build-unverifiable', JSON.stringify(candidate))
     assert.ok(logs.some(l => why.test(l)), `${why}\n${logs.join('\n')}`)
   }
+})
+
+test('each board family\'s setup, tools and SDK reach the build shell, Espressif\'s whatever the resolver gave (#645)', async () => {
+  const family = (name, over = {}) => ({ name, setup: null, requires: [], paths: [], ...over })
+  const command = 'python3 check_build.py --base <BASE> --worktree'
+  const buildPlan = { command, setup: 'export A=1', requires: ['python3', 'cmake'], families: [family('stm32f4', { setup: 'export A=1', requires: ['arm-none-eabi-gcc', 'cmake'] }),
+    family('espressif'), family('synergy', { paths: ['hw/mcu/renesas/ssp'] })] }
+  const { result, calls, logs } = await run({ reviews: oneValid, buildPlan })
+  const build = calls.find(c => c.label === 'build#1-review').prompt
+  assert.deepEqual([flagValues(build, 'setup'), flagValues(build, 'require'), flagValues(build, 'require-path')],
+    [['export A=1\n. "$IDF_PATH/export.sh"'], ['python3', 'cmake', 'arm-none-eabi-gcc', 'idf.py'], ['hw/mcu/renesas/ssp']])
+  assert.equal(result.history[0].reviewPush.pass, true, 'the receipt names them back')
+  assert.ok(logs.includes("build:resolve#1-review: builds the board families stm32f4, espressif, synergy, by the resolver's word alone: the contract gives no list to check that against"), logs.join('\n'))
+  // Its own spelling of the export is not run twice.
+  const own = await run({ reviews: oneValid, buildPlan: { command, families: [family('Espressif', { setup: 'source ${IDF_PATH}/export.sh', requires: ['idf.py'] })] } })
+  assert.deepEqual([flagValues(own.calls.find(c => c.label === 'build#1-review').prompt, 'setup'), flagValues(own.calls.find(c => c.label === 'build#1-review').prompt, 'require')],
+    [['source ${IDF_PATH}/export.sh'], ['idf.py']])
+  const ps = await run({ args: { shell: 'powershell' }, reviews: oneValid, buildPlan: { command, families: [family('espressif')] } })
+  assert.ok(ps.calls.find(c => c.label === 'build#1-review').prompt.includes('$env:IDF_PATH/export.ps1'))
+  // A missing SDK stops the shell before the build: no verdict on the fix.
+  const absent = await run({ reviews: oneValid, buildPlan, candidate: { stage: 'prerequisite', exit: 127 } })
+  assert.equal(absent.result.reason, 'build-unverifiable')
+  const other = await run({ reviews: oneValid, buildPlan, candidate: { requirePaths: [] } })
+  assert.match(other.result.detail, /the receipt is for another setup/)
+})
+
+test('a board family the contract\'s own list names and the resolver left out is no resolved build (#645)', async () => {
+  const families = ['stm32f4', 'rp2040'].map(name => ({ name, setup: null, requires: [], paths: [] }))
+  const familyList = { source: 'tools/build.py --list', names: ['rp2040', 'espressif', 'stm32f4'] }
+  const { result, labels } = await run({ reviews: oneValid, buildPlan: { families, familyList } })
+  assert.equal(result.reason, 'build-unverifiable')
+  assert.match(result.detail, /^build contract not resolved: tools\/build\.py --list lists the board families espressif, whose setup and tools the resolver left out$/)
+  assert.equal(labels.some(l => l.startsWith('build#')), false)
+  const whole = await run({ reviews: oneValid, buildPlan: { families, familyList: { ...familyList, names: ['STM32F4', 'rp2040'] } } })
+  assert.equal(whole.result.history[0].reviewPush.pass, true)
+  assert.ok(whole.logs.includes('build:resolve#1-review: builds the board families stm32f4, rp2040, all that tools/build.py --list lists'), whole.logs.join('\n'))
+  const { prompt } = whole.calls.find(c => c.label === 'build:resolve#1-review')
+  assert.match(prompt, /families = every board family command builds, .* never guessed from its spelling/)
+  assert.match(prompt, /familyList = /)
 })
 
 test('a build command refusing its own arguments is a resolution failure, never a broken candidate (#557)', async () => {
@@ -2318,7 +2384,7 @@ test("with no protected argument, a CI fix's guess at a baseline path is dropped
 })
 
 test('with no protected argument, the publisher refuses an owned baseline path a broken scope filter let through', async () => {
-  const filter = `protectedRe.test(f) ? "protected, the caller's to change"`
+  const filter = `isProtected(f) ? "protected, the caller's to change"`
   assert.ok(body.includes(filter), 'the scope filter this case disables')
   const { result, labels, logs } = await run({ body: body.replace(filter, 'false ? ""'), reviews: { findings: [finding({ file: 'AGENTS.md' })], replies: [], bots: 'reviewed' } })
   assert.deepEqual(labels.filter(l => l.startsWith('fix:')), ['fix:AGENTS.md'])
@@ -2601,6 +2667,24 @@ test('CI stuck through two whole waits asks ci_recover.py once per head; a recov
   assert.equal(dead.result.ciRecovery.outcome, 'unknown')
   const moving = await run({ ci: RUNNING, args: { maxCycles: 3 } })
   assert.deepEqual(recovers(moving.labels), [], 'only where ci-stuck would stop')
+})
+
+test('a GitHub rate limit on the recovery stops github-rate-limited, not ci-stuck, and is not the head\'s one recovery (#689)', async () => {
+  const stuck = { ...RUNNING, pending: 2, waiting: 'same' }
+  const recovers = (labels) => labels.filter(l => l.startsWith('cirecover#'))
+  const rateLimit = { observedAt: at(30), resetAt: at(60), secondary: false }
+  const skipped = { runId: 43095438193, attempt: 1, workflow: 'tests', outcome: 'skipped', reason: 'nothing was sent', evidence: [], newAttempt: null, record: null }
+  const sent = { ...skipped, outcome: 'uncertain', reason: 'no step in it is sent again', record: '/x/o-r-43095438193-1.json' }
+  for (const answer of [{ outcome: 'limited', detail: 'run 43095438193 attempt 1: skipped', runs: [skipped], rateLimit },
+    { outcome: 'uncertain', detail: 'run 43095438193 attempt 1: uncertain', runs: [sent], rateLimit }, { error: 'gh: API rate limit exceeded', rateLimit }]) {
+    const what = answer.outcome ?? 'an error line'
+    const { result, labels } = await run({ ci: stuck, ciRecover: answer, args: { maxCycles: 6 } })
+    assert.deepEqual([result.reason, recovers(labels)], ['github-rate-limited', ['cirecover#2']], what)
+    assert.deepEqual(result.rateLimit, { error: answer.error ?? answer.detail, ...rateLimit }, what)
+    // Past the reset the relaunch asks the script again, which dedupes its own steps.
+    const again = await run({ ci: stuck, ciRecover: { outcome: 'none', detail: 'nothing', runs: [] }, args: { maxCycles: 6, state: result.state } })
+    assert.deepEqual([again.result.reason, recovers(again.labels).length], ['ci-stuck', 1], what)
+  }
 })
 
 const GATED = ['Build (run 43344617970, completed/action_required: awaiting maintainer approval)',
@@ -7173,9 +7257,47 @@ test('a state from a run with other arguments, or of another shape, is refused',
     /different arguments \(reviewers: \["coderabbit"\] vs \["coderabbit","copilot"\]\): \{"pr":3888,/)
   const pinned = adoptionState({ protected: '^test/hil/' })
   await assert.rejects(run({ args: { ...adoptionArgs(pinned), protected: undefined } }),
-    (e) => e.message.startsWith(`state was made by a run with different arguments (protected: ${JSON.stringify(pinned.config.protected)} vs null): {`),
-    'the differing key first, as the state and the launch have it')
+    (e) => e.message.startsWith(`the state protects ${JSON.stringify([pinned.config.protected])} and this launch gives no protected`),
+    'named in the shape the argument takes')
   await assert.rejects(run({ args: { maxCycles: 3, state: seal({ version: 0 }) } }), /not a pr-babysit state/)
+})
+
+test('a continuation adds its protected to the state\'s, whatever launch the state is from, and never drops one (#707)', async () => {
+  const YIELDS = { autoPush: true, maxCycles: 3, yieldAfterCycle: true }
+  const touches = (file) => ({ findings: [finding({ commentId: 77, file })], replies: [], bots: 'reviewed' })
+  const withheld = (r) => [r.result.reason, r.labels.some(l => l.startsWith('fix:'))]
+  // A state saved before #707 held null or one regex: its seal is over that shape, and it goes on with what it carried.
+  for (const [before, after] of [[null, ['^gate\\/']], ['^test\\/hil\\/', ['^test\\/hil\\/', '^gate\\/']]]) {
+    const state = adoptionState({ protected: before, maxCycles: 3, answeredWith: [[5, { how: 'refutation', digest: 'd5' }]],
+      reviewClock: { sha: HEAD, eventAt: null, since: at(0), triggeredAt: at(0) } })
+    const a = await run({ args: { ...YIELDS, protected: '^gate/', state }, reviews: touches('gate/check.py') })
+    assert.deepEqual(withheld(a), ['fixes-withheld', false], String(before))
+    const { config, cyclesUsed, answeredWith, reviewClock } = a.result.state
+    assert.deepEqual([config.protected, cyclesUsed, answeredWith[0], reviewClock.triggeredAt], [after, 2, state.answeredWith[0], at(0)], String(before))
+    assert.ok(a.logs.includes('state: this launch adds ["^gate\\\\/"] to its protected paths'), a.logs.join('\n'))
+    // Its config, as launch_result.py's `pinned` gives it, passes back; one of its members is enough, the rest are kept.
+    for (const given of [config.protected, '^gate/']) {
+      const b = await run({ args: { ...YIELDS, protected: given, state: a.result.state }, reviews: touches(before ? 'test/hil/rig.json' : 'gate/x') })
+      assert.deepEqual([...withheld(b), b.result.state.config.protected], ['fixes-withheld', false, after], JSON.stringify(given))
+    }
+    for (const none of [undefined, null, []]) {
+      await assert.rejects(run({ args: { ...YIELDS, protected: none, state: a.result.state } }),
+        (e) => e.message === `the state protects ${JSON.stringify(after)} and this launch gives no protected: pass that value, alone or with more`)
+    }
+  }
+  assert.deepEqual((await run({ args: YIELDS })).result.state.config.protected, [])
+  const none = await run({ args: { ...YIELDS, state: adoptionState({ maxCycles: 3 }) } })
+  assert.deepEqual(none.result.state.config.protected, [], 'none on either side goes on with the baseline alone')
+  // Each regex keeps its own groups and backreferences.
+  const own = await run({ args: { ...YIELDS, protected: ['^(gate)/', '^(a|b)/\\1/'] }, reviews: touches('b/b/x.c') })
+  assert.deepEqual(withheld(own), ['fixes-withheld', false])
+  for (const bad of [7, '', '(', ['('], [7], [''], {}]) {
+    const state = adoptionState({ maxCycles: 3 })
+    await assert.rejects(run({ args: { ...YIELDS, protected: '^gate/', state: seal({ ...state, config: { ...state.config, protected: bad } }) } }),
+      /the state's config\.protected is not a list of regexes/, JSON.stringify(bad))
+  }
+  await assert.rejects(run({ args: { ...YIELDS, protected: '^gate/', state: { ...adoptionState({ protected: '^x/', maxCycles: 3 }), config: { ...adoptionState().config, protected: ['^x\\/'] } } } }),
+    /state digest mismatch/, 'the seal is checked over the shape the state came in')
 })
 
 // adopting an audited local chain without resetting the carried ledger
@@ -7611,14 +7733,14 @@ test('adoptReviewedProtected and adoptProtected admit a baseline path as they ad
   assert.equal(named.result.history[1].adoption.publication, 'pushed', named.result.detail)
 })
 
-test("a state pinned before the baseline resumes under it, its protected still the caller's regex or null", async () => {
+test("a state pinned before the baseline resumes under it, its protected still the caller's regexes alone", async () => {
   const fresh = await fixFor('src/a.c')
-  assert.equal(fresh.result.state.config.protected, null, 'the baseline is never recorded as an argument')
+  assert.deepEqual(fresh.result.state.config.protected, [], 'the baseline is never recorded as an argument')
   for (const pattern of [null, '^test/hil/']) {
     const state = adoptionState({ protected: pattern })
     const r = await run({ args: adoptionArgs(state, { adoptHead: undefined }), reviews: { findings: [finding({ file: 'sub/CLAUDE.md' })], replies: [], bots: 'reviewed' } })
     assertWithheld(r, 'sub/CLAUDE.md', String(pattern))
-    assert.equal(r.result.state.config.protected, state.config.protected, String(pattern))
+    assert.deepEqual(r.result.state.config.protected, pattern ? [state.config.protected] : [], String(pattern))
   }
 })
 
@@ -7975,6 +8097,9 @@ test('recorded hook output is committed, audited and pushed with the fix', async
   assert.deepEqual(result.history[0].reviewPush.generated, ['docs/boards.rst'])
 })
 
+// The commit command takes its skips from the hooks job's evidence alone.
+const evidenceOnly = (prompt) => /commits\.py commit --evidence '[^']+\/hooks-1-review-[0-9a-f]{8}\/evidence\.json' --receipt /.test(prompt) && !prompt.includes('--skip-hooks')
+
 test('a failing hook is refused by name and first line unless it fails on HEAD too', async () => {
   // A host that cannot run a hook (a broken compiler, a codepage) fails it with or without the fix (#378).
   const unit = { hook: 'unit-test', error: 'preprocessing failed' }
@@ -7986,14 +8111,14 @@ test('a failing hook is refused by name and first line unless it fails on HEAD t
 
   const { result, logs, calls } = await run({ ...publishing, hooks: { passed: false, failed: [unit, cov], baselineFailed: ['unit-test', 'drivers-coverage'] } })
   assert.equal(result.history[0].reviewPush.pass, true, 'the fix is published')
-  // an installed pre-commit hook reruns them on the commit: only the excused ones are skipped there
-  assert.ok(calls.find(c => c.label === 'commit#1-review').prompt.includes("commits.py commit --skip-hooks 'unit-test,drivers-coverage' --receipt "))
+  // an installed pre-commit hook skips them on the commit by the evidence, which holds the excused ones (#659)
+  assert.ok(evidenceOnly(calls.find(c => c.label === 'commit#1-review').prompt))
   // shq quotes a `'` in an id as `'\\''`: the scope after it still reads
   const quote = { hook: "it's", error: 'x' }
   const quoted = await run({ ...publishing, hooks: { passed: false, failed: [quote], baselineFailed: [quote.hook] } })
   assert.deepEqual(pathLine(quoted.calls.find(c => c.label === 'commit#1-review').prompt), ['src/a.c'])
   const plain = await run({ ...publishing })
-  assert.ok(plain.calls.find(c => c.label === 'commit#1-review').prompt.includes('commits.py commit --receipt '), 'nothing excused, nothing skipped')
+  assert.ok(evidenceOnly(plain.calls.find(c => c.label === 'commit#1-review').prompt), 'nothing excused: the evidence says so')
   assert.ok(logs.some(l => l.endsWith(`push#1-review: hook(s) failing on HEAD too, not counted against the fix: unit-test: preprocessing failed; drivers-coverage: ${cov.error}`)))
   // a failure hooks.py never reran on HEAD is refused with the reason it gave
   const unread = await run({ ...publishing, hooks: { passed: false, failed: [unit], notRerun: [{ hook: 'unit-test', why: "PyYAML is not installed, nor is pre-commit's interpreter known, so the config was not read" }] } })
@@ -8013,6 +8138,97 @@ test('a refused hook keeps how its output ended as hooks.py bounded it, and an e
   const excused = await run({ ...publishing, hooks: { passed: false, failed: [suite], baselineFailed: ['skill-tests'] } })
   assert.equal(excused.result.history[0].reviewPush.pass, true)
   assert.ok(excused.logs.some(l => l.endsWith(`not counted against the fix: skill-tests: ${suite.error}`)))
+})
+
+test('the hook runs are a job waited out over bounded calls, whose sealed evidence the commit takes (#659)', async () => {
+  const slow = await run({ ...publishing, hooksRunning: 3 })
+  const polls = slow.calls.filter(c => c.label === 'hooks#1-review')
+  assert.equal(polls.length, 4)
+  assert.equal(new Set(polls.map(c => c.prompt.replace(emitOf(c.prompt), ''))).size, 1, 'every call names the one job')
+  assert.match(polls[0].prompt, / --job='\/tmp\/pr-babysit-receipts-x\/hooks-1-review-[0-9a-f]{8}' --wait-seconds=540 --timeout-seconds=10800 -- 'src\/a\.c'`/)
+  assert.equal(slow.logs.filter(l => l.startsWith('hooks#1-review: still running')).length, 3)
+  assert.equal(slow.result.history[0].reviewPush.pass, true)
+  assert.ok(slow.calls.find(c => c.label === 'commit#1-review').prompt.includes(`commit --evidence '${jobOf(polls[0].prompt)}/evidence.json' --receipt `))
+  // a relay that died is asked again, attaching to the same job
+  const lost = await run({ ...publishing, garble: (l, a) => l === 'hooks#1-review' ? null : a })
+  assert.equal(lost.result.history[0].reviewPush.pass, true)
+  assert.equal(new Set(lost.calls.filter(c => c.label.startsWith('hooks#')).map(c => jobOf(c.prompt))).size, 1)
+  for (const [hooks, detail] of [
+    [{ state: 'timedOut' }, /^no hook evidence: the hook runs were timedOut$/],
+    [{ state: 'abandoned' }, /^no hook evidence: the hook runs were abandoned$/],
+    [{ revision: FOREIGN }, /^no hook evidence: it is for c0ffee1, not 0f1e2d3$/],
+    [{ evidence: undefined }, /^no hook evidence: the line has no evidence$/],
+    [{ covers: undefined, ran: undefined }, /^no hook evidence: the line has no ran, covers$/],
+  ]) {
+    const r = await run({ ...publishing, hooks })
+    assert.match(r.result.history[0].reviewPushFailed.detail, detail)
+    assert.equal(r.result.history[0].reviewPushFailed.committed, false)
+    assert.ok(!r.labels.some(l => l.startsWith('commit#')), JSON.stringify(hooks))
+  }
+  const forever = await run({ ...publishing, hooksRunning: 1000 })
+  assert.equal(forever.labels.filter(l => l === 'hooks#1-review').length, 22)
+  assert.equal(forever.result.history[0].reviewPushFailed.detail, 'no hook evidence: still running after 22 waits')
+})
+
+test('a commit widened by hook output takes evidence of a second hooks job over exactly that scope (#659)', async () => {
+  const wide = await run({ ...publishing, hooks: gen })
+  assert.equal(wide.result.history[0].reviewPush.pass, true)
+  const [first, second] = ['hooks#1-review', 'hooks#1-review.wide'].map(l => wide.calls.find(c => c.label === l).prompt)
+  assert.deepEqual([hookQuoted(first), hookQuoted(second)], [['src/a.c'], ['src/a.c', 'docs/boards.rst']])
+  assert.notEqual(jobOf(first), jobOf(second))
+  assert.ok(wide.calls.find(c => c.label === 'commit#1-review').prompt.includes(`--evidence '${jobOf(second)}/evidence.json'`))
+  assert.ok(!(await run(publishing)).labels.includes('hooks#1-review.wide'), 'evidence of the fix scope serves a commit of it')
+  const wideRun = (over) => (b, label) => label.endsWith('.wide') ? over(b) : gen(b)
+  const excused = await run({ ...publishing, hooks: wideRun(() => ({ passed: false, failed: [{ hook: 'lint', error: 'bad rst' }], baselineFailed: ['lint'] })) })
+  assert.equal(excused.result.history[0].reviewPush.pass, true, 'the second runs judged that hook on HEAD over the hook output too')
+  for (const [over, detail] of [
+    [() => ({ passed: false, failed: [{ hook: 'lint', error: 'bad rst' }] }), /do not pass on the fix: lint: bad rst/],
+    [(b) => ({ after: [...b.after, ' M docs/index.rst'], modifiedBy: ['gen-doc'], snapshotAfter: [...b.snapshotAfter, `644 ${blobOf('docs/index.rst')} docs/index.rst`] }),
+      /^the hooks regenerated further path\(s\) over their own output: docs\/index\.rst$/],
+    [(b) => ({ modifiedBy: ['gen-doc'], snapshotAfter: [b.snapshotAfter[0], `644 ${'f'.repeat(40)} docs/boards.rst`] }), /a hook changed a regenerated path after the build left it: docs\/boards\.rst/],
+    [(b) => ({ snapshotBefore: [b.snapshotBefore[0], `644 ${'f'.repeat(40)} docs/boards.rst`], snapshotAfter: [b.snapshotAfter[0], `644 ${'f'.repeat(40)} docs/boards.rst`] }),
+      /^content changed between the two hook runs: docs\/boards\.rst$/],
+    [() => ({ error: 'pre-commit did not finish within 10800 s (run 1)' }), /^no hook evidence: pre-commit did not finish within 10800 s/],
+  ]) {
+    const r = await run({ ...publishing, hooks: wideRun(over) })
+    assert.match(r.result.history[0].reviewPushFailed?.detail ?? 'published', detail)
+    assert.ok(!r.labels.some(l => l.startsWith('commit#')), String(detail))
+  }
+})
+
+test('hooksEnv reaches the hook runs and the commit alike, never the build, and only the launch that names it (#638)', async () => {
+  const hooksEnv = { AGENTRC_DIR: '/pins/agent rc', NOTE: "it's" }
+  const flags = ` --env='AGENTRC_DIR=/pins/agent rc' --env='NOTE=it'\\''s' `
+  const { calls, result } = await run({ ...publishing, hooks: gen, args: { ...publishing.args, hooksEnv } })
+  assert.equal(result.history[0].reviewPush.pass, true)
+  for (const label of ['hooks#1-review', 'hooks#1-review.wide', 'commit#1-review']) assert.ok(calls.find(c => c.label === label).prompt.includes(flags), label)
+  for (const c of calls.filter(c => !/^(hooks|commit)#/.test(c.label))) assert.ok(!c.prompt.includes(' --env='), c.label)
+  assert.ok(!JSON.stringify(result.state).includes('/pins/'), 'the state carries none')
+  assert.ok(!(await run(publishing)).calls.some(c => c.prompt.includes(' --env=')))
+})
+
+test('a commit the script refused is a definite failure, never an uncertain publication (#643)', async () => {
+  const detail = 'nothing staged or committed: declared path(s) neither in the tree nor tracked: tests/new.c'
+  const { result, labels } = await run({ ...publishing, commit: { committed: false, detail } })
+  assert.deepEqual(result.history[0].reviewPushFailed, { pass: false, committed: false, detail, sha: '' })
+  assert.equal(result.state.pending, null)
+  assert.ok(!labels.some(l => /^(audit|push)#/.test(l)), 'nothing to read back or push')
+})
+
+test('a powershell launch whose repository hooks need the bash its host lacks stops before any repair (#662)', async () => {
+  const bashHooks = ['fmt', 'gen-doc']
+  const ps = { ...publishing.args, shell: 'powershell' }
+  const { result, labels } = await run({ ...publishing, args: ps, preflight: { bashHooks } })
+  assert.equal(result.reason, 'hooks-need-bash')
+  assert.deepEqual(result.hooks, bashHooks)
+  assert.ok(!labels.some(l => /^(scope|fix|build|hooks|commit|push)[:#]/.test(l)), labels.join(' '))
+  const ci = await run({ args: ps, preflight: { bashHooks }, ci: { status: 'red', infraRerun: [], realFailures: [{ check: 'build', firstError: 'boom', files: ['src/a.c'], verdict: 'real' }] } })
+  assert.equal(ci.result.reason, 'hooks-need-bash')
+  assert.ok(!ci.labels.some(l => l.startsWith('fix:')))
+  // with nothing to repair, or nothing to commit (a dry run), those hooks stop nothing
+  assert.equal((await run({ args: { shell: 'powershell' }, preflight: { bashHooks } })).result.pass, true)
+  assert.equal((await run({ ...publishing, args: { ...ps, autoPush: false }, preflight: { bashHooks } })).result.reason, 'dry-run')
+  assert.equal((await run({ ...publishing, args: ps, preflight: { bashHooks: [] } })).result.history[0].reviewPush.pass, true)
 })
 
 test('a failure no hook owns, and hook output the excused hooks never judged, are refused by cause', async () => {
@@ -8107,7 +8323,7 @@ test('a path with a space or a quote survives status, snapshot, diff-tree and ls
 
 test('a hook script that reports no evidence stops publication with its error', async () => {
   const { result, labels, calls } = await run({ ...publishing, hooks: { error: 'pre-commit exited 0 but reported hook fmt failed', ran: false, passed: false } })
-  assert.match(calls.find(c => c.label === 'hooks#1-review').prompt, /`AGENTRC_EMIT='[^']+\/hooks_1-review\.1\.[0-9a-f]{8}\.js' .*hooks\.py 'src\/a\.c'` and answer only its exit status as exit/)
+  assert.match(calls.find(c => c.label === 'hooks#1-review').prompt, /`AGENTRC_EMIT='[^']+\/hooks_1-review\.1\.[0-9a-f]{8}\.js' .*hooks\.py --job='[^']+' --wait-seconds=540 --timeout-seconds=10800 -- 'src\/a\.c'` and answer only its exit status as exit/)
   assert.match(result.history[0].reviewPushFailed.detail, /^no hook evidence: pre-commit exited 0/)
   assert.ok(!labels.some(l => l.startsWith('commit#')), 'nothing is committed')
 })
@@ -8577,8 +8793,8 @@ test('a rate-limited CodeRabbit waits past maxCycles for its reset and then its 
   assert.ok(calls.find(c => c.label === 'crrequest#2').prompt.includes(`--request --not-before '${atSeconds(21)}'`))
   assert.deepEqual(napMs, [21, 10].map(m => m * 60000))
   assert.equal(headLine(logs)[1], 'cycle 2 summary — CI green, reviews: coderabbit review triggered (Review rate limited, 10m to cap)')
-  assert.deepEqual(result.state.reviewClock, { sha: HEAD, eventAt: null, since: at(0), limitSeen: at(0), registered: true, requests: 1,
-    request: { at: at(21), retryAt: at(20), tried: at(21) } })
+  assert.deepEqual(result.state.reviewClock, { sha: HEAD, eventAt: null, since: at(0), limitSeen: at(0), requests: 1,
+    request: { at: at(21), retryAt: at(20), tried: at(21) } }, 'reviewed, its turn is given up')
   assert.deepEqual(result.observation.launchActions[1].botAsks, [{ bot: 'coderabbit', kind: 'request', outcome: 'requested', commentId: 99, at: at(21), sha: HEAD }])
 })
 
@@ -9071,7 +9287,7 @@ test('a head behind another naps to the turn the script gives it, and to the nex
   for (const label of ['crqueue#1', 'crrequest#2', 'crrequest#4']) {
     assert.ok(calls.find(c => c.label === label).prompt.includes(`--not-before '${atSeconds(21)}'`), `${label}: the head's own clock, never its turn`)
   }
-  assert.deepEqual(result.state.reviewClock, { sha: HEAD, eventAt: null, since: at(0), limitSeen: at(0), registered: true, turnAt: atSeconds(148), requests: 1,
+  assert.deepEqual(result.state.reviewClock, { sha: HEAD, eventAt: null, since: at(0), limitSeen: at(0), requests: 1,
     request: { at: at(87), retryAt: at(20), tried: at(87) } }, 'a turn still ahead is no attempt')
   assert.equal(result.state.cyclesUsed, 1)
 })
@@ -9081,7 +9297,7 @@ test('a turn carried in the state is waited for by a relaunch, which registers n
   const a = await run({ args, crQueue: () => turn('notDue', 26), reviews: quiet([limitedCr(at(20))]) })
   assert.equal(a.result.reason, 'yielded')
   assert.equal(a.result.state.reviewClock.turnAt, atSeconds(26))
-  assert.deepEqual(a.result.coderabbitAsk, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(26) })
+  assert.deepEqual(a.result.coderabbitAsk, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(26), waitEnds: atSeconds(360) })
   const b = await run({ args: { ...args, state: a.result.state }, clockOffset: 25, reviews: quiet([limitedCr(at(20))]) })
   assert.deepEqual([queues(b.labels), requests(b.labels)], [[], []])
   const c = await run({ args: { ...args, state: b.result.state }, clockOffset: 26, reviews: quiet([limitedCr(at(20))]) })
@@ -9160,18 +9376,18 @@ test('a registration answered notLimited still waits for the review an earlier r
   assert.deepEqual(b.result.state.reviewClock.request, a.result.state.reviewClock.request)
 })
 
-test('a registration that failed or was lost spends the hour, the earlier request still waited for until its cap', async () => {
+test('a registration that failed or was lost is no attempt, the earlier request still waited for until its cap', async () => {
   const args = { coderabbitTrigger: true, maxCycles: 8, yieldAfterCycle: true }
   const skip = bot('coderabbit', { state: 'settled', kind: 'skipped', evidence: ['check run completed/skipped'], reason: 'check run skipped: No files to review: stub' })
   const queued = bot('coderabbit', { state: 'queued', reason: 'status pending: Review queued' })
-  const postFailed = { outcome: 'failed', detail: 'post failed', phase: 'post' }
+  const unread = { outcome: 'failed', detail: 'the turn record does not read', phase: 'read' }
   // Pushed at 0m: at 13m only the request's own wait is left.
   const read = (cr) => ({ ...quiet([cr]), headEventAt: at(0) })
   const a = await run({ args, clockOffset: 9, reviews: read(skip), crRequest: { outcome: 'requested', detail: 'comment 99', commentId: 99, retryAt: null, full: true } })
   const { request } = a.result.state.reviewClock
   assert.deepEqual(request, { at: at(9), retryAt: null, tried: at(9), full: true })
   const limitedAt = (state, clockOffset, over = {}) => run({ args: { ...args, state }, clockOffset, ...over, reviews: read(limitedCr(at(20))) })
-  for (const [name, crQueue] of [['failed', postFailed], ['lost', null],
+  for (const [name, crQueue] of [['failed', unread], ['lost', null],
     ['errored', { error: 'gh answered in a shape it does not read', outcome: '', detail: '' }]]) {
     const b = await limitedAt(a.result.state, 11, { crQueue })
     assert.deepEqual([queues(b.labels), b.result.history.at(-1).bots.bots[0].retryWaitMs], [['crqueue#2'], 8 * 60000], name)
@@ -9180,16 +9396,16 @@ test('a registration that failed or was lost spends the hour, the earlier reques
     const capped = await run({ args: { ...args, state: c.result.state }, clockOffset: 19, reviews: read(queued) })
     assert.equal(capped.result.reason, 'coderabbit-unreviewed', `${name}: until its cap`)
     const { registered, requests: asks, request: kept } = b.result.state.reviewClock
-    assert.deepEqual([registered, asks, kept], [true, 2, { ...request, tried: at(11) }], name)
-    const d = await limitedAt(c.result.state, 71)
+    assert.deepEqual([registered, asks, kept], [name === 'failed' ? undefined : true, 1, request], name)
+    const d = await limitedAt(c.result.state, 69)
     assert.deepEqual([queues(d.labels), requests(d.labels)], [[], []], `${name}: registered once, not asked within the hour`)
-    const e = await limitedAt(d.result.state, 72)
+    const e = await limitedAt(d.result.state, 70)
     assert.deepEqual([queues(e.labels), requests(e.labels)], [[], ['crrequest#5']], name)
   }
-  // Past its cap there is no review left to wait for: the attempt is the one on record.
-  for (const [name, crQueue, minute] of [['lost', null, 30], ['failed', postFailed, 69]]) {
+  // Past its cap there is no review left to wait for: the request stays the one on record.
+  for (const [name, crQueue, minute] of [['lost', null, 30], ['failed', unread, 69]]) {
     const late = await limitedAt(a.result.state, minute, { crQueue })
-    assert.deepEqual([late.result.state.reviewClock.requests, late.result.state.reviewClock.request], [2, { at: null, retryAt: at(20), tried: at(minute) }], name)
+    assert.deepEqual([late.result.state.reviewClock.requests, late.result.state.reviewClock.request], [1, request], name)
   }
 })
 
@@ -9263,7 +9479,7 @@ test('a head never given its turn stops coderabbit-rate-limited once the next on
     assert.deepEqual(result.bots.map(b => [b.bot, b.kind, b.retryAt]), [['coderabbit', 'limited', at(20)]])
     assert.equal(requests(labels).length, turns)
     assert.deepEqual(napMs, [21, ...Array(turns - 1).fill([60, 1]).flat()].map(m => m * 60000), 'no nap is begun for a turn past the wait')
-    assert.deepEqual(result.coderabbitAsk, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(stopsAt + 61), pastWait: true })
+    assert.deepEqual(result.coderabbitAsk, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(stopsAt + 61), pastWait: true, waitEnds: atSeconds(hours * 60) })
     assert.deepEqual([result.state.cyclesUsed, result.state.reviewClock.requests], [0, undefined], 'nothing asked, no cycle charged')
     assert.ok(logs.some(l => l.includes(`is past the ${hours}h wait — stopping`)), logs.join('\n'))
   }
@@ -9302,7 +9518,7 @@ test('a relaunch stops again without asking until the caller raises coderabbitWa
   assert.deepEqual([turned.result.reason, turned.result.coderabbitAsk.pastWait], ['yielded', undefined])
   const late = await run({ args: { ...args, state: turned.result.state }, clockOffset: 70, reviews: quiet([limitedCr(at(20))]) })
   assert.deepEqual([late.result.reason, requests(late.labels)], ['coderabbit-rate-limited', []])
-  assert.deepEqual(late.result.coderabbitAsk, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(21), pastWait: true })
+  assert.deepEqual(late.result.coderabbitAsk, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(21), pastWait: true, waitEnds: atSeconds(60) })
   const both = { ...args, coderabbitWaitHours: 1, yieldAfterCycle: true, maxCycles: 3, reviewers: ['coderabbit', 'greptile'], autoRun: ['coderabbit', 'greptile'] }
   const working = (offset) => ({ clockOffset: offset, crQueue: () => turn('notDue', 21), reviews: quiet([limitedCr(at(20)), bot('greptile', { state: 'working', reason: 'reviewing' })]) })
   const early = await run({ args: both, ...working(0) })
@@ -9380,7 +9596,7 @@ test('a request still to make outlives the spent cap of the tick before it: its 
   // A turn past the wait is the rate limit's stop, uncharged, not an unreviewed head.
   const over = await run({ args: { ...args, coderabbitWaitHours: 1 }, clockOffset: 20, napClock: true, crRequest: () => waits(87), reviews: quiet([failedCr()]) })
   assert.deepEqual([over.result.reason, over.result.waitingSince, over.result.state.cyclesUsed], ['coderabbit-rate-limited', at(20), ticked.result.state.cyclesUsed])
-  assert.deepEqual(over.result.coderabbitAsk, { relaunchAsks: 'request', asked: [{ ask: 'tick', at: at(0) }], deferred: true, nextAt: atSeconds(87), pastWait: true })
+  assert.deepEqual(over.result.coderabbitAsk, { relaunchAsks: 'request', asked: [{ ask: 'tick', at: at(0) }], deferred: true, nextAt: atSeconds(87), pastWait: true, waitEnds: atSeconds(80) })
 })
 
 test('a deferred ask stops coderabbit-rate-limited once its turn is past coderabbitWaitHours, and a relaunch asks nothing until given more', async () => {
@@ -9389,7 +9605,7 @@ test('a deferred ask stops coderabbit-rate-limited once its turn is past coderab
   const a = await run({ args, napClock: true, crTrigger: later, reviews: quiet([skippedCr()]) })
   assert.deepEqual([a.result.reason, a.result.pass, a.result.waitingSince, a.result.limitedSince], ['coderabbit-rate-limited', false, at(0), null])
   assert.deepEqual([triggers(a.labels), a.napMs], [['crtrigger#1', 'crtrigger#3'], [60, 1].map(m => m * 60000)], 'no nap is begun for a turn past the wait')
-  assert.deepEqual(a.result.coderabbitAsk, { relaunchAsks: 'tick', asked: [], deferred: true, nextAt: atSeconds(122), pastWait: true })
+  assert.deepEqual(a.result.coderabbitAsk, { relaunchAsks: 'tick', asked: [], deferred: true, nextAt: atSeconds(122), pastWait: true, waitEnds: atSeconds(120) })
   assert.deepEqual([a.result.state.cyclesUsed, a.result.state.reviewClock.triggeredAt], [0, undefined], 'nothing asked, no cycle charged')
   assert.ok(a.logs.some(l => l.includes(`waiting for CodeRabbit's allowance since ${at(0)}`) && l.includes('is past the 2h wait — stopping')), a.logs.join('\n'))
   // The turn is behind a late relaunch, and so is the wait: it stops without a relay.
@@ -9420,13 +9636,13 @@ test('a request that got to its POST ends an earlier deferral: a later manual sk
     const a = await run({ args, crTrigger: () => waits(30), crRequest: () => waits(30), reviews: quiet([first]) })
     assert.equal(a.result.state.reviewClock.askAt, atSeconds(30), name)
     let { state } = a.result
-    // A failure before the POST has one retry: the second is the attempt on record.
+    // A failure before the POST is no attempt, however often.
     for (const offset of name.startsWith('never posted') ? [31, 32] : [31]) {
       const b = await run({ args: { ...args, state }, clockOffset: offset, ...(crRequest === undefined ? {} : { crRequest }), reviews: quiet([second]) })
       assert.equal(requests(b.labels).length, 1, name)
       state = b.result.state
     }
-    assert.deepEqual([state.reviewClock.requests, state.reviewClock.askAt], [1, ended ? undefined : atSeconds(30)], name)
+    assert.deepEqual([state.reviewClock.requests, state.reviewClock.askAt], [name.startsWith('never posted') ? undefined : 1, ended ? undefined : atSeconds(30)], name)
     const c = await run({ args: { ...args, state }, clockOffset: 90, reviews: quiet([skippedCr()]) })
     assert.deepEqual([c.result.reason, triggers(c.labels).length, c.result.coderabbitAsk.deferred],
       ended ? ['yielded', 1, undefined] : ['coderabbit-rate-limited', 0, true], name)
@@ -9459,6 +9675,159 @@ test('a head CodeRabbit limits after its tick or its one request registers that 
   }
 })
 
+test('a CodeRabbit relay names the shell timeout its script needs, and a registration posts nothing (#708, #709)', async () => {
+  let n = 0
+  const { calls } = await run({ args: { coderabbitTrigger: true, maxCycles: 1 }, napClock: true, reviewsPerCycle: () => quiet([++n < 3 ? limitedCr(at(20)) : bot('coderabbit')]) })
+  const ticked = await run({ args: { coderabbitTrigger: true, maxCycles: 1 }, reviews: quiet([skippedCr()]) })
+  for (const c of [...calls, ...ticked.calls].filter(c => /^cr/.test(c.label))) assert.match(c.prompt, /in the foreground with a Bash timeout of 600000 ms/, c.label)
+  assert.ok(calls.find(c => c.label === 'crqueue#1').prompt.includes(' --register`'))
+  assert.ok(!calls.find(c => c.label === 'crrequest#2').prompt.includes('--register'), 'the request itself does post')
+})
+
+test('a lost or failed first registration keeps the head\'s own deadline and counts no attempt (#709)', async () => {
+  for (const crQueue of [null, { error: 'no repository', outcome: '', detail: '' }, { outcome: 'failed', detail: 'the turn record does not read', phase: 'read' },
+    { outcome: 'notDue', detail: 'no reset', retryAt: null }]) {
+    let n = 0
+    const { result, labels, napMs } = await run({
+      args: { coderabbitTrigger: true, maxCycles: 1, coderabbitWaitHours: 1 }, napClock: true, crQueue,
+      reviewsPerCycle: () => quiet([++n < 3 ? limitedCr(at(20)) : bot('coderabbit')]),
+    })
+    assert.equal(result.pass, true, `${JSON.stringify(crQueue)}: ${result.reason}`)
+    assert.deepEqual([queues(labels), requests(labels), napMs], [['crqueue#1'], ['crrequest#2'], [21, 10].map(m => m * 60000)], JSON.stringify(crQueue))
+    assert.equal(result.state.reviewClock.requests, 1)
+  }
+})
+
+test('an ask that failed before its write is not the head\'s one ask: retried once a launch, then left open for a relaunch (#723)', async () => {
+  const unread = { outcome: 'failed', detail: 'hathach.json does not read', phase: 'read' }
+  const badArgs = { error: 'no repository OWNER/NAME', outcome: '', detail: '', at: '' }
+  for (const broken of [unread, badArgs]) {
+    const args = { coderabbitTrigger: true, maxCycles: 5 }
+    const a = await run({ args, napClock: true, crTrigger: broken, crRequest: broken, reviews: quiet([skippedCr()]) })
+    assert.deepEqual([a.result.reason, triggers(a.labels), requests(a.labels)], ['coderabbit-unreviewed', ['crtrigger#1', 'crtrigger#2'], []])
+    assert.deepEqual([a.result.state.reviewClock.triggeredAt, a.result.state.reviewClock.request], [undefined, undefined], 'nothing asked, nothing recorded')
+    assert.deepEqual(a.result.coderabbitAsk, { relaunchAsks: 'tick', asked: [] })
+    assert.ok(a.logs.includes(`cycle 1: crtrigger#1: failed (${broken.error || broken.detail})`), a.logs.join('\n'))
+    const ciRuns = await run({ args, napClock: true, crTrigger: broken, crRequest: broken, reviews: quiet([skippedCr()]), ci: RUNNING })
+    assert.deepEqual([ciRuns.result.cycles, triggers(ciRuns.labels)], [5, ['crtrigger#1', 'crtrigger#2']], 'no more while CI runs on')
+    let n = 0
+    const repaired = await run({ args: { ...args, state: a.result.state }, clockOffset: 60, reviewsPerCycle: () => quiet([++n < 2 ? skippedCr() : bot('coderabbit')]) })
+    assert.deepEqual([repaired.result.pass, triggers(repaired.labels).length], [true, 1], 'a relaunch over the repaired record asks once')
+    // the once-per-head request the same
+    const r = await run({ args, napClock: true, crRequest: broken, reviews: quiet([failedCr()]) })
+    assert.deepEqual([r.result.reason, requests(r.labels), r.result.state.reviewClock.request], ['coderabbit-unreviewed', ['crrequest#1', 'crrequest#2'], undefined])
+    assert.deepEqual([r.result.coderabbitAsk.relaunchAsks, r.result.coderabbitAsk.asked], ['request', []])
+  }
+  // A line lost after the write may be an ask that stands: never asked again.
+  const lost = await run({ args: { coderabbitTrigger: true, maxCycles: 5 }, crRequest: null, reviews: quiet([failedCr()]) })
+  assert.deepEqual([lost.result.reason, requests(lost.labels), lost.result.coderabbitAsk.relaunchAsks], ['coderabbit-unreviewed', ['crrequest#1'], null])
+})
+
+test('a rate-limited request that never reached CodeRabbit is retried once, then an hour on, uncounted (#723)', async () => {
+  const unread = { outcome: 'failed', detail: 'the turn record does not read', phase: 'read' }
+  const { result, labels, napMs } = await run({ args: { coderabbitTrigger: true, maxCycles: 1, coderabbitWaitHours: 2 }, napClock: true, crRequest: unread, reviews: quiet([limitedCr(at(20))]) })
+  assert.equal(result.reason, 'coderabbit-rate-limited')
+  assert.deepEqual([requests(labels).length, napMs], [4, [21, 1, 60, 1, 1].map(m => m * 60000)])
+  assert.deepEqual([result.state.reviewClock.requests, result.state.reviewClock.request, result.coderabbitAsk.asked], [undefined, undefined, []])
+})
+
+test('a tick with no box spends the tick; one GitHub refused does too, the request following at once (#722, #723)', async () => {
+  for (const phase of ['box', 'refused']) {
+    let n = 0
+    const { result, labels } = await run({
+      args: { coderabbitTrigger: true, maxCycles: 3 }, crTrigger: { outcome: 'failed', detail: 'no', phase },
+      reviewsPerCycle: () => quiet([++n === 1 ? skippedCr() : bot('coderabbit')]),
+    })
+    assert.equal(result.pass, true, result.reason)
+    assert.deepEqual([triggers(labels), requests(labels), result.state.reviewClock.triggeredAt], [['crtrigger#1'], ['crrequest#1'], null], phase)
+  }
+})
+
+test('a request GitHub refused is no ask of the head, and is made again no earlier than the script says (#710)', async () => {
+  const refused = (again) => ({ outcome: 'failed', detail: 'gh: HTTP 403', phase: 'refused', again: atSeconds(again) })
+  let n = 0
+  const answers = [refused(61), { outcome: 'requested', detail: 'comment 99', commentId: 99, retryAt: null }]
+  const { result, labels, napMs, logs } = await run({
+    args: { coderabbitTrigger: true, maxCycles: 2 }, napClock: true, crRequest: () => answers.shift(),
+    reviewsPerCycle: () => quiet([++n < 4 ? failedCr() : bot('coderabbit')]),
+  })
+  assert.equal(result.pass, true, result.reason)
+  assert.deepEqual([requests(labels).length, napMs.slice(0, 2), result.state.reviewClock.requests], [2, [60, 1].map(m => m * 60000), 1])
+  assert.match(headLine(logs)[0], /GitHub refused its request; asking again after 2026-09-16T11:01:00Z/)
+  assert.doesNotMatch(headLine(logs)[0], /in its turn among/)
+  // Past the wait it stops, the ask still open and named as refused.
+  const stopped = await run({ args: { coderabbitTrigger: true, maxCycles: 2, coderabbitWaitHours: 1 }, napClock: true, crRequest: () => refused(61), reviews: quiet([failedCr()]) })
+  assert.equal(stopped.result.reason, 'coderabbit-rate-limited')
+  assert.deepEqual(stopped.result.coderabbitAsk, { relaunchAsks: 'request', asked: [], deferred: true, refused: true, nextAt: atSeconds(61), pastWait: true, waitEnds: atSeconds(60) })
+  // On a rate-limited head it is the head's next turn.
+  n = 0
+  const onLimit = await run({ args: { coderabbitTrigger: true, maxCycles: 1 }, napClock: true,
+    crRequest: (l) => l === 'crrequest#2' ? refused(82) : { outcome: 'requested', detail: 'comment 99', commentId: 99, retryAt: null },
+    reviewsPerCycle: () => quiet([++n < 5 ? limitedCr(at(20)) : bot('coderabbit')]) })
+  assert.equal(onLimit.result.pass, true, onLimit.result.reason)
+  assert.deepEqual([onLimit.napMs, onLimit.result.state.reviewClock.requests], [[21, 60, 1, 10].map(m => m * 60000), 1])
+  await assert.rejects(run({ args: { maxCycles: 3, state: seal({ ...stopped.result.state, reviewClock: { ...stopped.result.state.reviewClock, askRefused: 1 } }) } }), /not a pr-babysit state/)
+})
+
+test('a head waiting only for its turn is probed, not harvested and validated again, and the log says so (#720)', async () => {
+  const validated = (labels) => labels.filter(l => /^reviews(:harvest)?#/.test(l))
+  let n = 0
+  const answers = [waits(150), { outcome: 'ticked', detail: 'comment 5', commentId: 5 }]
+  const { result, labels, logs } = await run({
+    args: { coderabbitTrigger: true, maxCycles: 2 }, napClock: true, crTrigger: () => answers.shift(),
+    reviewsPerCycle: () => quiet([++n < 5 ? skippedCr() : bot('coderabbit')]),
+  })
+  assert.equal(result.pass, true, result.reason)
+  assert.deepEqual(validated(labels), ['reviews:harvest#1', 'reviews#1', 'reviews:harvest#5', 'reviews#5'])
+  assert.ok(logs.some(l => /cycle 2: probe — CodeRabbit unchanged \(.*\), its ask waiting for its turn, and nothing new on the head/.test(l)), logs.join('\n'))
+  assert.ok(!logs.some(l => /rate-limited/.test(l)), 'it never was')
+  // The same evidence read as another reason is no unchanged reading.
+  n = 0
+  const moved = await run({ args: { coderabbitTrigger: true, maxCycles: 2 }, napClock: true, crTrigger: () => waits(150),
+    probe: { bots: [failedCr()] }, reviewsPerCycle: () => ({ ...quiet([++n < 2 ? skippedCr() : bot('coderabbit')]), fingerprint: 'stub|same' }) })
+  assert.ok(moved.logs.some(l => /cycle 2: probe — CodeRabbit now reads settled \(check run: Review failed\); validating in full/.test(l)), moved.logs.join('\n'))
+})
+
+test('while another reviewer is pending, a CodeRabbit ask waiting for its turn does not stretch the nap (#724)', async () => {
+  const both = { coderabbitTrigger: true, maxCycles: 9, reviewers: ['coderabbit', 'greptile'], autoRun: ['coderabbit', 'greptile'] }
+  for (const [what, cr, over] of [['deferred', skippedCr, { crTrigger: () => waits(87) }], ['limited', () => limitedCr(at(86)), { crQueue: () => turn('notDue', 87) }]]) {
+    let n = 0
+    const { result, labels, napMs } = await run({ args: both, napClock: true, ...over,
+      reviewsPerCycle: () => quiet([++n < 6 ? cr() : bot('coderabbit'), n < 3 ? bot('greptile', { state: 'working', reason: 'reviewing' }) : bot('greptile')]) })
+    assert.equal(result.pass, true, `${what}: ${result.reason}`)
+    assert.deepEqual(napMs.slice(0, 3), [1, 2, 60].map(m => m * 60000), what)
+    assert.equal(labels.filter(l => /^cr(trigger|queue|request)#[1-3]$/.test(l)).length, 1, `${what}: no relay before its turn`)
+  }
+})
+
+test('a head with nothing left to ask gives up the turn it registered, once (#721)', async () => {
+  const leaves = (labels) => labels.filter(l => l.startsWith('crleave#'))
+  const args = { coderabbitTrigger: true, maxCycles: 3 }
+  const waitsThen = (last) => { let n = 0; return () => quiet([++n < 2 ? limitedCr(at(20)) : last]) }
+  const reviewed = await run({ args, napClock: true, reviewsPerCycle: waitsThen(bot('coderabbit')), ci: (l) => /#[12]\./.test(l) ? RUNNING : GREEN })
+  assert.equal(reviewed.result.pass, true, reviewed.result.reason)
+  assert.deepEqual(leaves(reviewed.labels), ['crleave#2'], 'not again in the next cycle')
+  assert.match(reviewed.calls.find(c => c.label === 'crleave#2').prompt, new RegExp(`--head ${HEAD} --request --register\``))
+  const { registered, turnAt, askAt } = reviewed.result.state.reviewClock
+  assert.deepEqual([registered, turnAt, askAt], [undefined, undefined, undefined])
+  const paused = await run({ args, napClock: true, reviewsPerCycle: waitsThen(bot('coderabbit', { state: 'settled', kind: 'paused', reason: 'Reviews paused' })) })
+  assert.deepEqual(leaves(paused.labels), ['crleave#2'])
+  const deferredTick = await run({ args, napClock: true, crTrigger: () => waits(40), reviewsPerCycle: (() => { let n = 0; return () => quiet([++n < 2 ? skippedCr() : bot('coderabbit')]) })() })
+  assert.deepEqual(leaves(deferredTick.labels), ['crleave#2'], 'a deferred ask registered one too')
+  // A PR that ended while it waited, in the launch or before the next one's first cycle.
+  const closed = await run({ args, napClock: true, reviews: quiet([limitedCr(at(20))]), prState: (l) => l.includes('crrequest') ? 'CLOSED' : 'OPEN' })
+  assert.deepEqual([closed.result.reason, leaves(closed.labels)], ['pr-closed', ['crleave#2']])
+  const yielded = await run({ args: { ...args, yieldAfterCycle: true }, reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual(leaves(yielded.labels), [], 'a paused launch goes on waiting')
+  const merged = await run({ args: { ...args, state: yielded.result.state }, preflight: { prState: 'MERGED' } })
+  assert.deepEqual([merged.result.reason, leaves(merged.labels)], ['pr-merged', ['crleave#preflight']])
+  // Another head took the PR: the old one's place goes.
+  const pushed = await run({ args: { ...args, state: seal({ ...yielded.result.state, expectedHead: FOREIGN }) }, preflight: { head: FOREIGN, prHead: FOREIGN }, reviews: quiet([bot('coderabbit')]) })
+  assert.deepEqual(leaves(pushed.labels), ['crleave#2'])
+  assert.match(pushed.calls.find(c => c.label === 'crleave#2').prompt, new RegExp(`--head ${HEAD} `))
+  assert.deepEqual(leaves((await run({ args, reviews: quiet([bot('coderabbit')]) })).labels), [], 'nothing registered, nothing to give up')
+})
+
 test('the reviews lane stops coderabbit-rate-limited too, and another reviewer still waited on is waited for first', async () => {
   // Three launches ahead: the turn its registration is given is already past the wait.
   const lane = await run({
@@ -9482,7 +9851,8 @@ test('the reviews lane stops coderabbit-rate-limited too, and another reviewer s
     crRequest: nextHour, reviewsPerCycle: () => quiet([limitedCr(at(20)), ++n < 4 ? bot('greptile', { state: 'working', reason: 'reviewing' }) : bot('greptile')]),
   })
   assert.equal(both.result.reason, 'coderabbit-rate-limited')
-  assert.equal(both.result.cycles, 4, 'not while Greptile is still reviewing')
+  assert.equal(both.result.cycles, 5, 'not while Greptile is still reviewing')
+  assert.deepEqual(both.napMs, [1, 2, 3, 15].map(m => m * 60000), "Greptile's pace while it is pending, then CodeRabbit's turn")
   assert.deepEqual(both.result.bots.map(b => b.bot), ['coderabbit'])
 })
 
@@ -9576,7 +9946,7 @@ test('failed or lost requests wait a full window, neither duplicated immediately
     const a = await run({ args, clockOffset: 21, crRequest, reviews: quiet([limitedCr(at(20))]) })
     assert.equal(a.result.reason, 'yielded')
     assert.deepEqual(a.result.state.reviewClock.request, { at: null, retryAt: at(20), tried: at(21) })
-    assert.deepEqual(a.result.coderabbitAsk, { relaunchAsks: 'request', asked: [{ ask: 'request', at: null, requests: 1 }], nextAt: atSeconds(82) })
+    assert.deepEqual(a.result.coderabbitAsk, { relaunchAsks: 'request', asked: [{ ask: 'request', at: null, requests: 1 }], nextAt: atSeconds(82), waitEnds: atSeconds(381) })
     const b = await run({ args: { ...args, state: a.result.state }, clockOffset: 22, reviews: quiet([limitedCr(at(20))]) })
     assert.equal(b.result.reason, 'yielded')
     assert.deepEqual(requests(b.labels), [])
@@ -9594,29 +9964,29 @@ test('failed or lost requests wait a full window, neither duplicated immediately
   }
 })
 
-test('a pre-POST read failure gets one retry per attempt, including across launches (#276)', async () => {
+test('a pre-POST read failure gets one retry a launch and is never an attempt, across launches too (#276, #723)', async () => {
   const unposted = { outcome: 'failed', detail: 'gh: HTTP 503', phase: 'read' }
   const args = { coderabbitTrigger: true, maxCycles: 1, yieldAfterCycle: true }
   const a = await run({ args, clockOffset: 21, crRequest: unposted, reviews: quiet([limitedCr(at(20))]) })
   assert.equal(a.result.reason, 'yielded')
-  assert.equal(a.result.state.reviewClock.requestUnposted, true)
   assert.equal(a.result.state.reviewClock.request, undefined)
-  assert.deepEqual(a.result.coderabbitAsk, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(21) })
-  const b = await run({ args: { ...args, state: a.result.state }, clockOffset: 22, crRequest: unposted, reviews: quiet([limitedCr(at(20))]) })
+  assert.deepEqual(a.result.coderabbitAsk, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(21), waitEnds: atSeconds(381) })
+  // A state from before #723 keeps the retry it had used; it loads, the retry this launch's own again.
+  const old = seal({ ...a.result.state, reviewClock: { ...a.result.state.reviewClock, requestUnposted: true } })
+  const b = await run({ args: { ...args, state: old }, clockOffset: 22, crRequest: unposted, reviews: quiet([limitedCr(at(20))]) })
   assert.equal(b.result.reason, 'yielded')
   assert.deepEqual(requests(b.labels), ['crrequest#2'])
-  assert.deepEqual(b.result.state.reviewClock.request, { at: null, retryAt: at(20), tried: at(22) })
-  assert.equal(b.result.state.reviewClock.requestUnposted, undefined)
+  assert.deepEqual([b.result.state.reviewClock.request, b.result.state.reviewClock.requestUnposted], [undefined, undefined])
   let n = 0
   const c = await run({
-    args: { ...args, yieldAfterCycle: false, state: b.result.state }, clockOffset: 83, napClock: true,
+    args: { ...args, yieldAfterCycle: false, state: b.result.state }, clockOffset: 23, napClock: true,
     crRequest: (label) => label === 'crrequest#3' ? unposted : { outcome: 'requested', detail: 'comment 99', commentId: 99 },
     reviewsPerCycle: () => quiet([++n < 3 ? limitedCr(at(20)) : bot('coderabbit')]),
   })
   assert.equal(c.result.pass, true, c.result.reason)
   assert.deepEqual(requests(c.labels), ['crrequest#3', 'crrequest#4'])
   assert.deepEqual(c.napMs, [1, 10].map(m => m * 60000))
-  assert.equal(c.result.state.reviewClock.requests, 2)
+  assert.equal(c.result.state.reviewClock.requests, 1)
   await assert.rejects(run({ args: { ...args, state: seal({ ...a.result.state, reviewClock: { ...a.result.state.reviewClock, requestUnposted: 1 } }) } }), /not a pr-babysit state/)
 })
 
@@ -9702,12 +10072,12 @@ test('requests and cycle ids carry across a resume; old clocks load and malforme
   assert.deepEqual(requests(b.labels), [])
   assert.equal(b.result.state.cyclesUsed, 0)
   assert.equal(b.result.state.lastCycle, 2)
-  assert.deepEqual(b.result.coderabbitAsk, { relaunchAsks: 'request', asked: [{ ask: 'request', at: at(21), requests: 1 }], nextAt: atSeconds(82) })
+  assert.deepEqual(b.result.coderabbitAsk, { relaunchAsks: 'request', asked: [{ ask: 'request', at: at(21), requests: 1 }], nextAt: atSeconds(82), waitEnds: atSeconds(381) })
   const c = await run({ args: { ...args, state: b.result.state }, clockOffset: 82, reviews: quiet([limitedCr(at(20))]),
     crRequest: { outcome: 'already', detail: 'comment 99', commentId: 99, retryAt: at(20) } })
   assert.deepEqual(requests(c.labels), ['crrequest#3'])
   assert.equal(c.result.state.reviewClock.requests, 2)
-  assert.deepEqual(c.result.coderabbitAsk, { relaunchAsks: 'request', asked: [{ ask: 'request', at: at(82), requests: 2 }], nextAt: atSeconds(143) })
+  assert.deepEqual(c.result.coderabbitAsk, { relaunchAsks: 'request', asked: [{ ask: 'request', at: at(82), requests: 2 }], nextAt: atSeconds(143), waitEnds: atSeconds(381) })
   // Before separate ids and tried existed, cyclesUsed was also the last id, and at dated the attempt.
   // A failed one, its time unknown, is dated by the resume that first sees it, never by the head's earlier first observation.
   for (const [requestedAt, nextAt] of [[at(21), 82], [null, 122]]) {
@@ -9811,7 +10181,6 @@ test('a changed handoff beside a quota wait is charged and yields before the nap
 test('a failed or lost trigger, and then a failed request, stops CodeRabbit unreviewed, logged and not asked again', async () => {
   const cases = [
     [{ outcome: 'failed', detail: '0 CodeRabbit comments hold one Trigger review box, not 1' }, 'failed (0 CodeRabbit comments hold one Trigger review box, not 1)'],
-    [{ error: 'gh: HTTP 502', outcome: '', detail: '', at: '' }, 'failed (gh: HTTP 502)'],
     [null, 'failed (no answer)'],
   ]
   const crRequest = { outcome: 'failed', detail: 'gh api: boom', retryAt: null, phase: 'post' }
@@ -10021,7 +10390,7 @@ test('the CodeRabbit requirement outlives its switch: a resume waits on the earl
     assert.deepEqual([...triggers(b.labels), ...requests(b.labels)], [], `${name}: nothing asked without the switch`)
     assert.equal(b.result.state.coderabbitRequired, true, name)
     assert.deepEqual(b.result.coderabbitAsk, name === 'tick' ? { relaunchAsks: null, asked: [{ ask: name, at: at(asked) }] }
-      : { relaunchAsks: 'request', asked: [{ ask: name, at: at(asked), requests: 1 }], nextAt: atSeconds(82) }, `${name}: a relaunch with the switch reports its next ask`)
+      : { relaunchAsks: 'request', asked: [{ ask: name, at: at(asked), requests: 1 }], nextAt: atSeconds(82), waitEnds: atSeconds(381) }, `${name}: a relaunch with the switch reports its next ask`)
     const c = await run({ args: { ...Y, state: b.result.state }, clockOffset: asked + 10, reviews })
     assert.equal(c.result.reason, 'coderabbit-unreviewed', `${name}: the cap counted from the ask`)
     assert.deepEqual(c.result.bots.map(b => [b.bot, b.state, b.kind]), [['coderabbit', 'settled', name === 'tick' ? 'skipped' : 'limited']])
@@ -10053,8 +10422,8 @@ test('a resume that stops before its own harvest still names the CodeRabbit ask 
   const unasked = await run({ args: { ...Y, coderabbitTrigger: true }, reviews: quiet([limitedCr(at(30))]) })
   assert.deepEqual(unasked.result.state.coderabbitRead, { head: HEAD, state: 'settled', kind: 'limited', reason: 'Review rate limited', retryAt: at(30) })
   for (const [name, a, want] of [['tick', ticked, { relaunchAsks: null, asked: [{ ask: 'tick', at: at(0) }] }],
-    ['request', limited, { relaunchAsks: 'request', asked: [{ ask: 'request', at: at(21), requests: 1 }], nextAt: atSeconds(82) }],
-    ['unasked', unasked, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(31) }]]) {
+    ['request', limited, { relaunchAsks: 'request', asked: [{ ask: 'request', at: at(21), requests: 1 }], nextAt: atSeconds(82), waitEnds: atSeconds(381) }],
+    ['unasked', unasked, { relaunchAsks: 'request', asked: [], nextAt: atSeconds(31), waitEnds: atSeconds(360) }]]) {
     const b = await run({ args: { ...Y, state: a.result.state }, reviews: new Error('validator exploded') })
     assert.equal(b.result.reason, 'review-validator-died', name)
     assert.deepEqual(b.result.coderabbitAsk, want, `${name}: the carried reading answers for a launch with none of its own`)
@@ -10788,6 +11157,83 @@ test('an unplaced failure beside a SonarCloud gate still stops as unclassified',
   const gate = { check: 'SonarCloud', workflow: '', firstError: 'Quality Gate failed', files: [], verdict: 'real' }
   const both = await run({ ci: { status: 'red', infraRerun: [], realFailures: [gate, UNPLACED] }, args: { autoPush: true, maxCycles: 2 } })
   assert.equal(both.result.reason, 'ci-red-unclassified')
+})
+
+// #666: chief skips a failure on a rig another account owns. The launch before it judged the failure and showed its key.
+const REVIEWED = { findings: [], replies: [], bots: 'reviewed' }
+const judgedBefore = async (failures = MIXED, over = {}) => {
+  const store = new Map()
+  const { result } = await run({ store, args: YIELD, reviews: WAITING, ci: redWith(RIG).ci, judge: judgeWith(failures), ...over })
+  assert.equal(result.reason, 'ci-red-unclassified')
+  const skip = (rf) => ({ key: rf.key, cells: [rf.cell], rig: 'tusb rig', reason: 'only a run there places it' })
+  return { store, state: result.state, skips: result.observation.ci.realFailures.filter(rf => rf.state === 'unclassified').map(skip) }
+}
+
+test('a skipped failure waits for the reviews without a judge, then stops ci-red-skipped, unplaced and never passed (#666)', async () => {
+  const { store, state, skips } = await judgedBefore()
+  assert.equal(skips.length, 1)
+  let n = 0
+  const args = { autoPush: true, maxCycles: 5, state, ciNotes: 'other notes than it was judged with', skippedFailures: skips }
+  const { result, labels, logs } = await run({ store, args, reviewsPerCycle: () => ++n < 3 ? WAITING : REVIEWED, ci: redWith(RIG).ci })
+  assert.deepEqual([result.pass, result.reason, result.cycles], [false, 'ci-red-skipped', 4], logs.join('\n'))
+  assert.equal(labels.some(l => l.startsWith('ci:judge') || l.startsWith('ci:collect#2.f')), false, 'changed notes do not judge it again')
+  assert.deepEqual(result.skipped, skips)
+  const shown = result.observation.ci.realFailures
+  assert.deepEqual(shown.map(rf => [rf.cell, rf.verdict, rf.state]), [['pico a', 'rig-side', 'rigSide'], ['pico b', 'unclassified', 'skipped'], ['pico c', 'rig-side', 'rigSide']])
+  assert.deepEqual([result.rollup.ci.skipped, result.rollup.ci.unclassified, result.rollup.ci.rigSide], [1, 0, 2])
+  assert.ok(result.rollup.rows.some(r => r.cell === 'pico b' && /^left red: skipped, not placed \(tusb rig: only a run there places it\)$/.test(r.outcome)), JSON.stringify(result.rollup.rows))
+  // The next launch gives the skip again or meets the failure as before.
+  const without = await run({ store, args: { ...args, state: result.state, ciNotes: '', skippedFailures: undefined }, reviews: REVIEWED, ci: redWith(RIG).ci })
+  assert.equal(without.result.reason, 'ci-red-unclassified')
+  // Only an acceptance passes it, with the rest accepted too.
+  const accepted = [...new Set(shown.map(rf => rf.key))].map(key => ({ key, reason: 'r', scope: 's' }))
+  const passed = await run({ store, args: { ...args, state: result.state, ciNotes: '', skippedFailures: [], acceptedFailures: accepted }, reviews: REVIEWED, ci: redWith(RIG).ci })
+  assert.equal(passed.result.pass, true, passed.result.reason)
+})
+
+test('a skip is void once the failure is another one, on another head or run or covers other cells: judged and stopped on as before (#666)', async () => {
+  const b = MIXED[1]
+  const { store, state, skips } = await judgedBefore()
+  const again = (over = {}, opts = {}) => run({ store: new Map(store), args: { ...YIELD, state, skippedFailures: skips, ...over }, reviews: REVIEWED, ci: redWith(RIG).ci, judge: judgeWith(MIXED), ...opts })
+  const voided = async (what, { result, labels, logs }, why, judges = true) => {
+    assert.deepEqual([result.reason, labels.some(l => l.startsWith('ci:judge'))], ['ci-red-unclassified', judges], `${what}: ${logs.join('\n')}`)
+    assert.deepEqual(result.skipsVoid.map(v => v.key), [skips[0].key], what)
+    assert.match(result.skipsVoid[0].why, why, what)
+  }
+  assert.equal((await again()).result.reason, 'ci-red-skipped')
+  await voided('another run', await again({}, { ci: redWith({ ...RIG, link: job(9) }).ci }), /was judged in this launch/)
+  await voided('another head', await again({ rebasedHead: FOREIGN }, { preflight: { head: FOREIGN, prHead: FOREIGN } }), /was judged in this launch/)
+  for (const cells of [['pico a'], ['pico b', 'pico z'], [null]]) await voided(JSON.stringify(cells), await again({ skippedFailures: [{ ...skips[0], cells }] }), /covers the cells \["pico b"\], not/, false)
+  // One key over two cells takes both named, never one for the other.
+  const twins = [{ ...b, cell: 'pico b' }, { ...b, cell: 'pico d' }]
+  const two = await judgedBefore(twins)
+  assert.equal(two.skips[0].key, two.skips[1].key)
+  const both = (cells) => run({ store: new Map(two.store), args: { ...YIELD, state: two.state, skippedFailures: [{ ...two.skips[0], cells }] }, reviews: REVIEWED, ci: redWith(RIG).ci })
+  assert.equal((await both(['pico b'])).result.reason, 'ci-red-unclassified')
+  assert.equal((await both(['pico d', 'pico b'])).result.reason, 'ci-red-skipped')
+  // What the watcher placed is not skipped: a real failure is fixed, a rig-side one stays the rig's.
+  const real = await judgedBefore([b, cellFailure('pico c', 'rig-side')])
+  const placedKey = (await run({ store: new Map(real.store), args: { ...YIELD, state: real.state }, reviews: REVIEWED, ci: redWith(RIG).ci })).result.observation.ci.realFailures.find(rf => rf.cell === 'pico c').key
+  const misplaced = await run({ store: new Map(real.store), args: { ...YIELD, state: real.state, skippedFailures: [...real.skips, { ...real.skips[0], key: placedKey, cells: ['pico c'] }] }, reviews: REVIEWED, ci: redWith(RIG).ci })
+  assert.equal(misplaced.result.reason, 'ci-red-skipped')
+  assert.match(misplaced.result.skipsVoid[0].why, /is rig-side, not unclassified/)
+})
+
+test('beside a skipped failure another unplaced one is judged and stops at once, a real one is fixed, and a gate stops as its own (#666)', async () => {
+  const pair = [MIXED[1], cellFailure('pico d', 'unclassified')]
+  const { store, state, skips } = await judgedBefore(pair)
+  const args = { ...YIELD, state, skippedFailures: [skips[0]] }
+  const other = await run({ store: new Map(store), args: { ...args, ciNotes: 'pico d is flaky' }, reviews: WAITING, ci: redWith(RIG).ci, judge: judgeWith([pair[1]]) })
+  assert.deepEqual(askedOf(judgePrompt(other.calls, 2))[0].judgeOnly.map(f => f.cell), ['pico d'])
+  assert.deepEqual(askedOf(judgePrompt(other.calls, 2))[0].retained.map(f => [f.cell, f.verdict]), [['pico b', 'unclassified']])
+  assert.deepEqual([other.result.reason, other.result.observation.ci.realFailures.map(rf => rf.state)], ['ci-red-unclassified', ['skipped', 'unclassified']])
+  const fixed = await run({ store: new Map(store), args: { ...args, ciNotes: 'n' }, reviews: REVIEWED, ci: redWith(RIG).ci, judge: judgeWith([{ ...pair[1], verdict: 'real', files: ['src/a.c'] }]) })
+  assert.ok(fixed.labels.includes('push#2-ci'), fixed.labels.join(' '))
+  const one = await judgedBefore([MIXED[1]])
+  const gate = { check: 'SonarCloud Code Analysis', workflow: '', firstError: 'condition failed: new_security_rating 3 > 1', files: [] }
+  const gated = await run({ store: one.store, args: { ...YIELD, state: one.state, skippedFailures: one.skips }, reviews: REVIEWED, ci: { status: 'red', infraRerun: [], realFailures: [RIG, gate] } })
+  assert.deepEqual([gated.result.reason, gated.result.observation.ci.realFailures.map(rf => rf.state).sort()], ['ci-red-sonar-gate', ['skipped', 'sonarGate']], gated.logs.join('\n'))
+  assert.ok(gated.logs.some(l => /CI red from the SonarCloud gate .* and 1 skipped failure\(s\) —/.test(l)), gated.logs.join('\n'))
 })
 
 const GATE = { check: 'SonarCloud Code Analysis', workflow: '', firstError: 'condition failed: new_security_rating 3 > 1', files: [] }

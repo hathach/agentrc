@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import io
 import json
@@ -167,6 +168,23 @@ class LaunchResultTest(unittest.TestCase):
             rc, s = self.run_it(output())
         self.assertEqual((rc, s['stateRef']['outputFile']), (0, copy.as_posix()))
         self.assertEqual(ids(*synced), ids(states, *states.parents), 'the new entries are unknown: every directory up to the root')
+
+    @unittest.skipIf(os.name == 'nt', 'Windows has no directory fsync')
+    def test_the_state_is_kept_under_a_parent_whose_file_system_syncs_no_directory(self):
+        """#705: a directory above the copy's, on a file system that refuses its fsync, does not lose the copy; the copy's own does."""
+        states, real = self.dir / 'state' / 'states', os.fsync
+
+        def unsyncable(path):
+            def fsync(fd):
+                if os.path.samestat(os.fstat(fd), os.stat(path)):
+                    raise OSError(errno.EINVAL, 'Invalid argument')
+                real(fd)
+            return mock.patch.object(launch_result.os, 'fsync', fsync)
+        with mock.patch.object(launch_result, 'STATES', states):
+            with unsyncable(self.dir):  # state/ is made in it
+                self.assertEqual(Path(self.run_it(output())[1]['stateRef']['outputFile']).parent, states)
+            with unsyncable(states):
+                self.assertEqual(self.run_it(output(totalTokens=2))[1]['stateRef']['outputFile'], (self.dir / 'w.output').resolve().as_posix())
 
     def test_a_state_digest_that_is_not_8_hex_digits_is_never_a_file_name(self):
         rc, s = self.run_it(output(result={'stateDigest': '../escaped'}))
@@ -534,6 +552,37 @@ class LaunchResultTest(unittest.TestCase):
         self.assertIn('does not record its asks, and a failed tick leaves nothing on the PR, so a relaunch may not ask again: '
                       'the user comments `@coderabbitai review`', blockers[0])
 
+    def test_a_waiting_ask_names_the_deadline_a_relaunch_must_come_before(self):
+        # #725: coderabbitWaitHours counts wall-clock time from the first wait, across launches.
+        def said(**ask):
+            return self.run_it({'agentCount': 1, 'totalTokens': 10, 'logs': [], 'workflowProgress': [],
+                                'result': {'stateDigest': '0123abcd', 'pass': False, 'status': 'paused', 'reason': 'yielded', 'cycles': 2,
+                                           'state': {'expectedHead': HEAD, 'cyclesUsed': 2, 'maxCycles': 16},
+                                           'coderabbitAsk': {'asked': [], 'nextAt': '2026-10-23T02:08:00Z', **ask}}})[1]['notes'][0]
+        at = '2026-10-23T07:00:00Z'
+        ends = (f"; the wait ends at {at}, when the run's coderabbitWaitHours run out: a later relaunch stops coderabbit-rate-limited without "
+                "asking unless it is given a larger one, the user's to grant")
+        self.assertTrue(said(relaunchAsks='tick', deferred=True, waitEnds=at).endswith('makes it once, after 2026-10-23T02:08:00Z' + ends))
+        self.assertTrue(said(relaunchAsks='request', waitEnds=at).endswith('next after 2026-10-23T02:08:00Z' + ends))
+        self.assertTrue(said(relaunchAsks='tick', deferred=True).endswith('makes it once, after 2026-10-23T02:08:00Z'), 'a result without it')
+        refused = said(relaunchAsks='request', deferred=True, refused=True)
+        self.assertIn('GitHub refused the one request for its review, which so asked nothing: a relaunch with coderabbitTrigger makes it '
+                      'again, after 2026-10-23T02:08:00Z', refused)
+        self.assertNotIn('its turn among', refused)
+
+    def test_a_skipped_failure_stops_with_its_own_blocker_and_stays_unplaced(self):
+        # #666
+        skipped = {**failure('pico b', 'unclassified', 'skipped'), 'key': '0' * 16}
+        data = output()
+        data['result']['observation']['ci']['realFailures'] = [skipped]
+        data['result'].update({'pass': False, 'status': 'blocked', 'reason': 'ci-red-skipped'})
+        s = self.run_it(data)[1]
+        self.assertIn(launch_result.STALLED['ci-red-skipped'], s['blockers'])
+        self.assertEqual(s['observation']['ci']['verdicts'], {'skipped': 1})
+        self.assertEqual([(f['cell'], f['state'], f['verdict']) for f in s['observation']['ci']['attention']], [('pico b', 'skipped', 'unclassified')])
+        self.assertIn('`skipsVoid`', launch_result.STALLED['ci-red-unclassified'])
+        self.assertNotIn('another account', launch_result.STALLED['ci-red-unclassified'])
+
     def test_a_no_files_to_review_skip_says_it_had_nothing_to_review_and_what_moves_it(self):
         # #577: an adopted base merge CodeRabbit skipped as "No files to review", after this run's one ask on it.
         def stopped(ask, reason='coderabbit-unreviewed'):
@@ -665,6 +714,22 @@ class LaunchResultTest(unittest.TestCase):
         self.assertEqual(s['receipts']['pushes'][0]['detail'], 'push died' + ' z' * 200, 'a push receipt is never cut')
         self.assertEqual(s['receipts']['replies'][0], {'batch': 'refutedPosts', 'findingVerdicts': [], 'commentId': 9, 'kind': 'review', 'sent': True,
                                                        'posted': True, 'verified': False, 'error': None})
+
+    def test_a_push_the_launch_never_committed_is_no_uncertain_publication(self):
+        # #643, #638: a refusal of the hooks or the commit script, with nothing committed, was reported as one.
+        data = output()
+        for lane in ('reviewPush', 'ciPush'):
+            data['result']['observation']['actions'][lane] = {'pass': False, 'committed': False, 'sha': '', 'detail': 'the repository hooks do not pass on the fix: x'}
+        _, s = self.run_it(data)
+        for lane in ('reviewPush', 'ciPush'):
+            self.assertIn(f'nothing committed or published: {lane}: the repository hooks do not pass on the fix: x; the verified fixes are '
+                          'uncommitted in the checkout', s['blockers'])
+        self.assertFalse([b for b in s['blockers'] if 'uncertain' in b], s['blockers'])
+
+    def test_hooks_that_need_bash_say_where_the_repairs_can_be_made(self):
+        data = output(result={'reason': 'hooks-need-bash', 'status': 'blocked', 'hooks': ['fmt'], 'detail': 'the hook(s) fmt run bash'})
+        _, s = self.run_it(data)
+        self.assertTrue([b for b in s['blockers'] if 'Git Bash' in b and 'no hook is skipped' in b], s['blockers'])
 
     def test_an_unpublished_repair_names_the_adoption_relaunch_that_settles_it(self):
         def failed(lane, stage, checkout=NEXT):

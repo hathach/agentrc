@@ -7,7 +7,8 @@
 before returning, and then --state-ref, the stateRef that launch was given, is
 the one to continue from. --checkout adds the checkout's branch, HEAD and dirty
 paths. A CI failure that needs attention carries the `key` a caller passes back
-as acceptedFailures: [{ key, reason, scope }]; a settled one (rig-side or accepted,
+as acceptedFailures: [{ key, reason, scope }], or, of an unplaced one on a rig
+another account owns, as skippedFailures: [{ key, cells, rig, reason }]; a settled one (rig-side or accepted,
 complete) is listed by its cell per check, and --keys adds each one's key.
 
 `result` keeps every top-level result field verbatim except history, observation
@@ -19,8 +20,8 @@ found one standing, `uncertain` posted one that did not read back).
 `stateRef` names a copy of the launch's output kept outside the Workflow task directory, which a
 host reset wipes (#340): ${XDG_STATE_HOME:-~/.local/state}/agentrc/pr-babysit/states/<digest>-<content
 hash>.json, written once and read back; when it cannot be kept, stateRef names the output itself and a
-note says so. Nothing prunes that directory: a copy is needed only while a caller may continue from its stateRef,
-so the copies of a finished PR's launches can be deleted by hand. `budget` is the returned state's
+note says so. Nothing prunes that directory by itself: a copy is needed only while a caller may continue from its
+stateRef, and `retention.py` lists the copies of finished PRs and, with --apply, deletes them. `budget` is the returned state's
 cyclesUsed and maxCycles; `pinned` its config, the arguments a continuation
 passes unchanged, read from the --state-ref output when the launch returned no state. `blockers` lists what the caller must settle before
 trusting or continuing the launch, a spent cycle budget and a refused launch
@@ -112,9 +113,13 @@ STALLED = {
                            "shipping the head unreviewed is the user's decision",
     'coderabbit-unreviewed': CR_UNREVIEWED + '; this output does not record its asks, and a failed tick leaves nothing on the PR, '
                              'so a relaunch may not ask again: ' + USER_ASKS,
-    'ci-red-unclassified': 'a CI failure is unplaced: investigate it and pass the evidence as ciNotes before relaunching; one '
-                           'already skipped on a rig another account owns takes no new investigation, the earlier ciNotes '
-                           "passed again (chief's unclassified-failure rule)",
+    'ci-red-unclassified': 'a CI failure is unplaced: investigate it and pass the evidence as ciNotes before relaunching; a '
+                           'skippedFailures entry in `skipsVoid` no longer held, and its `why` says what to look at before '
+                           'giving it again',
+    'ci-red-skipped': 'CI is red from failures skipped for the owner of the rig they ran on (`skipped`), with the reviews settled '
+                      'and any rig-side failure beside them left to its rig: report them, still unplaced and red, as skipped; no '
+                      'relaunch changes that until their rig re-ran them, and no skip passes the PR: only acceptedFailures, '
+                      "the user's decision, does",
     'ci-stuck': 'the same checks stayed pending through two whole CI waits on this head (`unmet` names the required checks not yet '
                 'passed: one never registered may be a renamed job or an app that no longer runs), or a re-run named in '
                 '`unregistered` never registered within ciWait: observe them once (a hung job, a missing runner) before relaunching; '
@@ -154,6 +159,10 @@ STALLED = {
                       'scriptPath "${AGENTRC_DIR:-$HOME/.claude}/workflows/pr-babysit.js", expanded in the shell first), never the same copy again',
     'python-unusable': "the interpreter the launch runs its scripts under cannot import a module its lanes need (`detail`): "
                        'install it for that interpreter, or relaunch with python naming one that has it',
+    'hooks-need-bash': "the repository's pre-commit hooks named in `hooks` run bash and the launch's Windows host has none on PATH, so "
+                       'no repair made there could be committed, and none was made: no hook is skipped because a build passed. '
+                       'Relaunch from the stateRef on a host with Git Bash on PATH, or make the repairs there by hand and rejoin '
+                       'them by adoptHead',
     'reviews-stuck': "a review bot's state stayed unreadable, unchanged, for the wait cap: read its evidence in `bots` "
                      '(an artifact harvest.py does not know, a tie, a failed read) and relaunch once it changed or harvest.py reads it',
 }
@@ -206,28 +215,36 @@ FULL_ASKS = dict(ASKS, request='an `@coderabbitai full review` comment')
 def relaunch_ask(ask):
     """Whether a relaunch asks CodeRabbit on the head, from the run's own record of its asks (#243: a relaunch for an ask
     already spent)."""
-    deferred = ask.get('deferred') is True
-    turn = (f"{'the tick of its Trigger review box' if ask.get('relaunchAsks') == 'tick' else 'the one request for its review'} "
-            "{} for its turn among this host's launches, behind a PR waiting out CodeRabbit's rate limit")
+    deferred, at, ends = ask.get('deferred') is True, ask.get('nextAt'), ask.get('waitEnds')
+    what = 'the tick of its Trigger review box' if ask.get('relaunchAsks') == 'tick' else 'the one request for its review'
+    behind = "for its turn among this host's launches, behind a PR waiting out CodeRabbit's rate limit"
     if ask.get('pastWait') is True and (deferred or ask.get('relaunchAsks') == 'request'):
-        why = f"{turn.format('waited')}, and the run's coderabbitWaitHours ran out first" if deferred \
-            else "it is rate-limited and the run's coderabbitWaitHours ran out before it could ask again"
-        return (f"{why} (its turn: {ask.get('nextAt')}): a relaunch stops coderabbit-rate-limited unless it is given a larger one, "
+        if not deferred:
+            why = "it is rate-limited and the run's coderabbitWaitHours ran out before it could ask again"
+        elif ask.get('refused') is True:
+            why = f"GitHub refused {what}, and the run's coderabbitWaitHours ran out before it could be made again"
+        else:
+            why = f"{what} waited {behind}, and the run's coderabbitWaitHours ran out first"
+        return (f"{why} (its turn: {at}): a relaunch stops coderabbit-rate-limited unless it is given a larger one, "
                 "the user's to grant")
+    deadline = (f"; the wait ends at {ends}, when the run's coderabbitWaitHours run out: a later relaunch stops coderabbit-rate-limited "
+                "without asking unless it is given a larger one, the user's to grant") if ends else ''
+    if deferred and ask.get('refused') is True:
+        return f'GitHub refused {what}, which so asked nothing: a relaunch with coderabbitTrigger makes it again, after {at}{deadline}'
     if deferred:
-        return f"{turn.format('waits')}: a relaunch with coderabbitTrigger makes it once, after {ask.get('nextAt')}"
+        return f'{what} waits {behind}: a relaunch with coderabbitTrigger makes it once, after {at}{deadline}'
     if ask.get('relaunchAsks') == 'tick':
         return 'it skipped the head for a manual review and this run never ticked its box on it: a relaunch with coderabbitTrigger ticks it once'
     if ask.get('relaunchAsks') == 'request' and 'nextAt' in ask:
         asked = sum(a.get('requests') or 0 for a in ask.get('asked') or [] if a.get('ask') == 'request')
         when = f"next after {ask['nextAt']}" if ask['nextAt'] else 'next once a launch dates the limit'
         return (f"it is rate-limited, and a launch with coderabbitTrigger waits it out, commenting `@coderabbitai review` once per "
-                f"reset window, {when}" + (f" ({asked} request attempt{'s' if asked > 1 else ''} on this head so far)" if asked else ''))
+                f"reset window, {when}" + (f" ({asked} request attempt{'s' if asked > 1 else ''} on this head so far)" if asked else '') + deadline)
     if ask.get('relaunchAsks') == 'request' and ask.get('nothingToReview') is True:
         return ('it skipped the head with no files to review and this run never asked on it: a relaunch with coderabbitTrigger '
                 'comments `@coderabbitai full review` once')
     if ask.get('relaunchAsks') == 'request' and ask.get('retryAt') is None:
-        return ('it skipped the head for a manual review and no tick asked for its review: a relaunch with coderabbitTrigger '
+        return ('it skipped the head for a manual review or failed its review of it, and no tick asked for its review: a relaunch with coderabbitTrigger '
                 'comments `@coderabbitai review` once')
     if ask.get('relaunchAsks') == 'request':
         return (f"it is rate-limited until {ask.get('retryAt')} and this run never asked on the head: a relaunch with "
@@ -331,7 +348,10 @@ def receipts(cycles, findings, unpublished=None):
             p = actions.get(lane)
             if p:
                 pushes.append({'lane': lane, **p})
-                if p.get('pass') is not True or p.get('committed') is None:
+                if p.get('committed') is False:
+                    blocking.append(f'nothing committed or published: {lane}: {cut(p.get("detail", ""))}; the verified fixes are '
+                                    'uncommitted in the checkout')
+                elif p.get('pass') is not True or p.get('committed') is None:
                     settle = unpublished and unpublished[:2] == (lane, p.get('sha'))
                     blocking.append(f'{"held" if p.get("held") else "uncertain"} publication: {lane}: {cut(p.get("detail", ""))}'
                                     + (f'; {unpublished[2]}' if settle else ''))

@@ -380,7 +380,7 @@ def did(record):
 
 
 FINDINGS = (('fixed', 'fixed'), ('open', 'open'), ('refuted', 'refuted'), ('stale', 'stale'), ('deferred', 'deferred'), ('held', 'held'))
-CI = (('fixed', 'fixed'), ('open', 'open'), ('accepted', 'accepted'), ('sonarGate', 'Sonar gate'), ('greptileGate', 'Greptile gate'),
+CI = (('fixed', 'fixed'), ('open', 'open'), ('accepted', 'accepted'), ('skipped', 'skipped'), ('sonarGate', 'Sonar gate'), ('greptileGate', 'Greptile gate'),
       ('rigSide', 'rig-side'), ('unclassified', 'unclassified'))
 
 

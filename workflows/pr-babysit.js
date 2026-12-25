@@ -11,7 +11,7 @@ if (typeof args === 'string') {
 }
 const ARG_NAMES = ['pr', 'repo', 'python', 'shell', 'reviewers', 'autoRun', 'maxCycles', 'autoPush', 'markSonar', 'coderabbitTrigger', 'coderabbitWaitHours',
   'greptileTrigger', 'checkoutDir',
-  'protected', 'generated', 'ciWait', 'ciNotes', 'acceptedFailures', 'deferrals', 'replySettlements', 'build', 'yieldAfterCycle', 'yieldOnChange',
+  'protected', 'generated', 'ciWait', 'ciNotes', 'acceptedFailures', 'skippedFailures', 'deferrals', 'replySettlements', 'build', 'hooksEnv', 'yieldAfterCycle', 'yieldOnChange',
   'lane', 'state', 'stateRef', 'adoptHead', 'adoptProtected', 'adoptReviewedProtected', 'rebasedHead', 'rejudge', 'reserved']
 if (!args || !args.pr) {
   throw new Error(`args must be { pr: number, ${ARG_NAMES.slice(1).map(k => `${k}?`).join(', ')} }; run from the PR branch checkout or point checkoutDir at it`)
@@ -114,6 +114,16 @@ const acceptedShaped = (a) => a && typeof a === 'object' && Object.keys(a).lengt
 if (!Array.isArray(acceptedArg) || !acceptedArg.every(acceptedShaped) || new Set(acceptedArg.map(a => a.key)).size !== acceptedArg.length) {
   throw new Error('acceptedFailures must be [{ key: the 16 hex a result shows beside the failure, reason, scope }], one per key')
 }
+// A failure the caller leaves to the owner of the rig it ran on (#666): never placed, fixed or passed by that. Per launch.
+const skippedArg = args.skippedFailures ?? []
+const skippedShaped = (x) => x && typeof x === 'object' && Object.keys(x).length === 4 && typeof x.key === 'string' && /^[0-9a-f]{16}$/.test(x.key) &&
+  Array.isArray(x.cells) && x.cells.length > 0 && x.cells.every(c => c === null || typeof c === 'string') &&
+  ['rig', 'reason'].every(k => typeof x[k] === 'string' && x[k].trim().length > 0)
+if (!Array.isArray(skippedArg) || !skippedArg.every(skippedShaped) || new Set(skippedArg.map(x => x.key)).size !== skippedArg.length) {
+  throw new Error('skippedFailures must be [{ key: the 16 hex a result shows beside the failure, cells: every cell that key covers, rig, reason }], one per key')
+}
+const bothWays = skippedArg.filter(x => acceptedArg.some(a => a.key === x.key)).map(x => x.key)
+if (bothWays.length) throw new Error(`key(s) ${bothWays.join(', ')} both skipped and accepted: pass each in one of skippedFailures and acceptedFailures`)
 const allDeferrals = args.deferrals ?? []
 const ISSUE_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+$/
 const reasoned = (d) => typeof d.reason === 'string' && d.reason.trim().length > 0
@@ -145,22 +155,32 @@ if (!Array.isArray(rejudgeArg) || !rejudgeArg.every(x => x && Number.isInteger(x
   new Set(rejudgeArg.map(x => x.commentId)).size !== rejudgeArg.length) {
   throw new Error('rejudge must be [{ commentId, reason }], one per answered comment')
 }
-const pathRe = (name) => {
-  if (args[name] === undefined || args[name] === null) return null
-  if (typeof args[name] !== 'string' || !args[name].trim()) {
+const pathRe = (name, value = args[name]) => {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string' || !value.trim()) {
     throw new Error(`${name} must be a non-empty regex string matching canonical repo-relative paths`)
   }
-  try { return new RegExp(args[name]) } catch (e) {
+  try { return new RegExp(value) } catch (e) {
     throw new Error(`${name} is not a valid regex: ${e.message}`)
   }
 }
-const protectedArg = pathRe('protected')
+// A regex, or a list of them as a state records it.
+const sourcesOf = (name, value) => [...new Set([value ?? []].flat().map(v => pathRe(name, v ?? '').source))]
+const protectedArg = sourcesOf('protected', args.protected)
 // The checks that gate a PR, so no repair answering a bot can loosen them.
 // A nested .claude/ or .agents/ steers Claude Code and Codex (their skills) as a nested CLAUDE.md does; git lists a symlinked one bare.
 const PROTECTED_BASELINE = /^(?:\.github\/workflows\/|\.pre-commit-config\.yaml$)|(?:^|\/)(?:\.(?:claude|agents)(?:\/|$)|(?:CLAUDE|AGENTS|REVIEW)\.md$)/
-const protectedRe = protectedArg ? new RegExp(`(?:${PROTECTED_BASELINE.source})|(?:${protectedArg.source})`) : PROTECTED_BASELINE
 const generatedRe = pathRe('generated')
 const buildCmd = typeof args.build === 'string' && args.build.trim() ? args.build.trim() : null
+// Set for the repository's hooks, on the fix and on HEAD, and for the commit that runs them (#638), as commits.py's
+// given_env() takes it: a name it refuses would otherwise stop the launch only once a fix was made.
+const hooksEnv = args.hooksEnv ?? {}
+const ENV_REFUSED = /^(?:SKIP$|GIT_|AGENTRC_EMIT|AGENTRC_STDIN)/i
+if (typeof hooksEnv !== 'object' || Array.isArray(hooksEnv) || Object.entries(hooksEnv).some(([k, v]) =>
+  !/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || ENV_REFUSED.test(k) || typeof v !== 'string' || /[\x00-\x1f]/.test(v)) ||
+    new Set(Object.keys(hooksEnv).map(k => k.toUpperCase())).size !== Object.keys(hooksEnv).length) {
+  throw new Error('hooksEnv must be { NAME: value }, one-line strings the repository hooks run with, no name twice; SKIP, GIT_*, AGENTRC_EMIT* and AGENTRC_STDIN* are not settable')
+}
 
 const yieldAfterCycle = args.yieldAfterCycle === true
 const yieldOnChange = args.yieldOnChange === true
@@ -504,8 +524,8 @@ const ciCacheShaped = (c) => c && typeof c === 'object' &&
     (e.head === undefined || typeof e.head === 'string') && (e.placedWith === undefined || typeof e.placedWith === 'string') &&
     (e.refreshed === undefined || e.refreshed === true))
 // shell only when not bash's default: a state from before it, or of a bash launch, is unchanged; a powershell launch's
-// continuation passes it again, as launch_result.py's `pinned` shows. protected likewise records only the caller's regex.
-const config = { pr: args.pr, reviewers, autoRun, checkoutDir, ciWait, protected: protectedArg ? protectedArg.source : null, generated: generatedRe ? generatedRe.source : null,
+// continuation passes it again, as launch_result.py's `pinned` shows. protected records the caller's regexes, never the baseline.
+const config = { pr: args.pr, reviewers, autoRun, checkoutDir, ciWait, protected: protectedArg, generated: generatedRe ? generatedRe.source : null,
   ...(PWSH ? { shell: SHELL } : {}) }
 let restored = null
 if (args.state !== undefined && args.state !== null) {
@@ -534,7 +554,7 @@ if (args.state !== undefined && args.state !== null) {
       (st.reviewClock.greptileRetries === undefined || (Number.isInteger(st.reviewClock.greptileRetries) && st.reviewClock.greptileRetries >= 0)) &&
       (st.reviewClock.limitSeen === undefined || Number.isFinite(Date.parse(st.reviewClock.limitSeen))) &&
       ['turnAt', 'askAt', 'waitSince'].every(k => st.reviewClock[k] === undefined || Number.isFinite(Date.parse(st.reviewClock[k]))) &&
-      (st.reviewClock.registered === undefined || st.reviewClock.registered === true) &&
+      ['registered', 'askRefused'].every(k => st.reviewClock[k] === undefined || st.reviewClock[k] === true) &&
       (st.reviewClock.requests === undefined || (Number.isInteger(st.reviewClock.requests) && st.reviewClock.requests >= 0)) &&
       (st.reviewClock.request === undefined || (st.reviewClock.request &&
         (st.reviewClock.request.retryAt === null || Number.isFinite(Date.parse(st.reviewClock.request.retryAt))) &&
@@ -565,15 +585,31 @@ if (args.state !== undefined && args.state !== null) {
       log(`state: checkoutDir ${pinnedDir}, the state's, is this session's worktree`)
     } else log(`state: the session directory is not the state's checkoutDir ${pinnedDir}${same ? '' : c !== undefined ? ' (no sealed reading of it)' : ' (the check died)'}: pass checkoutDir`)
   }
-  if (JSON.stringify(st.config) !== JSON.stringify(config)) {
-    const differ = [...new Set([...Object.keys(st.config), ...Object.keys(config)])]
-      .filter(k => JSON.stringify(st.config[k]) !== JSON.stringify(config[k]))
-      .map(k => `${k}: ${JSON.stringify(st.config[k]) ?? 'absent'} vs ${JSON.stringify(config[k]) ?? 'absent'}`)
-    throw new Error(`state was made by a run with different arguments (${differ.join('; ')}): ${JSON.stringify(st.config)} vs ${JSON.stringify(config)}`)
+  // protected only ever grows over a run's launches (#707). A state from before that holds null or one regex.
+  let guarded
+  try {
+    if (st.config.protected === undefined) throw new Error('absent')
+    guarded = sourcesOf('protected', st.config.protected)
+  } catch { throw new Error(`the state's config.protected is not a list of regexes: ${JSON.stringify(st.config.protected)}`) }
+  if (guarded.length && !protectedArg.length) {
+    throw new Error(`the state protects ${JSON.stringify(guarded)} and this launch gives no protected: pass that value, alone or with more`)
   }
+  const added = protectedArg.filter(p => !guarded.includes(p))
+  config.protected = [...guarded, ...added]
+  const pinned = { ...st.config, protected: config.protected }
+  if (JSON.stringify(pinned) !== JSON.stringify(config)) {
+    const differ = [...new Set([...Object.keys(pinned), ...Object.keys(config)])]
+      .filter(k => JSON.stringify(pinned[k]) !== JSON.stringify(config[k]))
+      .map(k => `${k}: ${JSON.stringify(pinned[k]) ?? 'absent'} vs ${JSON.stringify(config[k]) ?? 'absent'}`)
+    throw new Error(`state was made by a run with different arguments (${differ.join('; ')}): ${JSON.stringify(pinned)} vs ${JSON.stringify(config)}`)
+  }
+  if (added.length) log(`state: this launch adds ${JSON.stringify(added)} to its protected paths`)
   if (st.build !== buildCmd) log(`build changed since the last launch: ${JSON.stringify(st.build)} → ${JSON.stringify(buildCmd)}`)
   restored = st
 }
+// One regex each: joined into one, a later regex's backreferences would count an earlier one's groups.
+const PROTECTED = [PROTECTED_BASELINE, ...config.protected.map(p => new RegExp(p))]
+const isProtected = (path) => PROTECTED.some(re => re.test(path))
 const repoOf = (prUrl) => /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/\d+$/.exec(prUrl || '')?.[1] ?? null
 const stateRepo = restored && restored.pin ? repoOf(restored.pin.prUrl) : null
 if (args.repo != null && stateRepo && args.repo.toLowerCase() !== stateRepo.toLowerCase()) {
@@ -863,9 +899,17 @@ const COMPAT = {
 }
 const BUILD_PLAN = {
   type: 'object', additionalProperties: false,
-  required: ['command', 'setup', 'requires', 'contract', 'reason', 'error'],
+  required: ['command', 'setup', 'requires', 'families', 'familyList', 'contract', 'reason', 'error'],
   properties: {
     command: { type: ['string', 'null'] }, setup: { type: ['string', 'null'] }, requires: { type: 'array', items: { type: 'string' } },
+    families: {
+      type: 'array',
+      items: { type: 'object', additionalProperties: false, required: ['name', 'setup', 'requires', 'paths'],
+        properties: { name: { type: 'string' }, setup: { type: ['string', 'null'] }, requires: { type: 'array', items: { type: 'string' } },
+          paths: { type: 'array', items: { type: 'string' } } } },
+    },
+    familyList: { type: ['object', 'null'], additionalProperties: false, required: ['source', 'names'],
+      properties: { source: { type: 'string' }, names: { type: 'array', items: { type: 'string' } } } },
     contract: { type: 'array', items: { type: 'string' } }, reason: { type: 'string' }, error: { type: ['string', 'null'] },
   },
 }
@@ -879,6 +923,7 @@ const BUILD_RUN = withSeal({
     revision: { type: 'string' }, snapshot: { type: 'string' }, snapshotAfter: { type: 'string' },
     command: { type: 'string' }, baseSha: { type: ['string', 'null'] }, base: { type: ['string', 'null'] },
     setup: { type: 'string' }, requires: { type: 'array', items: { type: 'string' } },
+    requirePaths: { type: 'array', items: { type: 'string' } }, // only with --require-path
     stage: { type: 'string' },
     buildDir: { type: 'string' }, exit: { type: 'integer' }, usageError: { type: ['string', 'null'] }, log: { type: 'string' },
     retained: { type: 'array', items: { type: 'string' } }, error: { type: 'string' },
@@ -927,7 +972,7 @@ const TRIGGER = withSeal({
 const CI_RECOVER = withSeal({
   type: 'object', additionalProperties: false, required: ['outcome', 'detail', 'runs', 'at'],
   properties: {
-    error: { type: 'string' }, outcome: { type: 'string' }, detail: { type: 'string' }, at: { type: 'string' },
+    error: { type: 'string' }, rateLimit: RATE_LIMIT, outcome: { type: 'string' }, detail: { type: 'string' }, at: { type: 'string' },
     runs: {
       type: 'array',
       items: {
@@ -994,11 +1039,14 @@ const RECHECK = withSeal({
     staged: { type: 'array', items: { type: 'string' } }, status: { type: 'array', items: { type: 'string' } },
   },
 })
+// hooks.py --job's line: the finished runs with their evidence, or { state: running, revision, elapsed } while they last.
+const HOOKS_DONE = ['ran', 'passed', 'modifiedBy', 'failed', 'baselineFailed', 'notRerun', 'before', 'after', 'snapshotBefore', 'snapshotAfter', 'evidence', 'covers']
 const HOOKS = withSeal({
   type: 'object', additionalProperties: false,
-  required: ['ran', 'passed', 'modifiedBy', 'failed', 'baselineFailed', 'notRerun', 'before', 'after', 'snapshotBefore', 'snapshotAfter'],
+  required: ['state', 'revision'],
   properties: {
-    error: { type: 'string' },
+    error: { type: 'string' }, state: { type: 'string', enum: ['running', 'done', 'timedOut', 'abandoned'] }, elapsed: { type: 'integer' },
+    revision: { type: 'string' }, evidence: { type: 'string' }, covers: { type: 'array', items: { type: 'string' } },
     ran: { type: 'boolean' }, passed: { type: 'boolean' },
     modifiedBy: { type: 'array', items: { type: 'string' } },
     failed: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['hook', 'error'], properties: { hook: { type: 'string' }, error: { type: 'string' }, tail: { type: 'array', items: { type: 'string' } } } } },
@@ -1137,7 +1185,7 @@ const relayAgent = async (prompt, { fileTool, contract, withFile, schema, ...opt
     log(`${opts.label}: the script's line is off its schema — ${e.message}`)
     return null
   }
-  if (v.rateLimit) noteLimit({ error: v.error, ...v.rateLimit }, opts.label)
+  if (v.rateLimit) noteLimit({ error: v.error || v.detail, ...v.rateLimit }, opts.label)
   // No line of the script's: its error is the transport's, which a caller tells from one the script printed, or the
   // stage's that refused its input, when the script never ran.
   return line ? (withFile ? { ...v, emitFile: file } : v) : stage ? { ...v, staging: true } : { ...v, transport: true, ...(unclaimable ? { unclaimable } : {}) }
@@ -1242,6 +1290,27 @@ const ciVerdicts = new Map()
 // Saved entries are of the state's expectedHead; one saved before the head was left out names it too.
 if (restored) for (const e of restored.ciCache.entries) ciVerdicts.set(e.link, { ...e, head: restored.expectedHead })
 const ciChecks = { judged: 0, partial: 0, reused: 0, unchanged: 0 }
+// link -> digest of the verdicts the state brought: the caller saw only those, so a skip binds to nothing judged since.
+const broughtVerdicts = new Map(restored ? restored.ciCache.entries.map(e => [e.link, e.digest]) : [])
+// Each skip's proof: the failures its key covered when it bound, with their links (one execution each, so a run and an
+// attempt) and evidence. void says why it holds no more; for good, as the caller has to look at what changed.
+const skips = skippedArg.map(({ key, cells, rig, reason }) => ({ key, cells, rig, reason, proof: null, void: null }))
+const skipOf = (key) => skips.find(x => x.key === key && x.proof && !x.void)
+const skipProof = (failures) => fnv1a(canonical(failures.map(rf =>
+  canonical([rf.link, ...Object.keys(CI_FAILURE.properties).map(k => rf[k] ?? null)])).sort()))
+const cellList = (cells) => JSON.stringify(cells.map(c => c ?? null).sort())
+const voidSkip = (cycle, x, why) => {
+  x.void = why
+  log(`cycle ${cycle}: skipped failure ${x.key} is not skipped: ${why}`)
+}
+const bindSkip = (cycle, x, failures) => {
+  const placed = failures.find(rf => rf.verdict !== 'unclassified')
+  if (placed) return voidSkip(cycle, x, `${placed.check} is ${placed.verdict}, not unclassified: only an unplaced failure is skipped`)
+  if (failures.some(rf => !rf.complete)) return voidSkip(cycle, x, 'the watcher did not list every failure of its job')
+  const covers = cellList(failures.map(rf => rf.cell))
+  if (covers !== cellList(x.cells)) return voidSkip(cycle, x, `ambiguous: its key covers the cells ${covers}, not ${cellList(x.cells)}`)
+  x.proof = skipProof(failures)
+}
 const CARRIED = ['cycle', 'head', 'lane', 'adoption', 'reviewPushFailed', 'ciPushFailed', 'ciWaited', 'ciCollectFailed', 'reconciled']
 // commentId -> { how, digest, sonar?, sonarOf? }: the answer and the body digest it addressed; an edit owes again. sonar: a code-scanning answer until its
 // SonarCloud issue settles; sonarOf: the { how, digest } of our earlier answer it belongs to, when the caller's reply settled the comment since.
@@ -1279,15 +1348,19 @@ let pin = restored ? restored.pin : null
 // triggeredAt: absent until this head's one CodeRabbit trigger, then when the script finished, or null when it failed.
 // greptileAt the same for its one `@greptileai` request. limitSeen dates the first limit, request the last attempt (its
 // `at` an earlier ask's when the attempt failed inside that one's cap), requests counts attempts on this head.
-// requestUnposted holds the one pre-POST retry allowance until that attempt is recorded;
 // greptileRetried marks this head's one Greptile request retried after a read failed before its claim; registered marks
 // a head whose rate-limit call may have put its wait in the host's turn record. askAt is the turn a tick or once-per-head
-// request was last told to wait for, waitSince when the head's wait for CodeRabbit's allowance began, if before any limit.
+// request was last told to wait for (askRefused: by GitHub's refusal of it, not another PR's turn), waitSince when the head's wait for CodeRabbit's allowance began, if before any limit.
 let reviewClock = restored ? restored.reviewClock : null
 // An earlier shape counted that retry (greptileRetries).
 if (reviewClock && reviewClock.greptileRetries !== undefined) {
   const { greptileRetries, ...rest } = reviewClock
   reviewClock = greptileRetries > 0 ? { ...rest, greptileRetried: true } : rest
+}
+// An earlier one kept the retry of an ask that posted nothing, now each launch's own (#723).
+if (reviewClock && reviewClock.requestUnposted) {
+  const { requestUnposted, ...rest } = reviewClock
+  reviewClock = rest
 }
 // Latched by the first launch with greptileTrigger: from then on every head of this run needs Greptile's review, whatever
 // later launches pass; only posting the request stays with the switch.
@@ -1383,7 +1456,7 @@ const GATES = [
 const gateOf = (rf) => rf.workflow ? null : GATES.find(g => g.match(rf.check))?.key ?? null
 const GATE_LABEL = Object.fromEntries(GATES.map(g => [g.key, g.label]))
 const ciState = (rf) => rf.accepted ? 'accepted'
-  : gateOf(rf) ?? (rf.verdict === 'rig-side' ? 'rigSide' : rf.verdict === 'unclassified' ? 'unclassified' : 'real')
+  : gateOf(rf) ?? (rf.verdict === 'rig-side' ? 'rigSide' : rf.skipped ? 'skipped' : rf.verdict === 'unclassified' ? 'unclassified' : 'real')
 // A finding's or CI failure's repair in one cycle, fixCell's outcomes as data; a commit SHA only where one is recorded.
 const repairOf = (fixes, id, push, pushFailed) => {
   if (!fixes) return { outcome: 'no fix attempted' }
@@ -1404,6 +1477,7 @@ const repairOf = (fixes, id, push, pushFailed) => {
 const ciLeft = (rf, state) => state === 'accepted' ? `accepted, not fixed: ${rf.accepted.reason} (${rf.accepted.scope})`
   : GATE_LABEL[state] ? `left red: a ${GATE_LABEL[state]}, not a CI-lane fix`
     : state === 'rigSide' ? 'left red for the rig'
+      : state === 'skipped' ? `left red: skipped, not placed (${rf.skipped.rig}: ${rf.skipped.reason})`
       : state === 'unclassified' ? 'left red: not placed by its evidence' : null
 const POST_BATCHES = ['refutedPosts', 'deferralPosts', 'fixNotePosts']
 // cycle -> the findings a usable review report harvested, before those answered by hand are dropped: what the findings rows show.
@@ -1491,7 +1565,7 @@ const launchRollup = () => {
   return {
     cycles: cycles.map(e => e.cycle),
     findings: tally(findings, ['fixed', 'open', 'refuted', 'stale', 'deferred', 'held']),
-    ci: tally(ci, ['fixed', 'open', 'accepted', ...GATES.map(g => g.key), 'rigSide', 'unclassified']),
+    ci: tally(ci, ['fixed', 'open', 'accepted', ...GATES.map(g => g.key), 'rigSide', 'unclassified', ...(skips.length ? ['skipped'] : [])]),
     ciChecks: { ...ciChecks }, reran: reran.size, pushed, replies,
     rows: [...rows.values()],
     observed: { reviews: cycles.some(e => reviewedCycles.has(e.cycle)), ci: cycles.some(e => !!e.ci) },
@@ -1646,7 +1720,9 @@ const botCell = (b, headWaitedMin) => {
       : `review triggered (${b.reason}, ${Math.max(0, REVIEW_CAP_MIN - waitedMin)}m to cap)`
   }
   if (b.waitSpent) return `settled (${b.kind}: ${b.reason}; its next turn, ${b.waitSpent}, is past the ${coderabbitWaitHours}h wait)`
-  if (b.turnWait) return `settled (${b.kind}: ${b.reason}; asking in its turn among this host's launches, after ${reviewClock.askAt})`
+  if (b.turnWait) {
+    return `settled (${b.kind}: ${b.reason}; ${reviewClock.askRefused ? 'GitHub refused its request; asking again' : "asking in its turn among this host's launches,"} after ${reviewClock.askAt})`
+  }
   if (b.retryWaitMs !== undefined) return `settled (${b.kind}: ${b.reason}; asking again ${b.retryAt ? `after ${b.retryAt}` : 'next cycle'})`
   if (b.state === 'settled') return `settled (${b.kind}: ${b.reason})`
   if (b.state === 'queued' || b.state === 'absent') {
@@ -1692,14 +1768,29 @@ const groupWork = (notes) => {
 // Build plan per owned path set, dropped once a push changes a contract file it was read from.
 const buildPlans = new Map()
 const contractTouched = (plan, paths) => plan.contract.some(f => paths.has(canon(f)))
-const callerPlan = buildCmd && { command: buildCmd, setup: null, requires: [], contract: [], reason: "the caller's build", error: null }
+const callerPlan = buildCmd && { command: buildCmd, setup: null, requires: [], paths: [], contract: [], reason: "the caller's build", error: null }
 // The batch is built once, as it settled: a writer's own build ran before later writers' edits. A failure blocks.
 const BUILD_FAILED = 'the build failed'
 const BUILD_TIMED_OUT = 'the build timed out'
-// Each wait stays under the relay's 600000 ms shell-call limit; the build itself is stopped past BUILD_LIMIT_MIN.
-const BUILD_POLL_S = 540
-const BUILD_LIMIT_MIN = 180
-const BUILD_POLLS = Math.ceil(BUILD_LIMIT_MIN * 60 / BUILD_POLL_S) + 2
+// A build or hook run is a detached job (detached.py), waited out over calls that each stay under the relay's 600000 ms
+// shell-call limit; the job itself is stopped past JOB_LIMIT_MIN.
+const JOB_POLL_S = 540
+const JOB_LIMIT_MIN = 180
+const JOB_POLLS = Math.ceil(JOB_LIMIT_MIN * 60 / JOB_POLL_S) + 2
+const JOB_FLAGS = (job) => ` --job=${shq(job)} --wait-seconds=${JOB_POLL_S} --timeout-seconds=${JOB_LIMIT_MIN * 60}`
+// For a script that keeps within the tool's longest call.
+const FOREGROUND = ` Run it in the foreground with a ${SHELL_TOOL} timeout of 600000 ms, the tool's maximum`
+const JOB_RULES = `${FOREGROUND}: it returns within ten minutes, `
+// Every call attaches to the one job its command names, a retried or resumed one included (#375).
+const waitJob = async (prompt, opts) => {
+  let r = null
+  for (let n = 0; n < JOB_POLLS; n++) {
+    r = await relayOnce(prompt, opts)
+    if (!r || r.error || r.state !== 'running') break
+    log(`${opts.label}: still running after ${Math.round(r.elapsed / 60)} min — waiting again`)
+  }
+  return r
+}
 // The shell build.py runs the build in, as the resolver writes for it: the relay's own.
 const BUILD_SHELL = PWSH ? 'Windows PowerShell' : 'shell'
 const IDF_SETUP = PWSH ? '. "$env:IDF_PATH/export.ps1"' : '. "$IDF_PATH/export.sh"'
@@ -1709,6 +1800,31 @@ const IDF_SETUP = PWSH ? '. "$env:IDF_PATH/export.ps1"' : '. "$IDF_PATH/export.s
 // `--base <BASE>&& ...`, and `<BASE>:src` names another ref.
 const foreignBase = (command) => [...command.replace(/['"]/g, '').matchAll(/(?:^|\s)--base(?:=|\s+)(<BASE>(?=$|[\s;&|()])|[^\s;&|()]*)/g)]
   .map(m => m[1]).find(v => v !== '<BASE>') ?? null
+const IDF_SOURCED = /^\s*(?:\.|source)\s+["']?\$\{?(?:env:)?IDF_PATH\}?\/export\.(?:sh|ps1)["']?\s*$/m
+// The resolver's plan with every family's prerequisites in it, Espressif's whatever it gave for them (#645); { why } when it
+// left out a family the contract's own list names. Nothing else shows the families a command builds.
+const withFamilies = (tag, plan) => {
+  const lower = (x) => x.toLowerCase()
+  const names = plan.families.map(f => f.name)
+  const has = (name) => names.some(n => lower(n) === lower(name))
+  const missed = plan.familyList ? plan.familyList.names.filter(n => !has(n)) : []
+  if (missed.length) return { why: `${plan.familyList.source} lists the board families ${missed.join(', ')}, whose setup and tools the resolver left out` }
+  if (names.length) {
+    log(`build:resolve#${tag}: builds the board families ${names.join(', ')}, ` + (plan.familyList ? `all that ${plan.familyList.source} lists`
+      : "by the resolver's word alone: the contract gives no list to check that against"))
+  }
+  const setups = []
+  for (const x of [plan.setup, ...plan.families.map(f => f.setup)]) {
+    const text = (x || '').trim()
+    if (text && !setups.some(have => have === text || have.split('\n').includes(text))) setups.push(text)
+  }
+  const requires = [...plan.requires, ...plan.families.flatMap(f => f.requires)]
+  if (has('espressif')) {
+    if (!setups.some(x => IDF_SOURCED.test(x))) setups.push(IDF_SETUP)
+    requires.push('idf.py')
+  }
+  return { ...plan, setup: setups.join('\n') || null, requires: [...new Set(requires)], paths: [...new Set(plan.families.flatMap(f => f.paths))] }
+}
 const buildCheck = async (tag, owned) => {
   let plan = callerPlan
   if (!plan) {
@@ -1723,6 +1839,9 @@ const buildCheck = async (tag, owned) => {
         'requires = the executables command runs that setup or the system must put on PATH, each a bare name; ' +
         // #309: a wrapper building one board per family needed Espressif's export.sh and idf.py, and a missing idf.py failed the batch.
         `when command builds several targets or board families, a wrapper script's included, setup and requires hold every one's: each family's own setup the contract names (such as \`${IDF_SETUP}\` before an Espressif build) and each tool its build invokes, through the wrapper too (such as idf.py), so a missing one stops the shell before the build. ` +
+        'families = every board family command builds, a wrapper\'s whole matrix included, as the contract or the tool it names selects them, never guessed from its spelling: ' +
+        'its name as the repository spells it, its own setup (else null), requires, and paths, the SDK or submodule directories its build needs that a checkout or host can lack, each literal, no variable, from the checkout\'s top level or absolute; [] when the repository has no board families. ' +
+        'familyList = the board families the contract, or a tool it names, itself lists for what command builds, names copied whole and source naming the file or the command that printed them, else null; never a list of your own. ' +
         // #557: a selection flag without the one it needs (check_build.py's --worktree without --base) refused every candidate.
         'The change is uncommitted when command runs: where the contract selects what to build from a change, use the form it gives for uncommitted and untracked changes, with every argument that form needs, ' +
         // #587: the ref the contract's examples use (`--base master`) named a stale local master, which selected unrelated targets.
@@ -1733,6 +1852,9 @@ const buildCheck = async (tag, owned) => {
       ).catch(quiet(`build:resolve#${tag}`))
       if (!plan || plan.error) return `build contract not resolved: ${plan ? plan.error : 'resolver died'}`
       const base = plan.command === null ? null : foreignBase(plan.command)
+      const whole = plan.command === null ? { ...plan, paths: [] } : withFamilies(tag, plan)
+      if (whole.why) return `build contract not resolved: ${whole.why}`
+      plan = whole
       if (base !== null) return `build contract not resolved: the resolved command takes --base ${JSON.stringify(base)}, not <BASE>, the PR's base`
       if (!contractTouched(plan, ownedSet)) buildPlans.set(planKey, plan)
     }
@@ -1742,31 +1864,22 @@ const buildCheck = async (tag, owned) => {
   const onBase = plan.command.includes('<BASE>')
   const cmd = `${BUILD_SCRIPT}${owned.map(f => ` --path=${shq(f)}`).join('')} --command=${shq(plan.command)}` +
     `${onBase ? ` --base-sha=${shq(pinnedBase)}` : ''}` +
-    `${plan.setup ? ` --setup=${shq(plan.setup)}` : ''}${plan.requires.map(t => ` --require=${shq(t)}`).join('')}${PWSH ? ' --shell=powershell' : ''}`
-  // The build runs detached in a job of this batch and head, so a contract longer than one shell call is waited out
-  // over several bounded ones (#375); each call attaches to the same job, a retried or resumed one included.
+    `${plan.setup ? ` --setup=${shq(plan.setup)}` : ''}${plan.requires.map(t => ` --require=${shq(t)}`).join('')}${plan.paths.map(p => ` --require-path=${shq(p)}`).join('')}${PWSH ? ' --shell=powershell' : ''}`
   const job = `${pinned.receipts.trim()}/build-${tag}-${fnv1a(`${expectedHead} ${cmd}`)}`
   const prompt = `${IN_CHECKOUT}From the checkout's top level, editing nothing, ` +
-    runExactly(`${cmd} --job=${shq(job)} --wait-seconds=${BUILD_POLL_S} --timeout-seconds=${BUILD_LIMIT_MIN * 60}`,
-      ` Run it in the foreground with a ${SHELL_TOOL} timeout of 600000 ms, the tool's maximum: it returns within ten minutes, ` +
-      'the build left running for the next call when unfinished.')
-  let r = null
-  for (let n = 0; n < BUILD_POLLS; n++) {
-    r = await relayOnce(prompt, { label: `build#${tag}`, phase: 'Fix', model: 'haiku', effort: 'low', schema: BUILD_RUN })
-    if (!r || r.error || r.state !== 'running') break
-    log(`build#${tag}: still running after ${Math.round(r.elapsed / 60)} min — waiting again`)
-  }
-  if (r && !r.error && r.state === 'timedOut') return `${BUILD_TIMED_OUT} after ${BUILD_LIMIT_MIN} min and was stopped; log ${r.log}`
+    runExactly(`${cmd}${JOB_FLAGS(job)}`, `${JOB_RULES}the build left running for the next call when unfinished.`)
+  const r = await waitJob(prompt, { label: `build#${tag}`, phase: 'Fix', model: 'haiku', effort: 'low', schema: BUILD_RUN })
+  if (r && !r.error && r.state === 'timedOut') return `${BUILD_TIMED_OUT} after ${JOB_LIMIT_MIN} min and was stopped; log ${r.log}`
   const lacking = r && !r.error && r.state !== 'running' ? BUILD_DONE.filter(k => !(k in r)) : []
   const why = !r ? 'no sealed receipt (the relay died or its line failed its seal)' : r.error ? r.error
-    : r.state === 'running' ? `still running after ${BUILD_POLLS} waits`
+    : r.state === 'running' ? `still running after ${JOB_POLLS} waits`
     : r.state !== 'done' ? `the build was ${r.state}`
     : lacking.length ? `the receipt has no ${lacking.join(', ')}`
     : r.revision !== expectedHead ? `the receipt is for ${String(r.revision).slice(0, 7)}, not ${expectedHead.slice(0, 7)}`
     : onBase && (r.baseSha !== pinnedBase || typeof r.base !== 'string' || !FULL_SHA.test(r.base)) ? 'the receipt is for another base'
     : r.command !== plan.command.replaceAll('<BUILD>', r.buildDir).replaceAll('<BASE>', r.base) ? 'the receipt is for another command'
     : !['setup', 'prerequisite', 'build'].includes(r.stage) ? `the receipt names no step it stopped in (${JSON.stringify(r.stage)})`
-    : r.setup !== (plan.setup || '') || JSON.stringify(r.requires) !== JSON.stringify(plan.requires) ? 'the receipt is for another setup'
+    : r.setup !== (plan.setup || '') || JSON.stringify([r.requires, r.requirePaths ?? []]) !== JSON.stringify([plan.requires, plan.paths]) ? 'the receipt is for another setup'
     : r.snapshot !== r.snapshotAfter ? `the build changed ${owned.join(', ')}, which were verified before it`
     : null
   if (why) return `the build did not count: ${why}`
@@ -1829,7 +1942,7 @@ const fixAndVerify = async (workIn, tag, rejectable = false, held = () => null) 
   // so no normalization hides a `..` or a link. A protected path is the caller's (a HIL rig roster, say), IDE metadata nobody's.
   const candidates = [...new Set(workIn.flatMap(w => [...w.paths, ...(proposed.get(w) || [])]))]
   const refusal = new Map(candidates.flatMap(f => {
-    const why = canon(f) !== f ? 'not a plain repository-relative path' : protectedRe.test(f) ? "protected, the caller's to change"
+    const why = canon(f) !== f ? 'not a plain repository-relative path' : isProtected(f) ? "protected, the caller's to change"
       : ideDrift(f) ? 'IDE metadata' : null
     return why ? [[f, why]] : []
   }))
@@ -1887,7 +2000,7 @@ const fixAndVerify = async (workIn, tag, rejectable = false, held = () => null) 
   for (const w of work) {
     const fix = await agent(
       `Fix the following issues on the PR branch. ${IN_CHECKOUT}\n` +
-      `Constraint: never modify a path matching ${protectedRe.source} — it is the caller's, and a failure that needs it changed stays red for the user.\n` +
+      `Constraint: never modify a path matching ${PROTECTED.map(re => `(?:${re.source})`).join('|')} — it is the caller's, and a failure that needs it changed stays red for the user.\n` +
       (buildCmd
         ? `Verify with: ${buildCmd} (a \`<BUILD>\` placeholder becomes a fresh ${PWSH ? 'empty directory under $env:TEMP, run in Windows PowerShell' : '`mktemp -d`'}` +
           `${buildCmd.includes('<BASE>') ? `, \`<BASE>\` the output of \`git merge-base ${pinnedBase} HEAD\`` : ''}).\n`
@@ -2049,54 +2162,32 @@ const cycleSummary = (entry) => {
     : `${head}\n${mdTable(['Bot', 'Finding', 'Verdict', 'Outcome', 'Commit'], rows)}`
 }
 
-// beforePush runs at once before the push, the first step that can restart CI; held() is the CI judge's hold of the people's comments.
-const commitAndPush = async (cycle, what, owned = [], brief, beforePush = () => {}, held = () => null) => {
-  // Commit by explicit path: a stray edit on an unowned path must not ride along (one on an owned path is indistinguishable from ours). A protected path here means the scope filter broke.
-  const sneaked = owned.filter(f => protectedRe.test(f))
-  if (sneaked.length) {
-    log(`push#${cycle}-${what}: refusing to publish — protected path in scope: ${sneaked.join(', ')}`)
-    return { pass: false, committed: false, detail: `protected path in scope: ${sneaked.join(', ')}`, sha: '' }
-  }
-  // Identity is an exact SHA, never a count.
-  const now = await relayOnce(
-    `${IN_CHECKOUT}Editing and committing nothing, ${runExactly(`${PREFLIGHT_SCRIPT} --recheck`)}`,
-    { label: `recheck#${cycle}-${what}`, phase: 'Push', model: 'haiku', effort: 'low', schema: RECHECK },
-  )
-  if (!now) return { pass: false, committed: false, detail: 'recheck agent died', sha: '' }
-  if (now.error) return { pass: false, committed: false, detail: `recheck could not read the checkout: ${now.error}`, sha: '' }
-  const staged = now.staged.filter(p => !ideDrift(p))
-  const moved = now.branch.trim() !== pinned.branch.trim() ? `branch is ${now.branch}, not ${pinned.branch}`
-    : now.pushUrls.join('\n') !== pinned.pushUrls.join('\n') ? `${pinned.remote} now pushes to ${now.pushUrls.join(', ') || '(nowhere)'}`
-    : now.head.trim() !== expectedHead ? `HEAD is ${now.head.trim().slice(0, 7)}, not the ${expectedHead.slice(0, 7)} this run left`
-    : staged.length ? `${staged.length} path(s) already staged by somebody else`
-    : null
-  if (moved) {
-    log(`push#${cycle}-${what}: refusing to publish — ${moved}`)
-    return { pass: false, committed: false, detail: `checkout moved: ${moved}`, sha: '' }
-  }
-
-  // Build output the caller declared `generated` is admitted on its word that the hooks validate it; only a plain unstaged modification qualifies.
-  const ownedSet = new Set(owned.map(canon))
-  const regenerated = generatedRe ? [...modified(now.status)].filter(f => f && !ownedSet.has(f) && !ideDrift(f) && generatedRe.test(f)) : []
-  const regeneratedProtected = regenerated.filter(f => protectedRe.test(f))
-  if (regeneratedProtected.length) {
-    log(`push#${cycle}-${what}: refusing to publish — the build regenerated a protected path: ${regeneratedProtected.join(', ')}`)
-    return { pass: false, committed: false, detail: `the build regenerated a protected path: ${regeneratedProtected.join(', ')}`, sha: '' }
-  }
-  const checked = [...owned, ...regenerated]
-  // A required hook may regenerate files outside the scope: run the hooks first and admit only what appeared after they reported changes, the checked files unchanged; the committer never picks a path.
-  const quoted = checked.map(shq).join(' ')
-  const hooks = await relayRun(
+// hooks.py's options for hooksEnv, which commits.py's commit takes too.
+const HOOKS_ENV = Object.entries(hooksEnv).map(([k, v]) => ` --env=${shq(`${k}=${v}`)}`).join('')
+// The repository's hooks over `paths`, as one job: its finished line, else { why } no commit may rest on it.
+const runHooks = async (label, paths) => {
+  const cmd = `${HOOKS_SCRIPT}${HOOKS_ENV}`
+  const over = ` -- ${paths.map(shq).join(' ')}`
+  const job = `${pinned.receipts.trim()}/${label.replace('#', '-')}-${fnv1a(`${expectedHead} ${cmd}${over}`)}`
+  const r = await waitJob(
     `${IN_CHECKOUT}Editing nothing by hand, from the checkout's top level ` +
-    // A repository's hooks may run its whole test suite: hooks.py stops them before this limit (#140).
-    runExactly(`${HOOKS_SCRIPT} ${quoted}`, ` Run it in the foreground with a ${SHELL_TOOL} timeout of 600000 ms, the tool's maximum.`),
-    { label: `hooks#${cycle}-${what}`, phase: 'Push', model: 'haiku', effort: 'low', schema: HOOKS },
+    runExactly(`${cmd}${JOB_FLAGS(job)}${over}`, `${JOB_RULES}the hooks left running for the next call when unfinished.`),
+    { label, phase: 'Push', model: 'haiku', effort: 'low', schema: HOOKS },
   )
-  if (!hooks) return { pass: false, committed: false, detail: 'hook agent died', sha: '' }
-  if (hooks.error) {
-    log(`push#${cycle}-${what}: refusing to publish — no hook evidence: ${hooks.error}`)
-    return { pass: false, committed: false, detail: `no hook evidence: ${hooks.error}`, sha: '' }
-  }
+  if (!r) return { why: 'hook agent died' }
+  const lacking = r.error || r.state !== 'done' ? [] : HOOKS_DONE.filter(k => !(k in r))
+  const why = r.error ? r.error
+    : r.state === 'running' ? `still running after ${JOB_POLLS} waits`
+    : r.state !== 'done' ? `the hook runs were ${r.state}`
+    : lacking.length ? `the line has no ${lacking.join(', ')}`
+    : r.revision !== expectedHead ? `it is for ${r.revision.slice(0, 7)}, not ${expectedHead.slice(0, 7)}`
+    : null
+  return why ? { why: `no hook evidence: ${why}` } : r
+}
+// What a finished hook run over the owned and the regenerated paths shows: why nothing may be published on it, else null,
+// the paths the hooks regenerated beside them, the failures excused, and the content on each side.
+const judgeHooks = (hooks, owned, regenerated) => {
+  const checked = [...owned, ...regenerated]
   const checkedSet = new Set(checked.map(canon))
   const beforePaths = withoutIdeDrift(hooks.before).map(pathOf)
   const outside = beforePaths.filter(f => !checkedSet.has(f))
@@ -2105,7 +2196,7 @@ const commitAndPush = async (cycle, what, owned = [], brief, beforePush = () => 
   const generated = withoutIdeDrift(hooks.after).filter(l => !beforePaths.includes(pathOf(l)))
   const created = generated.filter(l => (statusOf(l) || { x: '?' }).x !== ' ')
   const hookPaths = generated.map(pathOf)
-  const generatedProtected = hookPaths.filter(f => protectedRe.test(f))
+  const generatedProtected = hookPaths.filter(f => isProtected(f))
   // Two empty snapshot lists are equal and prove nothing: every checked path needs both sides.
   const snapBefore = snapshotOf(hooks.snapshotBefore)
   const snapAfter = snapshotOf(hooks.snapshotAfter)
@@ -2127,7 +2218,7 @@ const commitAndPush = async (cycle, what, owned = [], brief, beforePush = () => 
   const failure = (f) => `${f.hook}: ${f.error}${notRerun.has(f.hook) ? ` (not rerun on HEAD: ${notRerun.get(f.hook)})` : ''}`
   // a refusal keeps how each hook's output ended, as hooks.py bounded it: its first line alone may not tell a failure from a flake (#558)
   const ending = (f) => f.tail?.length ? ` [output ends: ${f.tail.join(' | ')}]` : ''
-  const hookWhy = outside.length ? `tree changed outside the fix scope before the hooks ran: ${outside.join(', ')}`
+  const why = outside.length ? `tree changed outside the fix scope before the hooks ran: ${outside.join(', ')}`
     : unsteady.length ? `regenerated path(s) no longer a plain modification when the hooks ran: ${unsteady.join(', ')}`
     : (hooks.passed && failedIds.length) || (!hooks.ran && failedIds.length) || hooks.baselineFailed.some(h => !failedIds.includes(h))
       ? 'hook evidence is inconsistent: a hook failed on HEAD without failing on the fix, or failed while the hooks passed or did not run'
@@ -2145,11 +2236,48 @@ const commitAndPush = async (cycle, what, owned = [], brief, beforePush = () => 
     // the HEAD reruns judged only the checked paths, and the commit would skip the excused hooks on these too
     : hookPaths.length && skipIds.length ? `hook output outside the fix scope, never judged by the excused hook(s) ${skipIds.join(', ')}: ${hookPaths.join(', ')}`
     : null
-  if (hookWhy) {
-    log(`push#${cycle}-${what}: refusing to publish — ${hookWhy}`)
-    return { pass: false, committed: false, detail: hookWhy, sha: '' }
+  return { why, hookPaths, excused: excused.map(failure), snapBefore, snapAfter }
+}
+
+// beforePush runs at once before the push, the first step that can restart CI; held() is the CI judge's hold of the people's comments.
+const commitAndPush = async (cycle, what, owned = [], brief, beforePush = () => {}, held = () => null) => {
+  const refuse = (why) => {
+    log(`push#${cycle}-${what}: refusing to publish — ${why}`)
+    return { pass: false, committed: false, detail: why, sha: '' }
   }
-  if (excused.length) log(`push#${cycle}-${what}: hook(s) failing on HEAD too, not counted against the fix: ${excused.map(failure).join('; ')}`)
+  // Commit by explicit path: a stray edit on an unowned path must not ride along (one on an owned path is indistinguishable from ours). A protected path here means the scope filter broke.
+  const sneaked = owned.filter(f => isProtected(f))
+  if (sneaked.length) return refuse(`protected path in scope: ${sneaked.join(', ')}`)
+  // Identity is an exact SHA, never a count.
+  const now = await relayOnce(
+    `${IN_CHECKOUT}Editing and committing nothing, ${runExactly(`${PREFLIGHT_SCRIPT} --recheck`)}`,
+    { label: `recheck#${cycle}-${what}`, phase: 'Push', model: 'haiku', effort: 'low', schema: RECHECK },
+  )
+  if (!now) return { pass: false, committed: false, detail: 'recheck agent died', sha: '' }
+  if (now.error) return { pass: false, committed: false, detail: `recheck could not read the checkout: ${now.error}`, sha: '' }
+  const staged = now.staged.filter(p => !ideDrift(p))
+  const moved = now.branch.trim() !== pinned.branch.trim() ? `branch is ${now.branch}, not ${pinned.branch}`
+    : now.pushUrls.join('\n') !== pinned.pushUrls.join('\n') ? `${pinned.remote} now pushes to ${now.pushUrls.join(', ') || '(nowhere)'}`
+    : now.head.trim() !== expectedHead ? `HEAD is ${now.head.trim().slice(0, 7)}, not the ${expectedHead.slice(0, 7)} this run left`
+    : staged.length ? `${staged.length} path(s) already staged by somebody else`
+    : null
+  if (moved) {
+    log(`push#${cycle}-${what}: refusing to publish — ${moved}`)
+    return { pass: false, committed: false, detail: `checkout moved: ${moved}`, sha: '' }
+  }
+
+  // Build output the caller declared `generated` is admitted on its word that the hooks validate it; only a plain unstaged modification qualifies.
+  const ownedSet = new Set(owned.map(canon))
+  const regenerated = generatedRe ? [...modified(now.status)].filter(f => f && !ownedSet.has(f) && !ideDrift(f) && generatedRe.test(f)) : []
+  const regeneratedProtected = regenerated.filter(f => isProtected(f))
+  if (regeneratedProtected.length) return refuse(`the build regenerated a protected path: ${regeneratedProtected.join(', ')}`)
+  const checked = [...owned, ...regenerated]
+  // A required hook may regenerate files outside the scope: run the hooks first and admit only what appeared after they reported changes, the checked files unchanged; the committer never picks a path.
+  let hooks = await runHooks(`hooks#${cycle}-${what}`, checked)
+  if (hooks.why) return refuse(hooks.why)
+  let judged = judgeHooks(hooks, owned, regenerated)
+  if (judged.why) return refuse(judged.why)
+  const { hookPaths } = judged
   if (regenerated.length) log(`push#${cycle}-${what}: build output admitted into the commit: ${regenerated.join(', ')}`)
   if (hookPaths.length) log(`push#${cycle}-${what}: hook output admitted into the commit: ${hookPaths.join(', ')}`)
   const generatedPaths = [...new Set([...regenerated, ...hookPaths])]
@@ -2157,11 +2285,23 @@ const commitAndPush = async (cycle, what, owned = [], brief, beforePush = () => 
   const scopeSet = new Set(scope)
   if (generatedPaths.length) {
     const why = await checkCompat(`compat#${cycle}-${what}-generated`, scope, brief)
-    if (why) {
-      log(`push#${cycle}-${what}: refusing to publish — ${why}`)
-      return { pass: false, committed: false, detail: why, sha: '' }
-    }
+    if (why) return refuse(why)
   }
+  // Evidence covers exactly the paths its runs were given: a commit widened by hook output takes that of a second job
+  // over all of it, which may change nothing more (#659).
+  if (hookPaths.length) {
+    const left = judged.snapAfter
+    hooks = await runHooks(`hooks#${cycle}-${what}.wide`, scope)
+    if (hooks.why) return refuse(hooks.why)
+    judged = judgeHooks(hooks, owned, generatedPaths)
+    const moved = scope.filter(f => JSON.stringify(left.get(f)) !== JSON.stringify(judged.snapBefore.get(f)))
+    const why = judged.why ?? (judged.hookPaths.length ? `the hooks regenerated further path(s) over their own output: ${judged.hookPaths.join(', ')}`
+      : moved.length ? `content changed between the two hook runs: ${moved.join(', ')}` : null)
+    if (why) return refuse(why)
+  }
+  // The first run excuses none beside hook output, so the last one judged holds every excuse.
+  if (judged.excused.length) log(`push#${cycle}-${what}: hook(s) failing on HEAD too, not counted against the fix: ${judged.excused.join('; ')}`)
+  const { snapAfter } = judged
 
   // Commit and push are separate turns so the commit is audited before it leaves.
   const commitLabel = `commit#${cycle}-${what}`
@@ -2172,9 +2312,9 @@ const commitAndPush = async (cycle, what, owned = [], brief, beforePush = () => 
     'no trailer or line crediting an agent, model, tool or session — no Co-Authored-By, Claude-Session, Generated-with or the like: the repository\'s human is the sole author. ' +
     `The fixes: ${JSON.stringify(brief.claims)}; read \`git --literal-pathspecs diff -- ${scope.map(shq).join(' ')}\` for what changed. ` +
     // A file, not a here-document: no delimiter can collide with the message.
-    // An installed pre-commit hook runs again on the commit: the hooks excused above stay excused there, the others run.
-    'Only once that write has returned, ' + runExactly(`${COMMITS_SCRIPT} commit ${skipIds.length ? `--skip-hooks ${shq(skipIds.join(','))} ` : ''}--receipt ${receiptFile} --request ${shq(commitLabel)} ${scope.map(shq).join(' ')} < '${INPUT}'`,
-      ` Run it in the foreground with a ${SHELL_TOOL} timeout of 600000 ms, the tool's maximum: an installed pre-commit hook runs again on the commit. ` +
+    // An installed pre-commit hook skips what the evidence shows passed or excused on this very content, and runs the rest.
+    'Only once that write has returned, ' + runExactly(`${COMMITS_SCRIPT} commit --evidence ${shq(hooks.evidence)}${HOOKS_ENV} --receipt ${receiptFile} --request ${shq(commitLabel)} ${scope.map(shq).join(' ')} < '${INPUT}'`,
+      `${FOREGROUND}: an installed hook the evidence does not cover runs again on the commit. ` +
       'Do not push. Change nothing else, and never add a file a hook touched and retry.'),
     // A file tool may not write under .git, where the emit directory is.
     { label: commitLabel, phase: 'Push', model: 'haiku', effort: 'low', schema: COMMIT, fileTool: true, inputDir: pinned.receipts.trim() },
@@ -2318,7 +2458,8 @@ const requiredName = (r) => r.app === -1 ? r.context : `${r.context} (app ${r.ap
 const before = (k) => history.length > 1 ? history[history.length - 2][k] : null
 // A run orphaned in queued with no job keeps CI pending for good (#536): where ci-stuck would stop, ci_recover.py cancels
 // and re-runs a suspected orphan, each step once per run attempt under its own durable record; asked once per head in a
-// launch. Its line, or null under a GitHub rate limit; a recovery is never a CI result.
+// launch, but for one a GitHub rate limit cut short, which a relaunch asks for again (#689). Its line, or null under a
+// limit already met; a recovery is never a CI result.
 const ciRecoveries = new Map()
 const recoverCi = async (cycle, entry) => {
   if (githubLimit) return null
@@ -2326,12 +2467,12 @@ const recoverCi = async (cycle, entry) => {
   const r = await relayOnce(
     `${IN_CHECKOUT}Recover PR #${args.pr}'s Actions runs orphaned in queued: ` +
     runExactly(`${CIRECOVER_SCRIPT} --pr ${args.pr} --repo ${shq(repo)} --head ${expectedHead} --wait-minutes ${ciWait}`,
-      ` Run it in the foreground with a ${SHELL_TOOL} timeout of 600000 ms, the tool's maximum: it keeps within it. Change nothing on GitHub yourself.`),
+      `${FOREGROUND}: it keeps within it. Change nothing on GitHub yourself.`),
     { label, phase: 'Triage', model: 'haiku', effort: 'low', schema: CI_RECOVER })
   const got = !r ? { outcome: 'unknown', detail: 'no answer: the recovery may have acted; its records under the git common dir say', runs: [] }
     : r.error ? { outcome: 'unknown', detail: r.error, runs: [] } : r
   entry.ciRecovery = { outcome: got.outcome, detail: got.detail, runs: got.runs }
-  ciRecoveries.set(expectedHead, entry.ciRecovery)
+  if (!r || !r.rateLimit) ciRecoveries.set(expectedHead, entry.ciRecovery)
   log(`cycle ${cycle}: ${label}: ${got.outcome} (${got.detail})`)
   return entry.ciRecovery
 }
@@ -2533,13 +2674,18 @@ const triggerCodeRabbit = async (cycle, r, bots, ended, held) => {
   const cr = bots.bots.find(b => b.bot === 'coderabbit')
   if (!coderabbitRequired || !cr) return
   const manual = manualSkip(cr)
+  if (holdsTurn(reviewClock) && (cr.state === 'reviewed' || (cr.state === 'settled' && !limited(cr) && !manual && !reviewFailed(cr) && !nothingToReview(cr)))) {
+    return giveUpTurn(cycle, reviewClock)
+  }
   // Once per head, whatever the outcome: a failed tick is not retried into a storm. Without the switch, only an earlier ask is waited on.
   if (coderabbitTrigger && coderabbitAskable(cr, reviewClock) === 'tick') {
-    if (askAhead(cr, r)) return
+    if (triesSpent('tick') || askAhead(cr, r)) return
     if (await ended('crtrigger') || held()) return
-    const { t, outcome } = await relayTrigger(cycle, 'crtrigger', CRTRIGGER_SCRIPT, `Tick CodeRabbit's Trigger review box on PR #${args.pr}`, '',
+    const { t, outcome, unasked } = await relayTrigger(cycle, 'crtrigger', CRTRIGGER_SCRIPT, `Tick CodeRabbit's Trigger review box on PR #${args.pr}`, '',
       ['ticked', 'already', 'notDue', 'notSkipped', 'failed'])
+    if (unasked) return leftOpen(cr, 'tick')
     if (deferred(cr, t, outcome)) return
+    // A tick with no box to tick, or one GitHub refused, is spent: the request below asks instead (#722).
     // notSkipped waits too: a review that started since the harvest, or a newer head, is for the next harvest to read.
     reviewClock.triggeredAt = ['failed', 'notDue'].includes(outcome) ? null : Number.isFinite(Date.parse(t.at)) ? t.at : r.observedAt
   }
@@ -2555,12 +2701,15 @@ const triggerCodeRabbit = async (cycle, r, bots, ended, held) => {
   waitAfter(cr, asks.reduce((a, b) => Date.parse(a) >= Date.parse(b) ? a : b), r.observedAt)
 }
 // One trigger script's run through a relay: its line, and the outcome, `failed` for a line it cannot read.
-const relayTrigger = async (cycle, kind, script, task, flag, outcomes) => {
+// unasked: the line proves the bot was asked nothing by it, the script having stopped before its write or never run; no
+// line proves that only of a call that writes nothing.
+const relayTrigger = async (cycle, kind, script, task, flag, outcomes, head = expectedHead) => {
   const label = `${kind}#${cycle}`
   // No fresh attempt for a CodeRabbit request: one cut off mid-POST drops the record's lock while its comment may still
   // land, unseen by the next one's re-read. A box ticked twice is one tick; Greptile's trigger claims its head first.
-  const t = await (kind === 'crrequest' || kind === 'crqueue' ? relayRun : relayOnce)(
-    `${IN_CHECKOUT}${task}: ${runExactly(`${script} --pr ${args.pr} --repo ${shq(repo)} --head ${expectedHead}${flag}`, ' Change nothing on GitHub yourself.')}`,
+  const t = await (kind.startsWith('cr') && kind !== 'crtrigger' ? relayRun : relayOnce)(
+    `${IN_CHECKOUT}${task}: ${runExactly(`${script} --pr ${args.pr} --repo ${shq(repo)} --head ${head}${flag}`,
+      `${FOREGROUND}: it keeps within it. Change nothing on GitHub yourself.`)}`,
     { label, phase: 'Push', model: 'haiku', effort: 'low', schema: TRIGGER })
   const known = !!t && !t.error && outcomes.includes(t.outcome)
   const outcome = known ? t.outcome : 'failed'
@@ -2572,10 +2721,31 @@ const relayTrigger = async (cycle, kind, script, task, flag, outcomes) => {
   }
   const detail = known ? t.detail : !t ? 'no answer' : t.error || `unknown outcome ${JSON.stringify(t.outcome)}`
   log(`cycle ${cycle}: ${label}: ${outcome}${detail ? ` (${detail})` : ''}`)
-  return { t: known ? t : null, outcome }
+  const unasked = known ? outcome === 'failed' && t.phase === 'read' : flag.includes(' --register') || (!!t && !!t.error && (!t.transport || !!t.unclaimable))
+  return { t: known ? t : null, outcome, unasked }
+}
+// An ask that never reached CodeRabbit stays the head's to make (#723): once more in this launch, then a relaunch's; a
+// limited head's once more in each window.
+const ASK_TRIES = 2
+const askTries = new Map()
+const askKey = (ask) => `${expectedHead} ${ask}`
+const triesSpent = (ask) => (askTries.get(askKey(ask)) ?? 0) >= ASK_TRIES
+const triedInVain = (ask) => askTries.set(askKey(ask), (askTries.get(askKey(ask)) ?? 0) + 1)
+const leftOpen = (cr, ask) => {
+  triedInVain(ask)
+  if (!triesSpent(ask) && budgetLeft()) retryLater(cr, 60000)
+}
+// The place a head took in the host's order, by its registration or a deferred ask, is given up once nothing is left to
+// ask on it (#721): the script drops the entry of a head it finds reviewed, settled, moved or closed. Asked once.
+const holdsTurn = (clock) => !!clock && (clock.registered === true || clock.askAt !== undefined)
+const giveUpTurn = async (cycle, clock) => {
+  for (const k of ['registered', 'turnAt', 'askAt', 'askRefused']) delete clock[k]
+  if (!coderabbitTrigger || githubLimit) return
+  await relayTrigger(cycle, 'crleave', CRTRIGGER_SCRIPT, `Give up PR #${args.pr}'s place among this host's launches waiting for CodeRabbit`,
+    ' --request --register', ['notDue', 'notLimited', 'failed'], clock.sha)
 }
 // A trigger script's comment, a receipt in its cycle's botAsks (#272); `already` found one standing, maybe a lost line's.
-const ASK_OF = { crtrigger: ['coderabbit', 'tick'], crrequest: ['coderabbit', 'request'], crqueue: ['coderabbit', 'request'], greptile: ['greptile', 'request'] }
+const ASK_OF = { crtrigger: ['coderabbit', 'tick'], crrequest: ['coderabbit', 'request'], greptile: ['greptile', 'request'] }
 // The last reading of a required CodeRabbit on the head: this launch's, else the one carried from an earlier launch, so a
 // launch that stops before its own harvest still names the ask.
 const coderabbitRead = () => {
@@ -2602,10 +2772,12 @@ const coderabbitAskOf = (cr) => {
   const next = limited(cr) ? requestTurn(cr, clock) : deferredAsk ? Date.parse(clock.askAt) : NaN
   // The wait this launch's last reading of the head found over, a turn already behind it included, else by the turn alone.
   const read = history.slice(launchFrom).reverse().find(e => e.bots && e.head === expectedHead)
-  const pastWait = !!(read && read.bots.bots.some(b => b.bot === 'coderabbit' && b.waitSpent)) || next > waitEnds(clock)
+  const ends = waitEnds(clock)
+  const pastWait = !!(read && read.bots.bots.some(b => b.bot === 'coderabbit' && b.waitSpent)) || next > ends
+  const wait = { ...(pastWait ? { pastWait: true } : {}), ...(Number.isFinite(ends) ? { waitEnds: isoSeconds(ends) } : {}) }
   return { relaunchAsks, asked, ...(nothingToReview(cr) ? { nothingToReview: true } : {}),
-    ...(limited(cr) ? { nextAt: Number.isFinite(next) ? isoSeconds(next) : null, ...(pastWait ? { pastWait: true } : {}) }
-      : deferredAsk ? { deferred: true, nextAt: clock.askAt, ...(pastWait ? { pastWait: true } : {}) }
+    ...(limited(cr) ? { nextAt: Number.isFinite(next) ? isoSeconds(next) : null, ...wait }
+      : deferredAsk ? { deferred: true, ...(clock.askRefused ? { refused: true } : {}), nextAt: clock.askAt, ...wait }
         : relaunchAsks === 'request' ? { retryAt: cr.retryAt } : {}) }
 }
 const waitAfter = (cr, askedAt, observedAt) => {
@@ -2626,8 +2798,9 @@ const spent = (cr, turn) => {
 // A nap to the head's next turn, unless that is past its wait.
 const waitUntil = (cr, turn, from) => { if (!spent(cr, turn)) retryLater(cr, turn - from) }
 // A tick or once-per-head request the script deferred, notDue with `again`, is not the head's one ask: another PR waits
-// out a rate limit, so this one takes its turn among the host's launches (#664). No relay is made before askAt, and the
-// wait is a rate limit's: uncharged (turnWait) and bounded, from waitSince.
+// out a rate limit, so this one takes its turn among the host's launches (#664). Nor is a request GitHub refused, made
+// again at the script's `again` (#710). No relay is made before askAt, and the wait is a rate limit's: uncharged
+// (turnWait) and bounded, from waitSince.
 const turnNap = (cr, turn, from) => {
   waitUntil(cr, turn, from)
   cr.turnWait = true
@@ -2640,13 +2813,17 @@ const askAhead = (cr, r) => {
   turnNap(cr, Math.max(turn, observed), observed)
   return true
 }
+const refusedAsk = (t) => !!t && t.outcome === 'failed' && t.phase === 'refused'
 const deferred = (cr, t, outcome) => {
-  const again = outcome === 'notDue' && t && Number.isFinite(Date.parse(t.again)) && Number.isFinite(Date.parse(t.at)) ? t.again : null
+  const refused = refusedAsk(t)
+  const again = (outcome === 'notDue' || refused) && t && Number.isFinite(Date.parse(t.again)) && Number.isFinite(Date.parse(t.at)) ? t.again : null
+  delete reviewClock.askRefused
   if (!again) {
-    if (t && t.phase !== 'read') delete reviewClock.askAt // a request that failed before its POST asked nothing
+    if (t) delete reviewClock.askAt
     return false
   }
   reviewClock.askAt = again
+  if (refused) reviewClock.askRefused = true
   if (reviewClock.limitSeen === undefined) reviewClock.waitSince ??= t.at
   turnNap(cr, Date.parse(again), Date.parse(t.at))
   return true
@@ -2659,7 +2836,7 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
     return
   }
   if (!coderabbitTrigger || coderabbitAskable(cr, reviewClock) !== 'request') return
-  if (!quota && askAhead(cr, r)) return
+  if (!quota && (triesSpent('request') || askAhead(cr, r))) return
   const deadline = quota ? requestDeadline(cr, reviewClock) : null
   const turn = quota ? requestTurn(cr, reviewClock) : null
   const observed = Date.parse(r.observedAt)
@@ -2681,23 +2858,34 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   if (await ended(kind) || held()) return
   const why = limited(cr) ? 'after its rate limit' : reviewFailed(cr) ? 'again, its review of the head failed'
     : nothingToReview(cr) ? 'in full, as it skipped the head with no files to review' : 'that it skipped for a manual review'
-  const { t, outcome } = await relayTrigger(cycle, kind, CRTRIGGER_SCRIPT, `Ask CodeRabbit to review PR #${args.pr} ${why}`,
-    ` --request${quota ? ` --not-before ${shq(isoSeconds(deadline))}` : ''}`, ['requested', 'already', 'notDue', 'notLimited', 'failed'])
-  // A wait that could not be registered is waited out by this head's own clock, its place in the order lost.
-  if (joining && outcome === 'failed' && t && t.phase === 'read') {
+  const { t, outcome, unasked } = await relayTrigger(cycle, kind, CRTRIGGER_SCRIPT,
+    joining ? `Register PR #${args.pr}'s wait for CodeRabbit's rate limit, asking nothing` : `Ask CodeRabbit to review PR #${args.pr} ${why}`,
+    ` --request${quota ? ` --not-before ${shq(isoSeconds(deadline))}` : ''}${joining ? ' --register' : ''}`,
+    ['notDue', 'notLimited', 'failed', ...(joining ? [] : ['requested', 'already'])])
+  // A wait that could not be registered, or whose answer was lost and may have been, is waited out by this head's own
+  // clock; an earlier request stays the one on record, and a registration is never one (#709).
+  if (joining && outcome === 'failed') {
+    if (!t) reviewClock.registered = true
     reviewClock.turnAt = isoSeconds(deadline)
     return waitTurn(deadline, observed)
   }
-  // A failure before the POST gets one retry (#276); a possibly posted attempt waits for the next window.
-  if (outcome === 'failed' && t && t.phase === 'read' && !reviewClock.requestUnposted) {
-    reviewClock.requestUnposted = true
-    if (quota || budgetLeft()) retryLater(cr, 60000)
-    return
+  // A request that asked nothing is no attempt (#723); a limited head's is made again a window on, once its retry is spent.
+  if (unasked) {
+    if (!quota) return leftOpen(cr, 'request')
+    triedInVain('limited')
+    if (!triesSpent('limited')) return retryLater(cr, 60000)
+    askTries.delete(askKey('limited'))
+    reviewClock.turnAt = isoSeconds(observed + HOUR_MS + RESET_MARGIN_MS)
+    return waitTurn(Date.parse(reviewClock.turnAt), observed)
   }
   const atOk = !!t && Number.isFinite(Date.parse(t.at))
   const reset = t && Number.isFinite(Date.parse(t.retryAt)) ? t.retryAt : null
   // With a reset the script read a limit the harvest did not: that wait is the limit's, below.
   if (!quota && !reset && deferred(cr, t, outcome)) return
+  if (quota && refusedAsk(t)) {
+    reviewClock.turnAt = Number.isFinite(Date.parse(t.again)) ? t.again : isoSeconds(observed + HOUR_MS + RESET_MARGIN_MS)
+    return waitTurn(Date.parse(reviewClock.turnAt), atOk ? Date.parse(t.at) : observed)
+  }
   // The script's turn for this head: kept apart from CodeRabbit's reset, and no attempt when it is still ahead.
   const again = t && Number.isFinite(Date.parse(t.again)) ? t.again : null
   if (again) reviewClock.turnAt = again
@@ -2716,7 +2904,7 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
     return
   }
   // A registration answered notDue with no time to ask is no attempt: the earlier request stays the one on record.
-  if (joining && asked && outcome === 'notDue') return waitTurn(turn, observed)
+  if (joining && outcome === 'notDue') return waitTurn(turn, observed)
   const asking = ['requested', 'already', 'notLimited'].includes(outcome) && atOk
   reviewClock.requests = requestCount(reviewClock) + 1
   const tried = atOk ? t.at : r.observedAt
@@ -2724,9 +2912,8 @@ const requestCodeRabbit = async (cycle, r, cr, ended, held) => {
   // reads CodeRabbit again and asks a no-files skip for a full review: its receipt names the command.
   reviewClock.request = !asking && cap > observed ? { ...asked, tried }
     : { at: asking ? t.at : null, retryAt: reset ?? cr.retryAt, tried, ...(asking && t.full === true ? { full: true } : {}) }
-  delete reviewClock.requestUnposted
-  // An ask that stands, or may have been posted, supersedes an earlier deferral; one never posted, or lost, does not.
-  if (t && t.phase !== 'read') delete reviewClock.askAt
+  // An ask that stands, or may have been posted, supersedes an earlier deferral; a lost one does not.
+  if (t) delete reviewClock.askAt
   if (asking) waitAfter(cr, t.at, r.observedAt)
   if (!quota) return
   if (asking) return retryLater(cr, REVIEW_CAP_MIN * 60000)
@@ -2835,7 +3022,7 @@ const ciLaneRun = async (cycle, lanes, entry) => {
     const prompt = (command) =>
       `${IN_CHECKOUT}Editing and committing nothing, ` +
       runExactly(`${COLLECT_SCRIPT} ${command} --repo ${shq(repo)} --pr ${args.pr} --head ${head}${payload ? ` < '${INPUT}'` : ''}`,
-        ` Run it in the foreground with a ${SHELL_TOOL} timeout of 600000 ms, the tool's maximum.`, payload ? staged(payload) : '')
+        `${FOREGROUND}.`, payload ? staged(payload) : '')
     const opts = { label, phase: 'Triage', model: 'haiku', effort: 'low', schema, contract: COLLECT_CONTRACT }
     // A skew stops the cycle (runLanes); to every reader here its line is an error.
     const skewed = (got) => {
@@ -2995,8 +3182,14 @@ const ciLaneRun = async (cycle, lanes, entry) => {
   if (tails.length) log(`cycle ${cycle}: CI verdicts judged on an incomplete log collected and judged again for ${tails.map(c => c.name).join(', ')}`)
   // A stored check is judged again only for its unclassified failures, when its stored list is complete and distinct.
   const storedOf = (c) => ciVerdicts.get(c.link).failures
-  const unplaced = (c) => storedOf(c).filter(f => f.verdict === 'unclassified')
   const reused = failing.filter(reusable)
+  for (const x of skips.filter(x => !x.proof && !x.void)) {
+    const covered = reused.filter(c => broughtVerdicts.get(c.link) === ciVerdicts.get(c.link).digest)
+      .flatMap(c => keyed(c, storedOf(c))).filter(rf => rf.key === x.key)
+    if (covered.length) bindSkip(cycle, x, covered)
+  }
+  // A skipped one is judged no further: notes and base job place nothing only its rig's owner can.
+  const unplaced = (c) => storedOf(c).filter(f => f.verdict === 'unclassified' && !skipOf(keyOf(c, f)))
   const placed = reused.filter(c => unplaced(c).length === 0)
   const partial = reused.filter(c => !placed.includes(c) && storedOf(c).every(f => f.complete) &&
     new Set(storedOf(c).map(failureKey)).size === storedOf(c).length)
@@ -3080,7 +3273,7 @@ const ciLaneRun = async (cycle, lanes, entry) => {
       link: c.link, check: c.name, workflow: c.workflow, bucket: c.bucket,
       ...(partial.includes(c) ? {
         judgeOnly: unplaced(c).map(({ job, cell, signature }) => ({ job, cell, signature })),
-        retained: storedOf(c).filter(f => f.verdict !== 'unclassified').map(({ job, cell, signature, verdict }) => ({ job, cell, signature, verdict })),
+        retained: storedOf(c).filter(f => !unplaced(c).includes(f)).map(({ job, cell, signature, verdict }) => ({ job, cell, signature, verdict })),
       } : {}),
     }))) + '.' +
     (known.length ? `\nAlready re-run on this head: ${JSON.stringify(known)}.` : '') +
@@ -3220,8 +3413,8 @@ const limitOf = (line) => ({ rateLimit: { ...line.rateLimit, error: line.error }
 // harvest.py's command for this PR, its options after it.
 const harvestCommand = (options) =>
   `${HARVEST_SCRIPT} --pr ${args.pr} --repo ${shq(repo)} --reviewers ${reviewers.join(',')}${waitedOn.length ? ` --auto-run ${waitedOn.join(',')}` : ''}${options}`
-// #359: after a cycle that only waited out CodeRabbit's rate limit, a probe of harvest.py stands in for the harvest and
-// the validator while CodeRabbit stays limited and the review evidence (harvest.py's fingerprint) is unchanged on the
+// #359: after a cycle that only waited out CodeRabbit's rate limit, its own or another PR's, a probe of harvest.py stands
+// in for the harvest and the validator while CodeRabbit stays limited, or as it was read, and the review evidence (harvest.py's fingerprint) is unchanged on the
 // same head: the validator would read the same comments. Its last report, as it returned it, goes on with the probe's bots and time.
 let lastRead = null
 let quotaRead = null
@@ -3234,13 +3427,18 @@ const probeReviews = async (cycle) => {
   if (p && p.rateLimit) return limitOf(p)
   const last = JSON.parse(quotaRead.json)
   const cr = p && !p.error && p.bots.find(b => b.bot === 'coderabbit')
+  // A head that is not limited but waits for its turn to ask stands on CodeRabbit's unchanged reading (#720).
+  const was = last.bots.find(b => b.bot === 'coderabbit')
+  const unchanged = !!cr && ['state', 'kind', 'reason'].every(k => cr[k] === was[k])
   const why = !p ? 'the probe died' : p.error ? p.error : p.headSha !== expectedHead ? 'the head moved'
-    : p.fingerprint !== last.fingerprint ? 'the review evidence changed' : !cr || !limited(cr) ? 'CodeRabbit is no longer rate-limited' : null
+    : p.fingerprint !== last.fingerprint ? 'the review evidence changed' : cr && (limited(cr) || unchanged) ? null
+      : limited(was) ? 'CodeRabbit is no longer rate-limited' : `CodeRabbit now reads ${cr ? `${cr.state} (${cr.reason})` : 'nothing'}`
   if (why) {
     log(`cycle ${cycle}: probe — ${why}; validating in full`)
     return null
   }
-  log(`cycle ${cycle}: probe — CodeRabbit still rate-limited and nothing new on the head; the validator's last report stands`)
+  log(`cycle ${cycle}: probe — CodeRabbit ${limited(cr) ? 'still rate-limited' : `unchanged (${cr.reason}), its ask waiting for its turn,`} and nothing new on the head; ` +
+    "the validator's last report stands")
   return { ...last, observedAt: p.observedAt, headEventAt: p.headEventAt, headEventEvidence: p.headEventEvidence, bots: p.bots }
 }
 // One full harvest, run once more on any failure but a rate limit: { harvest } its line, else { rateLimit } or
@@ -3331,6 +3529,14 @@ const pushFailed = (cycle, entry, key, push) => {
   log(`cycle ${cycle}: ${key === 'ciPushFailed' ? 'CI' : 'review'}-lane push failed (${push.detail}) — stopping`)
   return stop(cycle, 'push-failed')
 }
+// #662: no repair is made that this host cannot commit; null when nothing says so, or nothing would be committed.
+const bashStop = (cycle) => {
+  const hooks = pinned.bashHooks ?? []
+  if (!hooks.length || args.autoPush !== true) return null
+  const detail = `the repository's pre-commit hook(s) ${hooks.join(', ')} run bash, and this host has none on PATH (Git Bash)`
+  log(`cycle ${cycle}: ${detail} — stopping before any repair: none could be committed here`)
+  return stop(cycle, 'hooks-need-bash', { hooks, detail })
+}
 const runLanes = async (cycle, entry, lanes) => {
   let ciPromise = null
   const ended = (what) => prGate(lanes, `${cycle}-${what}`)
@@ -3407,12 +3613,15 @@ const runLanes = async (cycle, entry, lanes) => {
       lastRead = { head: expectedHead, json: JSON.stringify(r) }
     }
     if (r !== nobody) reviewedCycles.set(cycle, r.findings)
+    // The head this clock took a turn for is no longer the PR's (#721); a head that asks this cycle takes its entry over.
+    const leftHead = r !== nobody && reviewClock && reviewClock.sha !== r.headSha && holdsTurn(reviewClock) ? { ...reviewClock } : null
     entry.bots = r === nobody
       ? { waitedMin: 0, since: null, clock: null, bots: [] }
       : settleBots(r)
     // #591: a comment the CI judge's read found, before or during the asks, holds them.
     if (lanes.judgeHumans) return humansHold(cycle, entry, lanes.judgeHumans)
     if (r !== nobody) await triggerCodeRabbit(cycle, r, entry.bots, ended, () => lanes.judgeHumans)
+    if (leftHead && !holdsTurn(reviewClock) && !reviewClock.request && reviewClock.triggeredAt === undefined) await giveUpTurn(cycle, leftHead)
     const unasked = r !== nobody ? await requestGreptile(cycle, r, entry.bots, lanes, ended) : null
     if (lanes.prState) return prEnded(cycle, lanes.prState)
     if (lanes.judgeHumans) return humansHold(cycle, entry, lanes.judgeHumans)
@@ -3790,6 +3999,8 @@ const runLanes = async (cycle, entry, lanes) => {
       if (lanes.prState) return prEnded(cycle, lanes.prState)
       // A comment the CI judge's read found, before or while the scope is checked, holds the fix writer too; one landing during the fix is the push's read.
       if (lanes.judgeHumans) return humansHold(cycle, entry, lanes.judgeHumans)
+      const unable = bashStop(cycle)
+      if (unable) return unable
       const verdict = await fixAndVerify(work, `${cycle}-review`, true, () => lanes.judgeHumans)
       if (verdict.hold) return humansHold(cycle, entry, verdict.hold)
       const { ok, fixes, owned, uncommitted, brief, rejected } = verdict
@@ -3928,14 +4139,23 @@ const runLanes = async (cycle, entry, lanes) => {
     for (const a of acceptedArg) {
       if (!c.realFailures.some(rf => rf.key === a.key)) log(`cycle ${cycle}: accepted failure ${a.key} matches no failure on this head`)
     }
+    for (const x of skips.filter(x => !x.void)) {
+      const covered = c.realFailures.filter(rf => rf.key === x.key)
+      if (!covered.length) log(`cycle ${cycle}: skipped failure ${x.key} matches no failure on this head`)
+      else if (!x.proof) voidSkip(cycle, x, 'its failure was judged in this launch, not in the state: skip it again once you have looked at what that names')
+      else if (x.proof !== skipProof(covered)) voidSkip(cycle, x, 'its run or evidence is another than the one it was given for: look at it again')
+      else for (const rf of covered) rf.skipped = { rig: x.rig, reason: x.reason }
+    }
     const unfixable = c.realFailures.filter(rf => !['real', 'accepted'].includes(ciState(rf)))
-    for (const rf of unfixable) log(`cycle ${cycle}: ${GATE_LABEL[gateOf(rf)] ?? rf.verdict} CI failure (not fixing): ${rf.check} — ${rf.firstError.slice(0, 120)}`)
+    for (const rf of unfixable) log(`cycle ${cycle}: ${GATE_LABEL[gateOf(rf)] ?? (rf.skipped ? 'skipped' : rf.verdict)} CI failure (not fixing): ${rf.check} — ${rf.firstError.slice(0, 120)}`)
     const fixable = c.realFailures.filter(rf => ciState(rf) === 'real')
     if (fixable.length > 0) {
       const work = groupWork(fixable.map(rf => ({
         id: rf.id, scopeFile: rf.files[0] || rf.check, files: rf.files,
         text: `CI ${rf.check}: ${rf.firstError}`,
       })))
+      const unable = bashStop(cycle)
+      if (unable) return unable
       const verdict = await fixAndVerify(work, `${cycle}-ci`)
       const { ok, fixes, owned, brief } = verdict
       entry.ciFixes = fixes
@@ -4027,23 +4247,31 @@ const runLanes = async (cycle, entry, lanes) => {
       }
     }
     if (unfixable.length > 0 && fixable.length === 0 && c.infraRerun.length === 0 && c.status !== 'running') {
-      // An unclassified failure stops at once; rig-side ones wait for the reviews first.
+      const voided = skips.filter(x => x.void).map(x => ({ key: x.key, why: x.void }))
+      const skipsVoid = voided.length ? { skipsVoid: voided } : {}
+      // An unclassified failure stops at once; rig-side and skipped ones wait for the reviews first.
       const unclassified = unfixable.filter(rf => ciState(rf) === 'unclassified')
       if (unclassified.length > 0) {
         log(`cycle ${cycle}: CI red with ${unclassified.length} failure(s) the watcher could not place — no justified fix; investigate before relaunching`)
-        return stop(cycle, 'ci-red-unclassified', { outstanding: outstanding() })
+        return stop(cycle, 'ci-red-unclassified', { ...skipsVoid, outstanding: outstanding() })
       }
       const gated = GATES.map(g => ({ g, failing: unfixable.filter(rf => gateOf(rf) === g.key) }))
-      const rig = unfixable.filter(rf => !gateOf(rf)).length
+      const skipped = unfixable.filter(rf => ciState(rf) === 'skipped').length
+      const rig = unfixable.filter(rf => ciState(rf) === 'rigSide').length
       const beside = (n, what) => n ? ` and ${n} ${what}` : ''
       // The first failing gate in GATES stops; every gate stays in the observation with its state.
       const first = reviewsSettled ? gated.findIndex(x => x.failing.length) : -1
       if (first >= 0) {
         const { g, failing } = gated[first]
         const later = gated.slice(first + 1).map(x => beside(x.failing.length, `${x.g.label} failure(s)`)).join('')
-        log(`cycle ${cycle}: CI red from ${g.name} (${failing.map(rf => rf.firstError.slice(0, g.cut)).join('; ')})${later}${beside(rig, 'rig-side failure(s)')} — ` +
+        log(`cycle ${cycle}: CI red from ${g.name} (${failing.map(rf => rf.firstError.slice(0, g.cut)).join('; ')})${later}${beside(rig, 'rig-side failure(s)')}${beside(skipped, 'skipped failure(s)')} — ` +
           (failing.some(rf => rf.complete) ? g.complete : g.incomplete))
         return stop(cycle, g.stop, { outstanding: outstanding() })
+      }
+      if (reviewsSettled && skipped) {
+        log(`cycle ${cycle}: CI red from ${skipped} failure(s) skipped for their rig's owner${beside(rig, 'rig-side failure(s)')} — nothing to fix in the PR; no skip passes it`)
+        return stop(cycle, 'ci-red-skipped', { skipped: skips.filter(x => c.realFailures.some(rf => rf.skipped && rf.key === x.key))
+          .map(({ key, cells, rig, reason }) => ({ key, cells, rig, reason })), ...skipsVoid, outstanding: outstanding() })
       }
       if (reviewsSettled) {
         log(`cycle ${cycle}: CI red only from rig-side failures — rig attention needed (the caller's), nothing to fix in the PR`)
@@ -4067,8 +4295,10 @@ const runLanes = async (cycle, entry, lanes) => {
       if (over) return over
       if (budgetLeft() || quotaPending(pendingBots)) {
         log(`cycle ${cycle}: auto-review still pending (${who}) — re-arming after a wait`)
+        // Another reviewer still waited on sets the nap: an ask of CodeRabbit waiting for its time holds itself, no relay made (#724).
         napMs = quotaPending(pendingBots) ? pendingBots[0].retryWaitMs
-          : Math.max(backoff(cycle), ...pendingBots.map(b => b.retryWaitMs ?? 0))
+          : pendingBots.some(b => b.retryWaitMs === undefined) ? backoff(cycle)
+            : Math.max(backoff(cycle), ...pendingBots.map(b => b.retryWaitMs))
       } else {
         log(`cycle ${cycle}: auto-review still pending (${who}) — cycle budget exhausted`)
       }
@@ -4085,6 +4315,7 @@ const runLanes = async (cycle, entry, lanes) => {
 // Pin what later steps must still find, and refuse a dirty tree: a pre-existing edit would be indistinguishable from a writer's.
 const PIN = withSeal({
   type: 'object', additionalProperties: false,
+  // bashHooks: optional, as an older preflight.py gives none.
   required: ['python', 'missing', 'repo', 'branch', 'prBranch', 'prHead', 'prBase', 'prBaseBranch', 'prBaseTip', 'prRepo', 'prUrl', 'prState', 'remote', 'upstreamBranch', 'pushUrls', 'head', 'dirty', 'pr', 'badPushUrl', 'receipts'],
   properties: {
     error: { type: 'string' },
@@ -4096,6 +4327,7 @@ const PIN = withSeal({
     head: { type: 'string' },
     dirty: { type: 'array', items: { type: 'string' } },
     pr: { type: 'integer' }, badPushUrl: { type: 'string' }, receipts: { type: 'string' },
+    bashHooks: { type: 'array', items: { type: 'string' } },
   },
 })
 // The modules the enabled lanes import beyond the standard library: harvest.py dates a head for the bots waited on from workflow files.
@@ -4136,6 +4368,7 @@ if (notRepo) {
 repo = pinnedRepo
 if (pinned.prState !== 'OPEN') {
   log(`preflight: PR #${args.pr} is ${pinned.prState.toLowerCase()} — nothing to babysit`)
+  if (holdsTurn(reviewClock)) await giveUpTurn('preflight', reviewClock)
   return finish(prEnded(lastCycle, pinned.prState.toLowerCase()))
 }
 const unusable = !pinned.python.trim() ? 'preflight names no interpreter'
@@ -4246,7 +4479,7 @@ if (adopting) {
   const guarded = [], waived = [], reviewed = []
   if (audit && !audit.error) {
     for (const f of new Set(audit.unpublished.map(canon))) {
-      if (!f || !protectedRe.test(f)) continue
+      if (!f || !isProtected(f)) continue
       const by = audit.changes.filter(c => c.paths.some(p => canon(p) === f))
       if (mergeOnly.includes(f) && adoptProtected.includes(f)) waived.push(f)
       else if (by.length && by.every(c => reviewedChange(c.sha, f))) reviewed.push(...by.map(c => `${c.sha.slice(0, 7)} ${f}`))
@@ -4394,6 +4627,7 @@ for (let cycle = firstCycle; cyclesUsed < maxCycles; cycle++) {
   const uncharged = verdict ? ['github-rate-limited', 'coderabbit-rate-limited'].includes(verdict.reason) && !worked(entry) : quotaWait(entry, before)
   quotaRead = !verdict && uncharged && lastRead && lastRead.head === expectedHead ? lastRead : null
   if (!uncharged) cyclesUsed++
+  if (verdict && ['pr-merged', 'pr-closed'].includes(verdict.reason) && holdsTurn(reviewClock)) await giveUpTurn(cycle, reviewClock)
   if (verdict) return finish(verdict)
   // Only a stop of the cycle that withheld them names them: a re-armed cycle finds them again.
   cycleWithheld = null
