@@ -132,6 +132,10 @@ Everything below that says "the build contract" or "the HIL contract" means thos
    anything private and for correctness, co-review it, then commit only that file as the PR's last commit P; put the
    co-review's reference in a PR comment. The PR body carries `Audit range (planned): <base>..R`, a hint only.
    finish refuses text that looks private, shell command shapes included: reword it as prose.
+   An audit whose changes land as several PRs ends in a final record PR opened once they merge, the audit PR of these
+   steps. Branch it from the base branch's tip; its R is a last fix or, as GitHub opens no PR without a commit, an empty
+   one (`git commit --allow-empty`). The review's `landed` names the merged PRs and states every other commit of the
+   range as reviewed, a last fix in R and the earlier commits of a rebase-merged PR included, each with its review.
 2. Nothing may push to the PR after P. If the base branch moves or a commit lands on P anyway, drop P (revert it, or
    on the owner's word reset the branch to R and force-push it), bring R up to date, review the new commits into the
    ledger through the Completion review's batch sequence, correctness co-review included, re-run validation for the new
