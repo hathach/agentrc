@@ -94,6 +94,10 @@ class ChiefRun(unittest.TestCase):
         self.task = self.root / 'task.md'
         self.task.write_text('Babysit PR 1.\n')
         self.out = self.root / 'run'
+        self.settings = self.root / '.claude' / 'settings.json'
+        self.settings.parent.mkdir()
+        self.settings.write_text(json.dumps({'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [
+            {'type': 'command', 'command': '/h/attribution-guard/attribution_guard.py'}]}]}}))
         # HOME holds the transcripts run_cost.py reads: none, unless a test writes them
         # with no CLAUDE_CONFIG_DIR, the user scope is HOME/.claude
         self.env = {**{k: v for k, v in os.environ.items() if k not in ('CLAUDE_CONFIG_DIR', 'AGENTRC_DIR')},
@@ -191,15 +195,63 @@ class ChiefRun(unittest.TestCase):
         self.assertEqual(Path((self.fake / 'cwd').read_text()).resolve(), self.worktree.resolve())
         self.assertEqual(json.loads((self.fake / 'argv.json').read_text()),
                          ['-p', '--agent', 'chief', '--output-format', 'stream-json', '--verbose',
-                          '--disallowedTools', 'Bash(gh pr merge *)', 'Bash(gh api *pulls/*/merge*)',
-                          'Bash(gh pr review *--approve*)', 'Bash(gh pr review -a*)', 'Bash(gh pr review * -a*)',
-                          'Bash(gh api *reviews/*/dismissals*)', 'Bash(gh api *event=APPROVE*)',
+                          '--disallowedTools', *(f'{shell}({rule})' for shell in ('Bash', 'PowerShell') for rule in (
+                              'gh pr merge *', 'gh api *pulls/*/merge*', 'gh pr review *--approve*',
+                              'gh pr review -a*', 'gh pr review * -a*', 'gh api *reviews/*/dismissals*',
+                              'gh api *event=APPROVE*')),
                           '--permission-mode', 'bypassPermissions'])
         env = json.loads((self.fake / 'env.json').read_text())
         self.assertNotIn('CLAUDECODE', env)
         self.assertFalse([k for k in env if k.startswith('HERDR_')], env.keys())
         self.assertFalse(lead.keys() & env.keys(), 'none of the lead session\'s identity reaches chief')
         self.assertEqual(env['CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'], '0')
+
+    def test_every_denied_command_is_denied_in_every_shell_a_launched_agent_holds(self):
+        held = {tool.strip() for path in (SCRIPT.parents[3] / 'agents').glob('*.md')
+                for tool in (re.search(r'^tools: (.*)$', path.read_text(encoding='utf-8'), re.M) or ('', ''))[1].split(',')}
+        shells = held & {'Bash', 'PowerShell'}   # Monitor's commands fall under the Bash rules
+        self.assertEqual(shells, {'Bash', 'PowerShell'})
+        rules = [re.fullmatch(r'(\w+)\((.+)\)', rule).groups() for rule in self.module().CHIEF_DENY]
+        denied = {command for _, command in rules}
+        for shell in shells:
+            self.assertEqual({command for tool, command in rules if tool == shell}, denied, shell)
+
+    def warned(self):
+        return [t for t in self.texts() if 'attribution guard' in t]
+
+    def test_a_launch_whose_settings_register_no_attribution_guard_says_so_and_goes_on(self):
+        self.stream(init(), result())
+        self.settings.unlink()
+        self.assertEqual(self.run_it().returncode, 0, 'a host with no hooks still launches')
+        (line,) = self.warned()
+        self.assertIn(f'launcher: warning: attribution guard not registered in {self.settings}', line)
+        self.assertIn('install.py install --claude-md', line)
+        self.assertLess(self.texts().index(line), [i for i, t in enumerate(self.texts()) if 'started pid' in t][0])
+
+    def test_the_attribution_guard_is_looked_for_where_the_session_reads_its_settings(self):
+        other = self.root / 'other'
+        other.mkdir()
+        registered = self.settings.read_text(encoding='utf-8')
+        project = self.worktree / '.claude' / 'settings.local.json'
+        project.parent.mkdir()
+        self.stream(init(), result())
+        exec_form = {'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [
+            {'type': 'command', 'command': 'C:/py/python.exe', 'args': ['C:/h/attribution_guard.py']}]}]}}
+        for name, user, local, ok in (
+                ('neither', '{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": []}]}}', None, False),
+                ('unreadable', '{', None, False),
+                ('another event', registered.replace('PreToolUse', 'Stop'), None, False),
+                ('user', registered, None, True), ('exec form', json.dumps(exec_form), None, True),
+                ('project install', '{}', registered, True)):
+            with self.subTest(name):
+                shutil.rmtree(self.out, ignore_errors=True)
+                (other / 'settings.json').write_text(user, encoding='utf-8')
+                project.write_text(local or '{}', encoding='utf-8')
+                self.assertEqual(self.run_it(CLAUDE_CONFIG_DIR=str(other)).returncode, 0)
+                self.assertEqual(self.warned() == [], ok, self.warned())
+                if not ok:
+                    self.assertIn(str(other / 'settings.json'), self.warned()[0])
+                    self.assertIn("README's Attribution guard recipe", self.warned()[0], 'install.py writes ~/.claude only')
 
     def read_dirs(self, *dirs):
         """Which of `dirs`, resolved, chief's Read allow rules cover, by either spelling (an unmatched rule as is);
