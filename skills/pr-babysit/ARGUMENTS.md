@@ -213,10 +213,11 @@ A key not listed here throws before anything runs.
   `fix-verification-failed` stop leaves the fixes uncommitted for the caller's
   review and names the paths their writers were given in `uncommitted`.
 - `hooksEnv`: `{ NAME: value }`, environment the repository's hooks need, for
-  the hook runs, on the fix and on HEAD, and for the commit that runs the rest
-  of them; `build` keeps its own setup. A value is literal, no variable or `~`
-  expanded, so a path is absolute, and never a secret: it is stored in the
-  evidence and request files. `SKIP`, `GIT_*`, `AGENTRC_EMIT*` and
+  the hook runs, on the fix and on HEAD, for the commit that runs the rest of
+  them, and for preflight's look for the bash they need on Windows; `build`
+  keeps its own setup. A value is literal, no variable or `~` expanded, so a
+  path is absolute, and never a secret: it is stored in the evidence and
+  request files. `SKIP`, `GIT_*`, `AGENTRC_EMIT*` and
   `AGENTRC_STDIN*` are refused. Per launch.
   The hooks run detached like the build, up to 180 minutes, and the commit
   takes the sealed evidence of that run instead of running them again; other

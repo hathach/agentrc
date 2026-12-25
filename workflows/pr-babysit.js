@@ -2162,7 +2162,7 @@ const cycleSummary = (entry) => {
     : `${head}\n${mdTable(['Bot', 'Finding', 'Verdict', 'Outcome', 'Commit'], rows)}`
 }
 
-// hooks.py's options for hooksEnv, which commits.py's commit takes too.
+// hooks.py's options for hooksEnv, which commits.py's commit and preflight.py's look for a bash take too.
 const HOOKS_ENV = Object.entries(hooksEnv).map(([k, v]) => ` --env=${shq(`${k}=${v}`)}`).join('')
 // The repository's hooks over `paths`, as one job: its finished line, else { why } no commit may rest on it.
 const runHooks = async (label, paths) => {
@@ -4389,7 +4389,7 @@ if (cyclesUsed >= maxCycles) {
 const pinned = await relayOnce(
   `${IN_CHECKOUT}Editing and committing nothing, ` +
   runExactly(`${PREFLIGHT_SCRIPT} --pr ${args.pr}${NEEDED.map(p => ` --needs ${p}`).join('')}` +
-    `${MODULES.map(m => ` --module ${m}`).join('')}${repo ? ` --repo ${shq(repo)}` : ''}`),
+    `${MODULES.map(m => ` --module ${m}`).join('')}${repo ? ` --repo ${shq(repo)}` : ''}${HOOKS_ENV}`),
   { label: 'preflight', phase: 'Triage', model: 'haiku', effort: 'low', schema: PIN },
 )
 if (!pinned) return finish(stop(lastCycle, 'preflight-died'))

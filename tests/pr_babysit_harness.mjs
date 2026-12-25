@@ -8196,13 +8196,15 @@ test('a commit widened by hook output takes evidence of a second hooks job over 
   }
 })
 
-test('hooksEnv reaches the hook runs and the commit alike, never the build, and only the launch that names it (#638)', async () => {
+test('hooksEnv reaches the preflight, the hook runs and the commit alike, never the build, and only the launch that names it (#638)', async () => {
   const hooksEnv = { AGENTRC_DIR: '/pins/agent rc', NOTE: "it's" }
   const flags = ` --env='AGENTRC_DIR=/pins/agent rc' --env='NOTE=it'\\''s' `
   const { calls, result } = await run({ ...publishing, hooks: gen, args: { ...publishing.args, hooksEnv } })
   assert.equal(result.history[0].reviewPush.pass, true)
   for (const label of ['hooks#1-review', 'hooks#1-review.wide', 'commit#1-review']) assert.ok(calls.find(c => c.label === label).prompt.includes(flags), label)
-  for (const c of calls.filter(c => !/^(hooks|commit)#/.test(c.label))) assert.ok(!c.prompt.includes(' --env='), c.label)
+  // the preflight looks for the bash those hooks need
+  assert.ok(calls.find(c => c.label === 'preflight').prompt.includes(flags.trimEnd()))
+  for (const c of calls.filter(c => !/^(?:preflight$|(?:hooks|commit)#)/.test(c.label))) assert.ok(!c.prompt.includes(' --env='), c.label)
   assert.ok(!JSON.stringify(result.state).includes('/pins/'), 'the state carries none')
   assert.ok(!(await run(publishing)).calls.some(c => c.prompt.includes(' --env=')))
 })

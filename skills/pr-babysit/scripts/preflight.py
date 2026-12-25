@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pin the checkout and the PR that pr-babysit is about to babysit.
 
-  preflight.py --pr N [--repo OWNER/NAME] [--needs PATH...] [--module NAME...]
+  preflight.py --pr N [--repo OWNER/NAME] [--needs PATH...] [--module NAME...] [--env NAME=VALUE...]
   preflight.py --recheck
   preflight.py --state N [--repo OWNER/NAME]
 
@@ -41,9 +41,10 @@ nothing is pinned.
 bashHooks, with --pr, is the ids of the local hooks .pre-commit-config.yaml
 runs at a commit through bash or sh (the entry's program, a .sh file, or a
 file of the checkout whose #! line names one) on a host with no bash to run
-them (lib/windows.py's bash()); [] where it has one, and where the config names
-none or cannot be read (PyYAML missing): a shell only a hook's own program
-calls is not seen.
+them (lib/windows.py's bash(), under the --env values hooks.py and commits.py
+give the hooks, which nothing else here sees); [] where it has one, and where
+the config names none or cannot be read (PyYAML missing): a shell only a hook's
+own program calls is not seen.
 
 --recheck reads, before a commit, what the pin must still match, without gh:
 branch, pushUrls and head as above, staged (`git diff --cached --name-only -z`
@@ -57,8 +58,10 @@ which pr-babysit checks its relayed copy against. Exit 0 with it; exit 2
 with {"error": ...} when git or gh cannot answer; the caller then pins nothing.
 """
 
+import contextlib
 import importlib
 import json
+import os
 import re
 import shlex
 import sys
@@ -67,6 +70,7 @@ import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+from commits import given_env  # noqa: E402
 from facts import FULL_SHA, HOST, Parser, Unusable, bind_repo, git, github_repo, report, run, status  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'lib'))
 import windows  # noqa: E402
@@ -180,8 +184,20 @@ def runs_shell(entry):
     return shebang.startswith('#!') and any(Path(word).name in SHELLS for word in shebang[2:].split())
 
 
-def bash_hooks():
-    if windows.bash() or not Path('.pre-commit-config.yaml').is_file():
+@contextlib.contextmanager
+def hooks_environment(pairs):
+    """The environment given_env() makes of the --env pairs, for the block alone."""
+    kept = dict(os.environ)
+    try:
+        given_env(pairs)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(kept)
+
+
+def bash_hooks(bash):
+    if bash or not Path('.pre-commit-config.yaml').is_file():
         return []
     try:
         import yaml
@@ -200,7 +216,9 @@ def bash_hooks():
     return ids
 
 
-def pin(pr, repo, modules):
+def pin(pr, repo, modules, env):
+    with hooks_environment(env):
+        bash = windows.bash()
     branch = git('rev-parse', '--abbrev-ref', 'HEAD').strip()
     view = pr_view(pr, 'headRefName,headRefOid,baseRefOid,baseRefName,headRepositoryOwner,headRepository,url,state')
     try:
@@ -221,7 +239,7 @@ def pin(pr, repo, modules):
             'head': git('rev-parse', 'HEAD').strip(),
             'dirty': git('status', '--porcelain').splitlines(),
             'pr': pr, 'badPushUrl': bad_push_url(pr_facts['prUrl'], expected, urls),
-            'receipts': receipts_dir(), 'bashHooks': bash_hooks()}
+            'receipts': receipts_dir(), 'bashHooks': bash_hooks(bash)}
 
 
 def collect(argv):
@@ -233,9 +251,10 @@ def collect(argv):
     p.add_argument('--needs', action='append', default=[])
     p.add_argument('--repo')
     p.add_argument('--module', action='append', default=[])
+    p.add_argument('--env', action='append', default=[])
     a = p.parse_args(argv)
-    if a.pr is None and (a.needs or a.module):
-        p.error('--needs and --module are for --pr')
+    if a.pr is None and (a.needs or a.module or a.env):
+        p.error('--needs, --module and --env are for --pr')
     if not all(m.isidentifier() for m in a.module):
         p.error(f'--module takes a top-level module name: {a.module}')
     if a.recheck and a.repo:
@@ -246,7 +265,7 @@ def collect(argv):
     if a.recheck:
         return recheck()
     repo = bind_repo(a.repo)
-    return {'state': pr_view(a.state, 'state')['state']} if a.state is not None else pin(a.pr, repo, a.module)
+    return {'state': pr_view(a.state, 'state')['state']} if a.state is not None else pin(a.pr, repo, a.module, a.env)
 
 
 if __name__ == '__main__':
