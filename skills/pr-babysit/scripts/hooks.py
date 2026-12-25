@@ -82,7 +82,10 @@ given_env()); the commit takes the same option.
 
 --evidence writes FILE, which must not exist: sealed evidence of these runs for
 `commits.py commit --evidence`, so an installed pre-commit hook need not run the
-same hooks again. It holds what the runs are bound to: HEAD; PATH; contents, PATH
+same hooks again. Each run on the change then has GIT_INDEX_FILE name a private
+index of HEAD plus PATH, as that commit gives its hooks, so one that reads the
+index judges the change; the checkout's index stays as it is. The evidence
+holds what the runs are bound to: HEAD; PATH; contents, PATH
 and all else the status names as git would record it right before the last run on
 the change (contents(), its modes git's, so a symlink is never the file it names),
 and after, the same once all ran, IDE metadata left out of both;
@@ -462,14 +465,16 @@ def bounded(argv, deadline, start, what, cwd=None, env=None, name=None):
     return proc.returncode, out, err
 
 
-def pre_commit(paths, deadline, start, what, hook=None, cwd=None, skip=()):
+def pre_commit(paths, deadline, start, what, hook=None, cwd=None, skip=(), index=None):
     """(exit code, hook_runner.py's records) of one pre-commit run, skip added to the SKIP it inherits; the records
     None when pre-commit's interpreter is unknown and it ran as is. With hook, only that hook alone runs; paths None
-    runs on all files."""
+    runs on all files; index is the index file its git commands read in place of the checkout's."""
     # The environment commits.py's commit gives the hooks (hook_env), so what passes here passes there (#415).
     env = pinned_abbrev(hook_env(other_repo_env() if cwd else os.environ), abbrev_length())
     if skip:
         env = with_skip(env, skip)
+    if index:
+        env['GIT_INDEX_FILE'] = index
     files = ['--files', *paths] if paths is not None else ['--all-files']
     argv = ['run', '--color', 'never', *([hook] if hook else []), *files]
     found = pre_commit_python()
@@ -762,6 +767,33 @@ def git_bytes(*argv, input=None, env=None):
     return done.stdout
 
 
+def record(paths, env, *how):
+    """Put each of paths, as it is on disk, in the index env names. A plain directory is passed over: it holds only
+    what other names tell."""
+    named = [p for p in paths if os.path.islink(p) or not os.path.isdir(p) or os.path.lexists(os.path.join(p, '.git'))]
+    git_bytes('update-index', '--add', '--remove', '--replace', *how, '-z', '--stdin',
+              input=b''.join(os.fsencode(p) + b'\0' for p in named), env=env)
+    return named
+
+
+@contextlib.contextmanager
+def commit_index(paths):
+    """A private index holding what `git commit --only` of paths gives its hooks: HEAD and paths, their blobs written.
+    It starts as a copy of the checkout's, as git's own does, for its stat data and skip-worktree marks: without them
+    every file differs to `git diff-files`, and those a sparse checkout leaves out are deletions."""
+    own = git('rev-parse', '--git-path', 'index').removesuffix('\n')
+    # On Windows a process that outlived the kill of its run can still hold it.
+    with tempfile.TemporaryDirectory(prefix='hooks-index-', dir=SCRATCH, ignore_cleanup_errors=True) as tmp:
+        index = os.path.join(tmp, 'index')
+        if os.path.exists(own):
+            # copy2: git takes an entry no older than its index for one that may have changed since
+            shutil.copy2(own, index)
+        env = {**os.environ, 'GIT_INDEX_FILE': index}
+        git_bytes('read-tree', '--reset', 'HEAD', env=env)
+        record(paths, env, '-q', '--refresh')
+        yield index
+
+
 def contents(paths):
     """What `git commit --only` would record for each of paths and each path the status names, IDE metadata left out:
     `<mode> <object> <path>`, the mode git's (100644, 100755, 120000 for a symlink, its target the object; 160000 for a
@@ -770,14 +802,10 @@ def contents(paths):
     commit's is, of its own: nothing is staged and no object written."""
     names = sorted(p for p in {*paths, *status_paths(status())} if not IDE_DRIFT.match(p))
     nested = [p for p in names if p.endswith('/')]
-    # A plain directory holds only what other names tell.
-    named = [p for p in names if p not in nested and (os.path.islink(p) or not os.path.isdir(p) or
-                                                      os.path.lexists(os.path.join(p, '.git')))]
     with tempfile.TemporaryDirectory(prefix='hooks-index-', dir=SCRATCH) as tmp:
         env = {**os.environ, 'GIT_INDEX_FILE': os.path.join(tmp, 'index')}
         git_bytes('read-tree', 'HEAD', env=env)
-        git_bytes('update-index', '--add', '--remove', '--replace', '--info-only', '-z', '--stdin',
-                  input=b''.join(os.fsencode(p) + b'\0' for p in named), env=env)
+        named = record([p for p in names if p not in nested], env, '--info-only')
         found = {}
         for entry in git_bytes('ls-files', '-s', '-z', env=env).split(b'\0')[:-1]:
             meta, _, path = entry.partition(b'\t')
@@ -942,11 +970,13 @@ def covered(file, paths, env):
 
 def passes(paths, deadline, start, what, skip=(), proof=None):
     """(exit code, ids of the hooks that modified files, the last run's failures, its roster) of pre-commit on paths,
-    run once more when it failed after a hook modified files."""
+    run once more when it failed after a hook modified files. With proof, each run gets commit_index()'s index, made anew
+    as the run before may have rewritten files: a hook reading the index judges there what the commit will hold."""
     ids = []
     for n in (1, 2):
         before = contents(paths) if proof else None
-        code, records = pre_commit(paths, deadline, start, f'{what} {n}', skip=skip)
+        with commit_index(paths) if proof else contextlib.nullcontext() as index:
+            code, records = pre_commit(paths, deadline, start, f'{what} {n}', skip=skip, index=index)
         modified, failures, roster = results(records, code)
         if proof:
             proof.ran(before, records, code, failures)

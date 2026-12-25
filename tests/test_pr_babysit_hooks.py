@@ -124,6 +124,15 @@ SCRIPTS = {
     'newcheck': 'test -e new.txt && { echo "new.txt is wrong"; exit 1; }; echo "no compiler"; exit 1\n',
     # Passes, logging each run, and once held, not before $GO exists.
     'logged': 'echo logged >> "$HOOK_LOG"; test -z "$GO" || until [ -e "$GO" ]; do sleep 0.1; done\n',
+    # Read the index alone: a space error staged, and the entry of each file given as it is on disk.
+    'staged': 'git diff --cached --check\n',
+    'indexed': 'for f; do test "$(git ls-files -s -- "$f" | cut -d" " -f2)" = "$(git hash-object "$f")" '
+               '&& git cat-file -e ":$f" || { echo "$f: stale in the index"; exit 1; }; done\n',
+    # Lists the modes, kind and path of each change in the index, then what differs from it by stat data alone.
+    'listing': '{ git diff --cached --raw --no-renames | awk \'{ print $1, $2, $5, $6 }\'; git diff-files --name-only; } '
+               '> "$HOOK_LOG"\n',
+    # Rewrites its files on every run and stages them, so pre-commit sees no change.
+    'growstaged': 'for f; do echo more >> "$f"; git add -- "$f"; done\n',
     # Fails without a variable only --env gives, logging what it saw.
     'pinned': 'echo "pinned $PIN" >> "$HOOK_LOG"; test -n "$PIN" || { echo "no pin"; exit 1; }\n',
     # Requires link.txt to be a symlink.
@@ -1153,8 +1162,8 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(self.runs(), ['logged'])
 
     def test_evidence_is_of_the_content_the_last_run_saw(self):
-        # pre-commit tells no change of an untracked file: the hook passes, and what ran before it judged the old text.
-        self.configure('logged', 'grow')
+        # pre-commit tells no change a hook stages: the hook passes, and what ran before it judged the old text.
+        self.configure('logged', 'growstaged')
         (self.repo / 'a.txt').write_text('a\n')
         (self.repo / 'new.txt').write_text('new\n')
         code, out = self.run_script(f'--evidence={self.evidence}', 'new.txt')
@@ -1162,6 +1171,64 @@ class EvidenceTest(unittest.TestCase):
         code, line = self.commit(f'--evidence={self.evidence}', 'new.txt')
         self.assertEqual((code, line['committed']), (0, False))
         self.assertIn('content changed since the hooks last ran on it: new.txt', line['detail'])
+
+    def test_evidence_is_of_the_index_the_commit_gives_its_hooks(self):
+        self.configure('staged', 'indexed')
+        (self.repo / 'b.txt').write_text('staged beside\n')
+        self.git('add', 'b.txt')
+        index = self.git('ls-files', '-s')
+        for name, text, covers in (('a.txt', 'trailing \n', ['indexed']), ('new.txt', 'trailing \n', ['indexed']),
+                                   ('a.txt', 'clean\n', ['staged', 'indexed']),
+                                   ('new.txt', 'clean\n', ['staged', 'indexed'])):
+            with self.subTest(name, text=text):
+                (self.repo / name).write_text(text)
+                self.evidence.unlink(missing_ok=True)
+                out = self.run_script(f'--evidence={self.evidence}', name)[1]
+                self.assertEqual((out['covers'], out['passed'], out['baselineFailed']),
+                                 (covers, len(covers) == 2, []), out)
+                self.assertEqual(self.git('ls-files', '-s'), index, "the checkout's index is as it was")
+                (self.repo / name).unlink()
+                self.git('restore', '--source=HEAD', '--', 'a.txt')
+        self.git('reset', '-q', '--hard')
+        (self.repo / 'a.txt').write_text('clean\n')
+        self.prove()
+        line = self.commit(f'--evidence={self.evidence}', 'a.txt')[1]
+        self.assertTrue(line['committed'], 'the private index is no part of the environment the evidence binds')
+
+    def test_the_index_is_made_anew_for_the_retry(self):
+        self.configure('fmt', 'indexed')
+        out = self.prove()
+        self.assertEqual((out['passed'], out['modifiedBy'], out['covers']), (True, ['fmt'], ['fmt', 'indexed']), out)
+
+    def test_the_index_holds_each_kind_of_change_and_nothing_else(self):
+        self.configure(later=HOOK.format(id='listing') + '    stages: [pre-commit]\n    always_run: true\n')
+        for name in ('gone', 'old', 'mode', 'kind', 'sparse', 'dir/in', 'staged', 'touched'):
+            path = self.repo / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(f'{name}\n')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'files', '--no-verify')
+        (self.repo / 'gone').unlink()
+        self.git('rm', '-q', '--cached', 'gone')    # a deletion already staged
+        (self.repo / 'old').rename(self.repo / 'new')
+        shutil.rmtree(self.repo / 'dir')
+        (self.repo / 'dir').write_text('a file now\n')
+        (self.repo / 'staged').write_text('beside\n')
+        self.git('add', 'staged')
+        self.git('update-index', '--skip-worktree', 'sparse')
+        (self.repo / 'sparse').unlink()
+        os.utime(self.repo / 'touched', (1, 1))
+        want = {'gone': ':100644 000000 D', 'old': ':100644 000000 D', 'new': ':000000 100644 A',
+                'dir': ':000000 100644 A', 'dir/in': ':100644 000000 D'}
+        if os.name != 'nt':
+            (self.repo / 'mode').chmod(0o755)
+            (self.repo / 'kind').unlink()
+            (self.repo / 'kind').symlink_to('b.txt')
+            want |= {'mode': ':100644 100755 M', 'kind': ':100644 120000 T'}
+        code, out = self.run_script(f'--evidence={self.evidence}', *want)
+        self.assertEqual((code, out['passed']), (0, True), out)
+        # what the commit leaves out is unstaged there; a file only touched, or left out of the checkout, is no change
+        self.assertEqual(sorted(self.runs()), sorted([*(f'{change} {path}' for path, change in want.items()), 'staged']))
 
     def test_evidence_of_anything_else_is_refused_naming_what_and_nothing_is_committed(self):
         self.configure('logged')
@@ -1385,7 +1452,7 @@ class EvidenceTest(unittest.TestCase):
         self.assertIn('holds another request', out['error'])
 
     def test_a_job_whose_hook_changed_the_files_is_not_made_again(self):
-        self.configure('logged', 'grow')
+        self.configure('logged', 'growstaged')
         (self.repo / 'new.txt').write_text('new\n')
         (self.repo / 'a.txt').write_text('a\n')
         first = self.job(30, paths=('new.txt',))[1]
@@ -1733,7 +1800,7 @@ class RunHooksTest(unittest.TestCase):
         self.addCleanup(os.chdir, cwd)
 
     def test_a_run_without_the_excused_that_fails_naming_no_hook_is_its_own_failure(self):
-        def pre_commit(paths, deadline, start, what, hook=None, cwd=None, skip=()):
+        def pre_commit(paths, deadline, start, what, hook=None, cwd=None, skip=(), index=None):
             return (1, '') if skip else self.BROKEN
         with mock.patch.object(hooks, 'pre_commit', pre_commit), \
                 mock.patch.object(hooks, 'baseline', return_value=(['broken'], {})):
@@ -1745,7 +1812,7 @@ class RunHooksTest(unittest.TestCase):
     def test_a_run_without_the_excused_past_the_deadline_is_its_own_failure(self):
         late = hooks.Late('pre-commit did not finish within 540 s (without the excused 1)')
 
-        def pre_commit(paths, deadline, start, what, hook=None, cwd=None, skip=()):
+        def pre_commit(paths, deadline, start, what, hook=None, cwd=None, skip=(), index=None):
             if skip:
                 raise late
             return self.BROKEN
@@ -1758,7 +1825,7 @@ class RunHooksTest(unittest.TestCase):
     def test_why_a_run_names_no_hook_reaches_its_failure_copyable(self):
         start = {'record': 'start', 'version': '\x1b[31m9.9\x07', 'supported': False}
 
-        def pre_commit(paths, deadline, start_, what, hook=None, cwd=None, skip=()):
+        def pre_commit(paths, deadline, start_, what, hook=None, cwd=None, skip=(), index=None):
             return (1, json.dumps(start)) if skip else self.BROKEN
         with mock.patch.object(hooks, 'pre_commit', pre_commit), \
                 mock.patch.object(hooks, 'baseline', return_value=(['broken'], {})):
