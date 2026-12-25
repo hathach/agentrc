@@ -443,14 +443,37 @@ class TranscriptStageTest(unittest.TestCase):
         self.assertEqual(self.stage(out, fnv1a(text), sleep=sleep), {'staged': str(out)})
         self.assertEqual(waits, [self.facts.SCAN_RETRY_S])
 
+    def test_a_transcript_not_yet_written_is_read_once_more_past_the_bound_too(self):
+        text, out = json.dumps({'n': 1}), self.tmp / 'x.in'
+        for i in range(2):
+            os.utime(self.transcript(self.prompt('{}', self.tmp / f'o{i}.in'), name=f'agent-{i}.jsonl'), (1e9 + i, 1e9 + i))
+        with mock.patch.object(self.facts, 'SCAN_FILES', 1):
+            got = self.stage(out, fnv1a(text), sleep=lambda s: self.transcript(self.prompt(text, out), name='agent-new.jsonl'))
+        self.assertEqual(got, {'staged': str(out)})
+
+    def test_a_launch_past_the_file_bound_still_finds_the_payload_in_its_newest_transcript(self):
+        text, out = json.dumps({'n': 1}), self.tmp / 'x.in'
+        for i in range(self.facts.SCAN_FILES):
+            os.utime(self.transcript('a relay', name=f'agent-{i}.jsonl'), (1e9 + i, 1e9 + i))
+        os.utime(self.transcript(self.prompt(text, out), name='agent-new.jsonl'), (2e9, 2e9))
+        self.assertEqual(self.stage(out, fnv1a(text)), {'staged': str(out)})
+        self.assertEqual(out.read_text(), text)
+        b64 = base64.b64encode(text.encode()).decode()
+        conflict = self.transcript(self.prompt(text, out).replace(b64, b64[:-4] + 'AAAA'), name='agent-conflict.jsonl')
+        os.utime(conflict, (1e9 - 1, 1e9 - 1))
+        self.assertEqual(self.stage(out, fnv1a(text)), {'staged': str(out)}, 'the conflicting line is past the bound')
+        os.utime(conflict, (1e9 + 9, 1e9 + 9))
+        self.assertIn('2 different AGENTRC-PAYLOAD lines name', self.stage(out, fnv1a(text))['error'], 'within it, neither is taken')
+
     def test_a_scan_bound_is_its_own_diagnostic(self):
         text, out = json.dumps({'n': 1}), self.tmp / 'x.in'
         for i in range(3):
-            self.transcript(self.prompt(json.dumps({'other': i}), self.tmp / f'o{i}.in'), name=f'agent-{i}.jsonl', wf=f'wf_{i}')
-        self.transcript(self.prompt(text, out), name='agent-new.jsonl', wf='wf_new')
+            other = self.transcript(self.prompt(json.dumps({'other': i}), self.tmp / f'o{i}.in'), name=f'agent-{i}.jsonl', wf=f'wf_{i}')
+            os.utime(other, (2e9 + i, 2e9 + i))
+        os.utime(self.transcript(self.prompt(text, out), name='agent-old.jsonl', wf='wf_old'), (1e9, 1e9))
         with mock.patch.object(self.facts, 'SCAN_FILES', 3):
             got = self.stage(out, fnv1a(text))
-        self.assertIn('the transcript scan stopped at its bound (4 transcripts written since the launch began, over 3)', got['error'])
+        self.assertIn('the transcript scan stopped at its bound (the 3 newest of 4 transcripts read)', got['error'])
         with mock.patch.object(self.facts, 'SCAN_BYTES', 100):
             got = self.stage(out, fnv1a(text))
         self.assertIn('the transcript scan stopped at its bound (100 bytes read', got['error'])
