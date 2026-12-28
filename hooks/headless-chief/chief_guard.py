@@ -555,8 +555,8 @@ class Guard:
         if replace and replace.translate(UNQUOTED) in words[0].translate(UNQUOTED):
             raise Denied('`xargs -I` puts its input in the command word, known only at run time; name the program')
         # a bare tilde prefix (`~`, `~-`, `~+`, `~user`) expands to a whole path, so its program name too; past a `/` the
-        # name stays literal; `[` and `[[` alone are no pattern, and name bash's test
-        if words[0] not in ('[', '[[') and expanded(words[0]) or re.fullmatch(r'~[^/]*', words[0]):
+        # name stays literal; `[` alone is no pattern but `test`. Not `[[`, inside which bash reads words by other rules
+        if words[0] != '[' and expanded(words[0]) or re.fullmatch(r'~[^/]*', words[0]):
             raise Denied('the command word is set at runtime, so this guard cannot tell what runs; name the program directly')
         name = program(os.path.basename(words[0]))
         # a dashed builtin runs the subcommand without the `git` word: judged as `git <sub>`

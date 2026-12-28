@@ -490,7 +490,8 @@ class ChiefGuard(unittest.TestCase):
         for c in ('/usr/bin/g?t push', '/usr/bin/gi* push', '/usr/bin/[g]it push', '{git,x} push', '/usr/bin/e?v git push'):
             self.assert_denied(c, 'cannot tell what runs')
         self.assert_allowed("'/tmp/a*b' --version")
-        for c in ('[?] x', '[a]b x', '[[] x', '[[a]] x', '[* x', '[$X -n x ]', '/usr/bin/[[] -n x ]'):
+        for c in ('[[ -n $X ]]', '[[ $s =~ (#[0-9]+) ]]; git status', '[?] x', '[a]b x', '[[] x', '[[a]] x', '[* x',
+                  '[$X -n x ]', '/usr/bin/[[] -n x ]'):
             self.assert_denied(c, 'cannot tell what runs')
         # a bare tilde prefix as the command word expands to $HOME, $OLDPWD, $PWD or a user's home; a quoted one is literal
         for c in ('HOME=/usr/bin/git; ~ push', "bash -c '~ push'", "eval '~- push'", '~+ push', '~root push',
@@ -506,15 +507,15 @@ class ChiefGuard(unittest.TestCase):
     @needs_msys
     def test_a_bracket_test_passes_and_hides_nothing(self):
         for c in ('[ -n "$X" ]', '[ -n "$X" ] && echo y', 'if [ "$(git rev-parse HEAD)" = abc ]; then echo y; fi',
-                  '[[ -n $X ]]', '[[ $X == a* ]] || echo n', 'while [ ! -e /tmp/x ]; do sleep 1; done', '! [ -e /tmp/x ]',
+                  'while [ ! -e /tmp/x ]; do sleep 1; done', '! [ -e /tmp/x ]',
                   '[ -f /tmp/x ] > /tmp/log', "bash -c '[ -n x ] && git status'"):
             self.assert_allowed(c)
         for c in ('git push', 'git commit -m x', 'gh pr merge 1', 'gh pr review 1 --approve',
                   'gh api -X PUT repos/o/r/pulls/1/reviews/2/dismissals', 'echo x > src/a.c', f'echo x > {self.wt}/src/a.c'):
-            for wrap in ('[ -n "$({})" ]', '[[ -n $({}) ]]', '[ -n `{}` ]', '[ -n x ] && {}', '[[ -n x ]] && {}', '[ -n x ] || {}',
+            for wrap in ('[ -n "$({})" ]', '[ -n `{}` ]', '[ -n x ] && {}', '[ -n x ] || {}',
                          '{}; [ -n x ]', 'if [ -n x ]; then {}; fi', '[ -n x ]\n{}', "bash -c '[ -n x ] && {}'"):
                 self.assert_denied(wrap.replace('{}', c))
-        for c in ('[ -n x ] > src/a.c', f'[[ -n x ]] > {self.wt}/src/a.c', '[ a > b ]', '[[ a > b ]]'):
+        for c in ('[ -n x ] > src/a.c', f'[ -n x ] > {self.wt}/src/a.c', '[ a > b ]'):
             self.assert_denied(c, 'literal absolute path')
 
     def test_wrapper_options_pass_only_when_every_letter_is_known(self):
