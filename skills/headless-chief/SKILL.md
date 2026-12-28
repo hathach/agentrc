@@ -25,8 +25,8 @@ script passes Read allow rules, never a writable `--add-dir`, for the installed 
 resolve to and `agentrc-emit` in the worktree's git common dir.
 
 In a repository the script creates chief's directory (`git rev-parse --git-path chief`) and names it to chief with
-`--append-system-prompt`; one it cannot create is a warning in `progress.log`, and chief makes its own (on
-Windows, where it holds the run lock, the launch is refused, exit 2).
+`--append-system-prompt`; one it cannot create is a warning in `progress.log`, and chief is given no path
+(on Windows, where it holds the run lock, the launch is refused, exit 2).
 
 In every mode the script also passes `--disallowedTools` with its `CHIEF_DENY` rules: merging a PR, approving one and
 dismissing a review through `gh`, typed directly. They are session rules, so chief, its units and a workflow's agents
