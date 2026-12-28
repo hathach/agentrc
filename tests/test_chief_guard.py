@@ -95,8 +95,16 @@ class ChiefGuard(unittest.TestCase):
                   'git --no-pager show HEAD', 'git log --name-only --no-renames --format= a..HEAD', 'git fetch -q origin',
                   'git branch --show-current', 'git branch -a --contains abc', 'git tag -l v*', 'git stash list',
                   'git worktree list', 'git remote -v', 'git config --get user.name', 'git rev-parse HEAD',
-                  'git symbolic-ref HEAD', 'git remote'):
+                  'git symbolic-ref HEAD', 'git remote', 'git config user.name', "git config 'branch.fix/a-b.remote'",
+                  'git -C /x config remote.origin.url', "git config 'branch.a b.remote'"):
             self.assert_allowed(c)
+
+    def test_git_config_reads_only_one_literal_dotted_name(self):
+        for c in ('git config user.name x', 'git config user.name ""', 'git config edit', 'git config --edit', 'git config -e',
+                  'git config $X', 'git config "$X"', 'git config user.$X', 'git config $(echo user.name x)',
+                  'git config user.{name,x}', 'git config user.*', 'git config --unset user.name',
+                  'git config --global user.name', 'git config set user.name x', 'git config ~.x', 'git config user.name -- x'):
+            self.assert_denied(c)
 
     def test_git_writes_are_denied(self):
         for c in ('git push origin HEAD', 'git commit -m x', 'git -C /x commit -am y', 'git reset --hard',
@@ -482,6 +490,9 @@ class ChiefGuard(unittest.TestCase):
         for c in ('/usr/bin/g?t push', '/usr/bin/gi* push', '/usr/bin/[g]it push', '{git,x} push', '/usr/bin/e?v git push'):
             self.assert_denied(c, 'cannot tell what runs')
         self.assert_allowed("'/tmp/a*b' --version")
+        for c in ('[[ -n $X ]]', '[[ $s =~ (#[0-9]+) ]]; git status', '[?] x', '[a]b x', '[[] x', '[[a]] x', '[* x',
+                  '[$X -n x ]', '/usr/bin/[[] -n x ]'):
+            self.assert_denied(c, 'cannot tell what runs')
         # a bare tilde prefix as the command word expands to $HOME, $OLDPWD, $PWD or a user's home; a quoted one is literal
         for c in ('HOME=/usr/bin/git; ~ push', "bash -c '~ push'", "eval '~- push'", '~+ push', '~root push',
                   'env ~ push', 'sudo ~ push', 'echo x | xargs ~ push', 'find . -exec ~ push \\;'):
@@ -492,6 +503,20 @@ class ChiefGuard(unittest.TestCase):
         self.assert_allowed('~/bin/git status')
         # a wrapper resolved by path still reaches the command it runs
         self.assert_denied('/usr/bin/env git push', 'changes the repository')
+
+    @needs_msys
+    def test_a_bracket_test_passes_and_hides_nothing(self):
+        for c in ('[ -n "$X" ]', '[ -n "$X" ] && echo y', 'if [ "$(git rev-parse HEAD)" = abc ]; then echo y; fi',
+                  'while [ ! -e /tmp/x ]; do sleep 1; done', '! [ -e /tmp/x ]',
+                  '[ -f /tmp/x ] > /tmp/log', "bash -c '[ -n x ] && git status'"):
+            self.assert_allowed(c)
+        for c in ('git push', 'git commit -m x', 'gh pr merge 1', 'gh pr review 1 --approve',
+                  'gh api -X PUT repos/o/r/pulls/1/reviews/2/dismissals', 'echo x > src/a.c', f'echo x > {self.wt}/src/a.c'):
+            for wrap in ('[ -n "$({})" ]', '[ -n `{}` ]', '[ -n x ] && {}', '[ -n x ] || {}',
+                         '{}; [ -n x ]', 'if [ -n x ]; then {}; fi', '[ -n x ]\n{}', "bash -c '[ -n x ] && {}'"):
+                self.assert_denied(wrap.replace('{}', c))
+        for c in ('[ -n x ] > src/a.c', f'[ -n x ] > {self.wt}/src/a.c', '[ a > b ]'):
+            self.assert_denied(c, 'literal absolute path')
 
     def test_wrapper_options_pass_only_when_every_letter_is_known(self):
         for c in ('env -S "git push"', 'env -iS "git push"', 'env --split-string="git push"', 'env -Sgit\\ push',
