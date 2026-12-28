@@ -148,10 +148,9 @@
       "flasher": {"name": "jlink", "args": "-device stm32f407vg"},
       "flasher_recover": {"name": "openocd", "args": "-f interface/jlink.cfg -c \"transport select swd\" -f target/stm32f4x.cfg -c \"stm32f4x.cpu configure -event reset-init {}\"", "note": "reset and reflash, demonstrated on ci.lan 2026-08-17..2026-09-22 (hathach/tinyusb#3953)"}
     },
-    "000776606156": {
+    "0664FF504955857567133834": {
       "name": "stm32f723disco",
-      "flasher": {"name": "jlink", "args": "-device stm32f723ie"},
-      "flasher_recover": {"name": "openocd", "args": "-f interface/jlink.cfg -c \"transport select swd\" -f target/stm32f7x.cfg -c \"stm32f7x.cpu configure -event reset-init {}\"", "note": "reset and reflash, demonstrated on ci.lan 2026-08-17..2026-09-22 (hathach/tinyusb#3953)"},
+      "flasher": {"name": "openocd", "args": "-f interface/stlink.cfg -f target/stm32f7x.cfg"},
       "dev_attached": [
         {"vid_pid": "10c4:ea60", "serial": "0001", "is_cdc": true, "note": "cp2102"},
         {"vid_pid": "21c4:0cc7", "serial": "900058874D871F66", "is_msc": true, "block_size": 512, "block_count": 60620800, "msc_inquiry": "Lexar    USB Flash Drive  PMAP"}

@@ -39,7 +39,7 @@ is decode-validated: a channel-1 SystemView capture on stm32h743nucleo
 | ra4m1_ek                 | ci   | J-Link                 | J-Link  | yes  | yes   | `R7FA4M1AB`           |
 | stm32f072disco           | ci   | J-Link                 | J-Link  | yes  | yes   | `stm32f072rb`         |
 | stm32f407disco           | ci   | J-Link                 | J-Link  | yes  | yes   | `stm32f407vg`         |
-| stm32f723disco           | ci   | J-Link                 | J-Link  | yes  | yes   | `stm32f723ie`         |
+| stm32f723disco           | ci   | J-Link (now ST-LINK)   | J-Link  | yes  | yes   | `stm32f723ie`         |
 | stm32l476disco           | ci   | J-Link                 | J-Link  | yes  | yes   | `STM32L476VG`         |
 | mimxrt1064_evk           | ci   | J-Link                 | J-Link  | yes  | yes   | `MIMXRT1064xxx6A`     |
 | nrf54lm20dk              | ci   | J-Link                 | J-Link  | yes  | yes   | `NRF54LM20A_M33`      |
@@ -68,6 +68,8 @@ always pass them (`--probe` / `adapter serial`).
   bench runs two J-Links, the flash step included. Never set a custom JLinkScript for RP2350 over J-Link. Write path
   untested there only because the flashed example doesn't poll the console
   (the ci row's debugprobe sweep validated RP2350 writes).
+- **stm32f723disco**: measured over J-Link firmware; the on-board probe is an
+  ST-LINK/V2-1 since 2026-12-28, RTT not yet measured through it.
 - **ST-Link rows**: flashed by openocd over `interface/stlink.cfg`; RTT capture
   is a separate openocd session (`interface/stlink.cfg` + the target cfg above),
   attach without reset.
