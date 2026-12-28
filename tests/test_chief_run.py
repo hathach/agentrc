@@ -237,6 +237,7 @@ class ChiefRun(unittest.TestCase):
                 self.assertEqual((self.fake / 'stdin.txt').read_text(), 'Babysit PR 1.\n')
         self.assertFalse((other / '.git' / 'chief').exists())
 
+    @unittest.skipIf(os.name == 'nt', 'the run lock goes there too: test_a_run_lock_it_cannot_take_is_a_clean_refusal')
     def test_a_chief_directory_it_cannot_create_is_a_warning_and_not_promised(self):
         self.stream(init(), result())
         for name in ('repo', *([os.fsdecode(b'repo\xff')] if sys.platform == 'linux' else [])):   # elsewhere names are Unicode
