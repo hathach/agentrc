@@ -595,7 +595,7 @@ def _halt_first(flasher: dict) -> list:
 # fleet-wide -- without it a partial or corrupt write exits 0 and the tests run bad firmware.
 # `program` = init; reset init; write_image erase; verify; reset run. Its reset-init event is
 # what some targets need (kx.cfg's `kinetis disable_wdog`; without it frdm_k64f's verify takes
-# 21 s). stm32f0x/f4x/f7x/l4x.cfg raise `adapter speed` to 8000 there, which their J-Link
+# 21 s). stm32f0x/f4x/l4x.cfg raise `adapter speed` to 8000 there, which their J-Link
 # recovery entries cannot run, so those entries empty the event in the roster instead.
 def flash_openocd(flasher: dict, firmware: str, *, timeout, run=None) -> Operation:
     verify = ' verify' if flasher.get('verify', True) else ''
