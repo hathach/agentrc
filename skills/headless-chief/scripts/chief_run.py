@@ -183,23 +183,29 @@ def running_chiefs(worktree):
     return pids
 
 
+def git_path(worktree, *query):
+    """The absolute path `git rev-parse <query>` names for the worktree; None without git or a repository."""
+    if (git := on_path('git', ('.exe',))) is None:
+        return None
+    try:   # not shadows.project: it follows a CLAUDE_PROJECT_DIR this launcher may inherit from another session
+        got = subprocess.run([git, '-C', str(worktree), 'rev-parse', '--path-format=absolute', *query],
+                             capture_output=True, creationflags=NO_WINDOW,
+                             env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')})
+    except OSError:
+        return None
+    # fsdecode: a POSIX path's non-UTF-8 bytes round-trip as surrogates rather than raise
+    return None if got.returncode else Path(os.fsdecode(got.stdout).rstrip('\r\n'))
+
+
 def lock_held(worktree, keep, wait=0.0):
     """Windows, where another process's cwd cannot be read: why the launch is refused when another launcher holds
     the worktree's `<git-path chief>/run.lock` or it cannot be taken, else None after taking it, kept until release()
     when keep. It sees only chiefs chief_run starts, not interactive ones; elsewhere, and outside a repository, None."""
     if os.name != 'nt':
         return None
-    if (git := on_path('git', ('.exe',))) is None:
-        return None   # as for git failing: no repository to hold the lock in
-    try:
-        got = subprocess.run([git, '-C', str(worktree), 'rev-parse', '--path-format=absolute', '--git-path', 'chief'],
-                             capture_output=True, encoding='utf-8', creationflags=NO_WINDOW,
-                             env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')})
-    except OSError:
-        return None
-    if got.returncode:
-        return None
-    path = Path(got.stdout.strip()) / 'run.lock'
+    if (chief := git_path(worktree, '--git-path', 'chief')) is None:
+        return None   # no repository to hold the lock in
+    path = chief / 'run.lock'
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         f, deadline = path.open('ab'), time.monotonic() + wait
@@ -638,17 +644,9 @@ def chief_reads(worktree):
         # realpath, not resolve: a link loop raises RuntimeError there on 3.12, here it names the link's own directory
         dirs += [os.path.abspath(workflows),
                  *(os.path.dirname(os.path.realpath(p)) for p in sorted(workflows.glob('*.js')))]
-    if (git := on_path('git', ('.exe',))) is not None:
-        try:
-            got = subprocess.run([git, '-C', str(worktree), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                                 capture_output=True, creationflags=NO_WINDOW,
-                                 env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')})
-        except OSError:
-            got = None
-        # fsdecode: a POSIX path's non-UTF-8 bytes round-trip as surrogates rather than raise
-        if got and not got.returncode and (common := os.fsdecode(got.stdout).strip()):
-            # both spellings: an allow rule matches a path only when it also matches where the path resolves
-            dirs += [os.path.join(common, 'agentrc-emit'), os.path.join(os.path.realpath(common), 'agentrc-emit')]
+    if common := git_path(worktree, '--git-common-dir'):
+        # both spellings: an allow rule matches a path only when it also matches where the path resolves
+        dirs += [os.path.join(common, 'agentrc-emit'), os.path.join(os.path.realpath(common), 'agentrc-emit')]
     # a `?` path gets no rule, so auto mode asks rather than let its wildcard reach siblings unprompted
     return list(dict.fromkeys(read_rule(d) for d in dirs if '?' not in d))
 
@@ -686,6 +684,13 @@ def launch(a, task):
     a.accounting.progress = progress
     if why := unguarded(a.worktree):   # a warning, as the host may use no hooks: the publishers' own refusals still hold
         progress.line(f'launcher: warning: {why}')
+    # chief_guard.py refuses a path chief looks up and uses in one command
+    if chief := git_path(a.worktree, '--git-path', 'chief'):
+        try:
+            chief.mkdir(parents=True, exist_ok=True)
+            cmd += ['--append-system-prompt', f'Your chief directory, already created: {chief.as_posix()}']
+        except OSError as e:   # its text quotes the path, escaped: progress.log takes no undecodable byte
+            progress.line(f'launcher: warning: cannot create the chief directory: {e}')
     seen, result, warned, sid, tasks, denials = set(), None, set(), '', Tasks(), Denials(progress)
 
     def warn(key, text):

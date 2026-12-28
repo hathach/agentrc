@@ -33,7 +33,7 @@ import json, os, pathlib, sys, time
 d = pathlib.Path(os.environ['FAKE_DIR'])
 (d / 'argv.json').write_text(json.dumps(sys.argv[1:]))
 (d / 'env.json').write_text(json.dumps(dict(os.environ)))
-(d / 'cwd').write_text(os.getcwd())
+(d / 'cwd').write_bytes(os.fsencode(os.getcwd()))
 (d / 'pid').write_text(str(os.getpid()))
 (d / 'stdin.txt').write_bytes(sys.stdin.buffer.read())
 for line in (d / 'stream.jsonl').read_bytes().splitlines(keepends=True):
@@ -206,6 +206,48 @@ class ChiefRun(unittest.TestCase):
         self.assertFalse(lead.keys() & env.keys(), 'none of the lead session\'s identity reaches chief')
         self.assertEqual(env['CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'], '0')
 
+    def git_repo(self, name):
+        repo = self.root / name
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=git_env())
+        subprocess.run(['git', '-C', str(repo), 'commit', '-q', '--allow-empty', '-m', 'init'], check=True, env=git_env())
+        return repo
+
+    def appended(self):
+        """What the launcher added to chief's system prompt."""
+        argv = json.loads((self.fake / 'argv.json').read_text())
+        return [argv[i + 1] for i, a in enumerate(argv) if a == '--append-system-prompt']
+
+    def test_chief_is_told_its_directory_which_the_launcher_made(self):
+        repo, other = self.git_repo('a repo'), self.git_repo('other')
+        linked = self.root / 'a linked'
+        subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-q', '-b', 'linked', str(linked)], check=True,
+                       env=git_env())
+        (linked_git,) = (repo / '.git' / 'worktrees').iterdir()
+        self.stream(init(), result())
+        # the project and git variables of the session that launches chief name that session's repository, not chief's
+        inherited = {'CLAUDE_PROJECT_DIR': str(other), 'GIT_DIR': str(other / '.git')}
+        for worktree, git_dir in ((repo, repo / '.git'), (linked, linked_git)):
+            with self.subTest(worktree.name):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.assertEqual(self.run_it(worktree=worktree, **inherited).returncode, 0)
+                (told,) = self.appended()
+                named = Path(told.removeprefix('Your chief directory, already created: '))
+                self.assertTrue(named.is_absolute() and named.is_dir(), told)
+                self.assertEqual(named.resolve(), (git_dir / 'chief').resolve())
+                self.assertEqual((self.fake / 'stdin.txt').read_text(), 'Babysit PR 1.\n')
+        self.assertFalse((other / '.git' / 'chief').exists())
+
+    def test_a_chief_directory_it_cannot_create_is_a_warning_and_not_promised(self):
+        self.stream(init(), result())
+        for name in ('repo', *([os.fsdecode(b'repo\xff')] if sys.platform == 'linux' else [])):   # elsewhere names are Unicode
+            with self.subTest(ascii(name)):
+                shutil.rmtree(self.out, ignore_errors=True)
+                repo = self.git_repo(name)
+                (repo / '.git' / 'chief').write_text('')
+                self.assertEqual(self.run_it(worktree=repo).returncode, 0)
+                self.assertEqual(self.appended(), [])
+                self.assertTrue([t for t in self.texts() if t.startswith('launcher: warning: cannot create the chief directory: ')])
+
     def test_every_denied_command_is_denied_in_every_shell_a_launched_agent_holds(self):
         held = {tool.strip() for path in (SCRIPT.parents[3] / 'agents').glob('*.md')
                 for tool in (re.search(r'^tools: (.*)$', path.read_text(encoding='utf-8'), re.M) or ('', ''))[1].split(',')}
@@ -267,10 +309,7 @@ class ChiefRun(unittest.TestCase):
                                   for r in rules))
 
     def test_chief_may_read_the_workflows_and_the_emit_dir_of_a_linked_worktrees_git_common_dir(self):
-        repo = self.root / 'repo'
-        subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=git_env())
-        subprocess.run(['git', '-C', str(repo), 'commit', '-q', '--allow-empty', '-m', 'init'], check=True,
-                       env=git_env())
+        repo = self.git_repo('repo')
         linked = self.root / 'linked'
         subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '-q', str(linked)], check=True, env=git_env())
         installed = self.root / '.claude' / 'workflows'   # HOME's user scope: a link into another agentrc checkout
