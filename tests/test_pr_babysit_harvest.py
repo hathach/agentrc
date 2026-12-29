@@ -524,6 +524,16 @@ class FailClosed(unittest.TestCase):
                 with self.subTest(what, path=path, newest='a rate limit alone'):
                     self.assertEqual(harvest.coderabbit(HEAD, statuses, checks, [files, rate, newer], EVENT)['kind'], 'limited')
 
+    def test_tied_rate_limits_outrank_an_older_files_notice_in_either_order(self):
+        bot, at = 'coderabbitai[bot]', '2026-09-25T09:30:00Z'
+        files = comment(bot, too_many_notice(), at='2026-09-25T09:00:00Z', id_=3)
+        rates = [comment(bot, limit_notice(f'{n} minutes'), at=at, id_=n) for n in (10, 20)]
+        for issue in ([files, *rates], [*rates, files]):
+            with self.subTest(first=issue[0]['id']):
+                r = harvest.coderabbit(HEAD, [], [], issue, EVENT)
+                self.assertEqual((r['state'], r['kind'], r['retryAt']), ('settled', 'limited', None), r['reason'])
+                self.assertIn(f'share {at} and read differently', r['reason'])
+
     def test_an_edited_notice_is_dated_by_its_current_episode_and_countdown(self):
         again = [revision(limit_notice('20 minutes'), '2026-12-05T18:50:00Z'), revision(TICKED_614, '2026-12-05T18:45:00Z'), *HISTORY_614]
         r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(again)], EVENT_614, lambda c: iter(again))

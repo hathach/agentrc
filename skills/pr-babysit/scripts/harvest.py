@@ -304,7 +304,7 @@ def coderabbit(head, statuses, checks, issue, event_at, history=None):
             return record('coderabbit', 'unknown', f'rate-limit notices: {why}', ev)
         # Ordered by when each limit was proven: a dated notice's updated_at is its renewal, its created_at only placed it.
         limited, why = newest_reading(fresh, 'updated_at', retry_at)
-        return limited_record('rate-limited after the head event', limited or fresh[0], why, ev, None)
+        return limited_record('rate-limited after the head event', limited or newest(fresh, 'updated_at'), why, ev, None)
     if s and run_ and s_at == run_at:
         a, b = coderabbit_status(s, ev, head), coderabbit_run(run_, ev, head, stickies)
         # A manual-review skip is askable and a no-files one is not (#372): which of them each reads must agree too.
