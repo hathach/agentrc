@@ -447,13 +447,16 @@ class ChiefRun(unittest.TestCase):
             unwatch = chief_run.threading.Event()
             watcher = chief_run.threading.Thread(target=chief_run.watch_guard, args=(progress, tag, unwatch, 0.01))
             watcher.start()
-            self.wait_until('the wait line', lambda: self.logged('credit-guard waiting'))
-            first.unlink()
-            time.sleep(0.05)
-            second.unlink()
-            self.wait_until('the wait-over line', lambda: self.logged('credit-guard wait over'))
-            unwatch.set()
-            watcher.join(timeout=5)
+            try:
+                self.wait_until('the wait line', lambda: self.logged('credit-guard waiting'))
+                # the watcher may have a record open, which refuses its removal on Windows
+                chief_run.credit_guard.windows().retry(first.unlink)
+                time.sleep(0.05)
+                chief_run.credit_guard.windows().retry(second.unlink)
+                self.wait_until('the wait-over line', lambda: self.logged('credit-guard wait over'))
+            finally:
+                unwatch.set()
+                watcher.join(timeout=5)
         self.assertEqual(self.texts(), [
             f'launcher: credit-guard waiting (session, weekly_all), next quota check '
             f'{chief_run.credit_guard.local_time(now + 30)}',
