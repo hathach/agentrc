@@ -487,11 +487,19 @@ def pause_notice(body):
     return GREPTILE_PAUSED in (body or '') or GREPTILE_CREDIT_PAUSE in (body or '')
 
 
+def pause_stands(body, at, reviews, now):
+    """Whether a pause notice posted at `at` still holds: until the date it says reviews resume (PAUSE_UNDATED after it
+    when it names none) or a newer Greptile review among `reviews`."""
+    until = resume_at(body, at) or at + PAUSE_UNDATED
+    return now < until and not any(not pause_notice(v.get('body')) and stamp(v['submitted_at']) > at for v in greptile_submitted(reviews))
+
+
 def by_greptile(x):
     return (x.get('user') or {}).get('login') == GREPTILE_BOT
 
 
 def greptile(head, checks, issue, reviews, event_at, now=None):
+    now = now or datetime.now(timezone.utc)
     runs = [c for c in checks if (c.get('app') or {}).get('slug') == greptile_check.APP and c.get('name') == greptile_check.CHECK]
     r, unordered = latest_run(runs, title=True)
     if unordered:
@@ -506,13 +514,13 @@ def greptile(head, checks, issue, reviews, event_at, now=None):
             kind = 'skipped'
         elif notice and GREPTILE_ERROR in body:
             kind = 'failed'
-        elif by_greptile(c) and pause_notice(body):
+        elif by_greptile(c) and pause_notice(body) and pause_stands(body, stamp(c['created_at']), reviews, now):
             kind = 'limited'
         else:
             continue
         refusals.append((kind, c['created_at'], f"comment {c['id']}", applies(c['created_at'], event_at)))
     for v in reviews:
-        if by_greptile(v) and pause_notice(v.get('body')):
+        if by_greptile(v) and pause_notice(v.get('body')) and pause_stands(v['body'], stamp(v['submitted_at']), reviews, now):
             refusals.append(('limited', v['submitted_at'], f"review {v['id']} on {(v.get('commit_id') or '')[:8]}", v.get('commit_id') == head))
     run_at = stamp((r or {}).get('started_at'))
     if r and run_at is None and any(fresh for *_, fresh in refusals):
@@ -539,7 +547,7 @@ def greptile(head, checks, issue, reviews, event_at, now=None):
         return record('greptile', 'settled', 'check run reports an error', ev, head, 'failed')
     below = greptile_check.threshold(r)
     if r['status'] == 'completed' and below == 'complete':
-        return below_threshold(head, r, title, reviews, ev, now or datetime.now(timezone.utc))
+        return below_threshold(head, r, title, reviews, ev, now)
     if r['status'] == 'completed' and r.get('conclusion') in FAILED_RUN and below is None:
         return record('greptile', 'settled', f"check run {r['conclusion']}", ev, head, 'failed')
     return record('greptile', 'unknown', f"check run {r['status']}/{r.get('conclusion')} with a summary this does not read", ev)
@@ -664,11 +672,7 @@ def greptile_paused(head, reviews, harvested, issue, now):
         return record('greptile', 'settled', 'paused notice on the head: Greptile did not review it', [f"review {v['id']} on {head[:8]}"], head, 'limited')
     c = max((c for c in issue if by_greptile(c) and pause_notice(c.get('body')) and stamp(c.get('created_at'))),
             key=lambda c: stamp(c['created_at']), default=None)
-    if c is None:
-        return None
-    at = stamp(c['created_at'])
-    until = resume_at(c['body'], at) or at + PAUSE_UNDATED
-    if now >= until or any(not pause_notice(v.get('body')) and stamp(v['submitted_at']) > at for v in greptile_submitted(reviews)):
+    if c is None or not pause_stands(c['body'], stamp(c['created_at']), reviews, now):
         return None
     return record('greptile', 'settled', f"paused notice on the PR at {c['created_at']}: no Greptile review since", [f"comment {c['id']}"], None, 'limited')
 

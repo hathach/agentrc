@@ -229,7 +229,7 @@ class SettleRules(unittest.TestCase):
         paused = review(bot, OLD, 'Greptile has paused reviews on this repository — it used its 50 free open-source review credits')
         self.assertEqual(harvest.greptile(HEAD, [], [], [paused], EVENT)['state'], 'absent', 'a review on an older commit settles nothing')
         paused['commit_id'] = HEAD
-        self.assertEqual(harvest.greptile(HEAD, [], [], [paused], EVENT)['kind'], 'limited')
+        self.assertEqual(harvest.greptile(HEAD, [], [], [paused], EVENT, minutes_after(EVENT, 90))['kind'], 'limited')
 
     def read_below(self, runs, reviews, minutes=3):
         return harvest.greptile(HEAD, runs, [], reviews, EVENT, minutes_after(CONCLUDED, minutes))
@@ -939,8 +939,30 @@ class RepositoryPause(unittest.TestCase):
         self.assertIn('until 2027-01-25T16:05:49Z (a billing period, as it names no resume date)', r['reason'])
         r, _ = self.read({498: []}, issue=[CREDIT_PAUSE | {'user': user('greptile-fan')}], now=now)
         self.assertEqual(r['state'], 'absent')
-        r = harvest.greptile(HEAD, [], [CREDIT_PAUSE], [], EVENT)
+        r = harvest.greptile(HEAD, [], [CREDIT_PAUSE], [], EVENT, now)
         self.assertEqual((r['state'], r['kind']), ('settled', 'limited'), 'on the head itself')
+
+    def test_a_pause_on_the_head_counts_only_while_it_stands(self):
+        at, within = '2026-11-09T18:01:03Z', datetime.fromisoformat('2026-11-30T23:59:59+00:00')
+        undated = harvest.GREPTILE_PAUSED + '.'
+        for shape, notice in (('comment', lambda body: ([comment(harvest.GREPTILE_BOT, body, at=at, id_=9)], [])),
+                              ('review', lambda body: ([], [greptile_review(HEAD, at=at, id_=1, body=body)]))):
+            for what, body, newer, now, stands in (
+                    ('in force', PAUSE_498, [], within, True),
+                    ('undated, in force', undated, [], within, True),
+                    ('credit pause, in force', CREDIT_PAUSE['body'], [], within, True),
+                    ('an older review', PAUSE_498, [greptile_review(OLD, at='2026-11-09T18:01:02Z', id_=2)], within, True),
+                    ('its resume date passed', PAUSE_498, [], datetime.fromisoformat('2026-12-01T00:00:00+00:00'), False),
+                    ('undated, a billing period on', undated, [], minutes_after(at, 31 * 24 * 60), False),
+                    ('credit pause, a billing period on', CREDIT_PAUSE['body'], [], minutes_after(at, 31 * 24 * 60), False),
+                    ('a newer review', PAUSE_498, [greptile_review(OLD, at='2026-11-09T19:00:00Z', id_=2)], within, False)):
+                issue, reviews = notice(body)
+                with self.subTest(what, shape=shape):
+                    r = harvest.greptile(HEAD, [], issue, reviews + newer, EVENT, now)
+                    self.assertEqual((r['state'], r['kind']), ('settled', 'limited') if stands else ('absent', None), r['reason'])
+                    run_ = greptile_run('completed', 'success', at='2026-11-09T18:00:00Z')
+                    r = harvest.greptile(HEAD, [run_], issue, reviews + newer, EVENT, now)
+                    self.assertEqual(r['state'], 'settled' if stands else 'reviewed', 'an ended pause leaves the check run to read')
 
     def test_a_newer_greptile_review_or_the_resume_date_ends_it(self):
         notice = greptile_review(OLD, at='2026-11-09T18:01:03Z', id_=1, body=PAUSE_498)
