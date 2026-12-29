@@ -75,7 +75,7 @@ class StateTransferTest(unittest.TestCase):
 
     def test_the_line_is_the_state_whole(self):
         code, out = self.run_script(self.file)
-        self.assertEqual((code, out), (0, {'digest': 'cd1574aa', 'state': STATE}))
+        self.assertEqual((code, out), (0, {'file': self.file, 'digest': 'cd1574aa', 'state': STATE}))
 
     def test_a_pinned_checkout_dir_is_read_against_this_worktree_and_sealed_apart_from_the_state(self):
         repo = self.dir / 'repo'
@@ -132,6 +132,7 @@ class StateTransferTest(unittest.TestCase):
             code, out = self.run_script(*argv)
             self.assertEqual(code, 2, argv)
             self.assertIn(message, out['error'], argv)
+            self.assertEqual(out.get('file'), None if message == 'usage' else argv[0], 'the file it was given (#742)')
 
     def at_size(self, size, unit):
         """A state whose compact ASCII JSON is exactly size bytes, padded with unit (its escaped form one size)."""
@@ -155,13 +156,13 @@ class StateTransferTest(unittest.TestCase):
                 at = self.dir / f'{what}.js'
                 state = self.at_size(transfer.PART, unit)
                 self.assertEqual(self.transfer(state, f'{what}.output', emit=at)[0], 0)
-                self.assertEqual(load(at)['line'], {'digest': 'x', 'state': state}, 'the line it always was')
+                self.assertEqual(load(at)['line'], {'file': str(self.dir / f'{what}.output'), 'digest': 'x', 'state': state})
                 self.assertLess(at.stat().st_size, transfer.PART + 1024, 'the wrapper adds a few hundred bytes')
                 state = self.at_size(600 * 1024, unit)
                 big = self.dir / f'{what}-big.js'
                 self.assertEqual(self.transfer(state, f'{what}-big.output', emit=big)[0], 0)
                 line = load(big)['line']
-                self.assertEqual(sorted(line), ['digest', 'parts'])
+                self.assertEqual(sorted(line), ['digest', 'file', 'parts'])
                 self.assertEqual(line['parts'], [f'{big}.part{n}.js' for n in range(1, len(line['parts']) + 1)])
                 self.assertGreater(len(line['parts']), 1)
                 pieces = []
@@ -178,11 +179,11 @@ class StateTransferTest(unittest.TestCase):
         parts = sorted(self.dir.glob('state.1.js.part*.js'))
         self.assertTrue(parts and all(p.stat().st_size < 524288 for p in parts), parts)
         self.assertEqual(self.transfer(self.at_size(transfer.MAX + 1, 'a'), 'over.output'),
-                         (2, {'error': f'state too large: {transfer.MAX + 1} bytes (max {transfer.MAX})'}))
+                         (2, {'error': f'state too large: {transfer.MAX + 1} bytes (max {transfer.MAX})', 'file': str(self.dir / 'over.output')}))
 
     def test_stdout_takes_a_state_of_any_size_whole(self):
         state = self.at_size(600 * 1024, 'a')
-        self.assertEqual(self.transfer(state, 'big.output'), (0, {'digest': 'x', 'state': state}))
+        self.assertEqual(self.transfer(state, 'big.output'), (0, {'file': str(self.dir / 'big.output'), 'digest': 'x', 'state': state}))
 
     @unittest.skipUnless(shutil.which('node'), 'needs Node.js')
     def test_a_part_already_there_is_never_overwritten_and_the_line_says_so(self):
@@ -190,7 +191,7 @@ class StateTransferTest(unittest.TestCase):
         there = self.dir / 'state.1.js.part2.js'
         there.write_text('stale')
         self.assertEqual(self.transfer(self.at_size(1024 * 1024, 'a'), 'big.output', emit=at)[0], 2)
-        self.assertEqual(load(at)['line'], {'error': f'cannot create {there}: File exists'})
+        self.assertEqual(load(at)['line'], {'error': f'cannot create {there}: File exists', 'file': str(self.dir / 'big.output')})
         self.assertEqual(there.read_text(), 'stale')
 
     @unittest.skipUnless(shutil.which('node'), 'needs Node.js')

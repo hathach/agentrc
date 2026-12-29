@@ -28,7 +28,8 @@ const REFUTED = { verdict: 'refuted', reason: 'no', severity: null, impact: null
 // lib/seal.py's claim does (`opts.beforeClaim(label, file)` changing its directory first), null a relay that died before
 // it wrote; the relay answers its exit. `opts.resume` is an earlier run's journal, answered
 // in order as the runtime's resume answers the unchanged prefix; `opts.emitDir` is facts.py emit-dir's directory,
-// else a new one, removed unless `opts.keepEmit`; `opts.dirAnswer(n)` answers the nth emit-dir run instead.
+// else a new one, removed unless `opts.keepEmit`; `opts.dirAnswer(n)` answers the nth emit-dir run instead;
+// `opts.typedAs(file)` is the file's path as the relay typed it, the script's self-name for it.
 async function run(args, stubs = {}, opts = {}) {
   const calls = []
   const logs = []
@@ -95,7 +96,7 @@ async function run(args, stubs = {}, opts = {}) {
       else if ((answer = claim(options.label, file)) === undefined) {
         const line = await stub(prompt, options)
         if (line !== null) {
-          writeFileSync(file, moduleOf(file, line))
+          writeFileSync(file, moduleOf(opts.typedAs ? opts.typedAs(file) : file, line))
           answer = { exit: line && line.error ? 2 : 0 }
         }
       }
@@ -590,6 +591,16 @@ test('an incremental review scoped from a base merge\'s synthetic base continues
     assert.deepEqual([result.status, result.reason], ['blocked', 'ledger-failed'], JSON.stringify(check.pins))
     assert.ok(!labels.some(l => l.startsWith('recheck:')))
   }
+})
+
+test('a line whose path its relay typed another way is this call\'s, one of another file is not (#735)', async () => {
+  const same = await run(BASE, {}, { typedAs: f => f.replace(/^\/([^/]+)\//, '/$1/.claude/..//') })
+  assert.equal(same.result.verdict?.event, 'APPROVE', same.result.detail)
+  const other = await run(BASE, {}, { typedAs: f => f.replace('/r1/', '/r1/../r2/') })
+  assert.equal(other.result.reason, 'check-failed')
+  assert.match(other.result.detail, /holds no line written for it$/)
+  const helper = (name) => /^const collapsed = [^]*?^const samePath = .*$/m.exec(readFileSync(new URL(`../workflows/${name}.js`, import.meta.url), 'utf8'))[0]
+  assert.equal(helper('pr-review'), helper('pr-babysit'), 'one rule in both workflows')
 })
 
 test('a ledger answer past 64 KiB crosses whole through one emitted file, every text exact, in every mode', async () => {

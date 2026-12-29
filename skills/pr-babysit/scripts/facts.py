@@ -46,7 +46,7 @@ IDE_DRIFT = re.compile(r'(?:.*/)?\.idea/')
 
 
 class Unusable(Exception):
-    pass
+    facts = {}  # what report() writes beside error
 
 
 @contextmanager
@@ -299,7 +299,7 @@ def report(collect, argv, seal=False, limits=False):
     try:
         facts = collect(argv)
     except Unusable as e:
-        return emit({'error': str(e), **({'rateLimit': e.limit} if limits and isinstance(e, RateLimited) else {})}, 2)
+        return emit({'error': str(e), **e.facts, **({'rateLimit': e.limit} if limits and isinstance(e, RateLimited) else {})}, 2)
     return emit(sealed(facts) if seal else facts, 0)
 
 

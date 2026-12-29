@@ -153,6 +153,20 @@ const emitDirOf = () => emitDir ??= agent(
   if (!dir) emitDir = null // only a directory is kept: the next relay, a retry included, asks again
   return dir
 })
+// A path a relay typed with `.`, `..` or doubled slashes in it names the same file (#735, pr-babysit.js's samePath): the
+// workflow loads each file by its own spelling, so what the check must still refuse is a line written for another one.
+// A relative path, a leading // and another case or drive never match.
+const collapsed = (path) => {
+  const root = /^(?:[A-Za-z]:)?\/(?!\/)/.exec(path)
+  if (!root) return null
+  const parts = []
+  for (const part of path.slice(root[0].length).split('/')) {
+    if (part === '..') parts.pop()
+    else if (part !== '' && part !== '.') parts.push(part)
+  }
+  return root[0] + parts.join('/')
+}
+const samePath = (a, b) => a === b || (typeof a === 'string' && collapsed(a) !== null && collapsed(a) === collapsed(b))
 const emitCount = new Map()
 // The command a relay runs: `cmd` with AGENTRC_EMIT naming `file` for it alone, exiting with its status.
 const emitCommand = (file, cmd) => PWSH ? `${PS_PRELUDE}$env:AGENTRC_EMIT=${psLit(file)}; ${cmd}; exit $LASTEXITCODE` : `AGENTRC_EMIT='${file}' ${cmd}`
@@ -173,7 +187,7 @@ const relay = async (label, phase, cmd) => {
   // failure, which relayOnce does not retry.
   const m = await workflow({ scriptPath: file }).catch(() => null)
   const refused = !!ran && ran.exit === EMIT_REFUSED
-  if (m && m.emit === file && m.line && typeof m.line === 'object' && !Array.isArray(m.line)) {
+  if (m && samePath(m.emit, file) && m.line && typeof m.line === 'object' && !Array.isArray(m.line)) {
     if (refused) log(`${label}: the line an earlier attempt of this call wrote, reloaded`)
     return m.line
   }

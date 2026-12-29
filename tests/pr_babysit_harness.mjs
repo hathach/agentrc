@@ -210,9 +210,9 @@ const conforms = (schema, value, at) => {
 }
 
 // The real state_transfer.py's line for a saved output holding `state`; under `emit`, the AGENTRC_EMIT file the relay
-// stub claimed, the line it writes there, its parts left beside it and the file left claimed for the stub to write.
+// stub claimed, the line it writes there as run on the file `asked`, its parts left beside it and the file left claimed for the stub to write.
 const STATE_TRANSFER = fileURLToPath(new URL('../skills/pr-babysit/scripts/state_transfer.py', import.meta.url))
-const transferOf = (state, emit) => {
+const transferOf = (state, emit, asked) => {
   const dir = mkdtempSync(join(tmpdir(), 'pr-babysit-state-'))
   try {
     const file = join(dir, 'w.output')
@@ -223,7 +223,7 @@ const transferOf = (state, emit) => {
     if (!emit) return JSON.parse(done.stdout.trim().split('\n').at(-1))
     const line = lineOf(emit)
     writeFileSync(emit, '')
-    return line
+    return { ...line, file: asked }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 
@@ -356,7 +356,7 @@ async function run(opts = {}) {
     if (label === 'state:load' || label === 'state:load.retry') {
       // The real state_transfer.py on a saved output holding opts.load, its parts written beside its file.
       if (opts.load instanceof Error) throw opts.load
-      return transferOf(opts.load, emitOf(prompt))
+      return transferOf(opts.load, emitOf(prompt), quotedAfter(/state_transfer\.py/)(prompt)[0])
     }
     if (label === 'preflight' || label === 'preflight.retry') {
       return patch({ ...PIN, head, prHead }, opts.preflight)
@@ -871,7 +871,8 @@ async function run(opts = {}) {
             // opts.killedAfter(label): the script was killed after its work, before its line; the relay lives to say so.
             else if (opts.killedAfter && opts.killedAfter(options.label)) answer = { exit: 137 }
             else {
-              writeFileSync(file, moduleOf(file, wrote))
+              // opts.typedAs(label, file): the relay typed the file's path another way, the script's self-name for it.
+              writeFileSync(file, moduleOf(opts.typedAs ? opts.typedAs(options.label, file) : file, wrote))
               answer = opts.lostAnswer && opts.lostAnswer(options.label) ? null : { exit: wrote.error ? 2 : 0 }
             }
           }
@@ -10545,6 +10546,42 @@ test('stateRef loads the saved state whole from the file state_transfer.py emits
   const spaced = await loadWith(state, { ...stateRef, outputFile: 'C:\\Users\\John Smith\\tasks\\w1.output' })
   assert.match(spaced.calls[0].prompt, /state_transfer\.py 'C:\/Users\/John Smith\/tasks\/w1\.output'` /)
   assert.equal(spaced.result.state.cyclesUsed, 2)
+})
+
+test('a line whose path its relay typed another way is this call\'s, one of another file is not (#735)', async () => {
+  const { state, stateRef } = await savedForLoad()
+  const typed = (typedAs) => run({ args: { yieldAfterCycle: true, maxCycles: 3, stateRef }, load: state, typedAs })
+  for (const as of [f => f.replace(/^\/([^/]+)\//, '/$1/.claude/../'), f => f.replace('/agentrc-emit/', '//agentrc-emit/./')]) {
+    const got = await typed((l, f) => as(f))
+    assert.deepEqual(got.labels.slice(0, 2), ['state:load', 'preflight'], got.result.detail)
+    assert.equal(got.result.state.cyclesUsed, 2, 'every later relay too')
+  }
+  for (const as of [f => f.replace('.js', '.jz'), f => f.replace('/r1/', '/r1/../r2/'), f => `/${f}`, f => f.slice(1), f => f.toUpperCase(), () => null]) {
+    const got = await typed((l, f) => as(f))
+    assert.deepEqual([got.result.reason, got.labels], ['state-transfer-failed', ['state:load', 'state:load.retry']])
+    assert.match(got.result.detail, /holds no line written for it$/)
+  }
+})
+
+test('a state:load whose relay mistyped the stateRef path is asked again, by another model (#742)', async () => {
+  const { state, stateRef } = await savedForLoad()
+  const off = '/tmp/tasks/w.output'
+  const missing = { error: `cannot read ${off}: No such file or directory`, file: off }
+  const once = await loadWith(state, stateRef, (l, a) => l === 'state:load' ? missing : a)
+  assert.deepEqual(once.labels.slice(0, 3), ['state:load', 'state:load.retry', 'preflight'])
+  assert.deepEqual(once.calls.slice(0, 2).map(c => c.model), ['haiku', 'sonnet'])
+  assert.equal(once.result.state.cyclesUsed, 2)
+  // Even a whole state is not the one asked for.
+  for (const answer of [() => missing, a => ({ ...a, file: off }), a => ({ ...a, file: null })]) {
+    const got = await loadWith(state, stateRef, onLoad(answer))
+    assert.deepEqual([got.result.reason, got.labels], ['state-transfer-failed', ['state:load', 'state:load.retry']])
+    assert.match(got.result.detail, /^the relay ran state_transfer\.py on .+, not on stateRef\.outputFile$/)
+  }
+  // Its own file's error is its answer, and a script older than the member reads as before.
+  const own = await loadWith(state, stateRef, onLoad(() => ({ error: 'the state in /tmp/tasks/w1.output has no digest', file: stateRef.outputFile })))
+  assert.deepEqual([own.labels, own.result.detail], [['state:load'], 'state_transfer.py: the state in /tmp/tasks/w1.output has no digest'])
+  const older = await loadWith(state, stateRef, onLoad(({ file, ...a }) => a))
+  assert.deepEqual(older.labels.slice(0, 2), ['state:load', 'preflight'])
 })
 
 test('a state whose cycles are spent loads, then stops before preflight', async () => {
