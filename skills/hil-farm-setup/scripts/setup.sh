@@ -3,8 +3,8 @@
 #   setup.sh install [--host FILE] [--inputs DIR]
 #                              base install: packages, users, sudo, ssh, firewall, tools, rig config (re-runnable)
 #   setup.sh update [--host FILE] [--inputs DIR] [TOOL...]
-#                              converge tools, firmware, udev rules and the environment on this farm.toml;
-#                              never users, sudo, ssh, firewall or the runner's registration
+#                              converge tools, the runners' package, firmware, udev rules and the environment on this
+#                              farm.toml; never users, sudo, ssh, firewall or the runner's registration
 #   setup.sh add-runner NAME --host FILE
 #                              add one runner to an installed host, disabled and unregistered; existing runners stay
 #   setup.sh runner <tinyusb|tinyuf2|arduino-tinyusb|nrf52-bootloader> <token>

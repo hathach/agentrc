@@ -556,11 +556,11 @@ class TestRunnerInstall(FarmCase):
         farm.install_tool('actions-runner', self.t, False)
         shutil.rmtree(self.dirs[1])
         bumped = dict(self.t, version='3')
-        with self.assertRaisesRegex(farm.FarmError, 'runner updates are not supported'):
+        with self.assertRaisesRegex(farm.FarmError, 'setup.sh update replaces it'):
             farm.install_tool('actions-runner', bumped, False)
         self.assertFalse(os.path.exists(self.dirs[1]))
         farm.install_tool('actions-runner', self.t, False)
-        with self.assertRaisesRegex(farm.FarmError, 'runner updates are not supported'):
+        with self.assertRaisesRegex(farm.FarmError, 'setup.sh update replaces it'):
             farm.install_tool('actions-runner', bumped, False)
 
     def test_an_interrupted_extraction_leaves_nothing_a_retry_refuses(self):
@@ -579,7 +579,7 @@ class TestRunnerInstall(FarmCase):
     def interrupt_and_retry(self, interrupt):
         with mock.patch.object(farm, 'install_runner', interrupt), self.assertRaises(KeyboardInterrupt):
             farm.install_tool('actions-runner', self.t, False)
-        with self.assertRaisesRegex(farm.FarmError, 'runner updates are not supported'):
+        with self.assertRaisesRegex(farm.FarmError, 'setup.sh update replaces it'):
             farm.install_tool('actions-runner', dict(self.t, version='3'), False)
         farm.install_tool('actions-runner', self.t, False)
         self.assertEqual(farm.verify_tool('actions-runner', self.t), [])
@@ -607,6 +607,120 @@ class TestRunnerInstall(FarmCase):
         with self.assertRaisesRegex(farm.FarmError, f'{self.dirs[0]} exists without a runner'):
             farm.install_tool('actions-runner', self.t, False)
         self.assertEqual(sorted(os.listdir(Path(self.dirs[0]).parent)), [Path(self.dirs[0]).name])
+
+
+class TestRunnerUpdate(FarmCase):
+    KEPT = {'.runner': 'registered', '.env': 'env', '_work/job': 'job', '_diag/log': 'log'}
+
+    def setUp(self):
+        super().setUp()
+        self.dirs = tuple(str(self.tmp / f'opt/actions-runner/{n}') for n in ('tinyusb', 'tinyuf2'))
+        p = mock.patch.object(farm, 'RUNNER_DIRS', self.dirs)
+        p.start()
+        self.addCleanup(p.stop)
+        self.old, self.new = self.pin('2'), self.pin('3')
+        farm.install_tool('actions-runner', self.old, False)
+        for d in map(Path, self.dirs):
+            for f, text in self.KEPT.items():
+                (d / f).parent.mkdir(exist_ok=True)
+                (d / f).write_text(text)
+            shutil.copy2(d / 'bin/runsvc.sh', d / 'runsvc.sh')
+        self.before = [self.tree(d) for d in self.dirs]
+
+    def pin(self, version, reports=None):
+        """A runner package whose every file names its version; like the real one, its check leaves a _diag."""
+        listener = f'#!/bin/sh\nmkdir -p "$(dirname "$0")/../_diag"\necho {reports or version}\n'
+        data = tar_bytes({'bin/Runner.Listener': (listener.encode(), 0o755),
+                          'bin/runsvc.sh': (version.encode(), 0o755), f'bin/only-in-{version}': (b'', 0o644),
+                          'config.sh': (version.encode(), 0o755)})
+        self.remote[f'https://example.test/{version}.tgz'] = data
+        return {'kind': 'runner', 'url': f'https://example.test/{version}.tgz', 'sha256': sha(data), 'version': version}
+
+    def tree(self, d):
+        return {str(p.relative_to(d)): p.read_text() for p in Path(d).rglob('*') if p.is_file()}
+
+    def update(self, t):
+        farm.install_tool('actions-runner', t, False, update=True)
+
+    def assert_updated(self):
+        for d in self.dirs:
+            tree = self.tree(d)
+            self.assertEqual({f: tree[f] for f in self.KEPT}, self.KEPT)
+            self.assertEqual([tree[f] for f in ('config.sh', 'bin/runsvc.sh', 'runsvc.sh')], ['3'] * 3)
+            self.assertIn('bin/only-in-3', tree)
+            self.assertNotIn('bin/only-in-2', tree)
+            self.assertEqual(os.listdir(Path(d, '_diag')), ['log'])
+        self.assertEqual(farm.verify_tool('actions-runner', self.new), [])
+        self.assert_no_leftovers()
+
+    def assert_no_leftovers(self):
+        self.assertEqual(sorted(os.listdir(Path(self.dirs[0]).parent)), ['tinyuf2', 'tinyusb'])
+
+    def test_replaces_the_package_and_keeps_the_rest(self):
+        self.update(self.new)
+        self.assert_updated()
+        with mock.patch.object(farm, 'update_runner', side_effect=AssertionError('verified: a no-op')):
+            self.update(self.new)
+
+    def test_an_unregistered_runner_gets_no_service_script(self):
+        for f in ('.runner', 'runsvc.sh'):
+            Path(self.dirs[0], f).unlink()
+        self.update(self.new)
+        self.assertFalse(Path(self.dirs[0], 'runsvc.sh').exists())
+
+    def test_a_missing_dir_is_filled(self):
+        shutil.rmtree(self.dirs[1])
+        self.update(self.new)
+        self.assertEqual(Path(self.dirs[1], 'config.sh').read_text(), '3')
+
+    def test_a_package_that_fails_its_check_changes_no_runner(self):
+        with self.assertRaisesRegex(farm.FarmError, "reports '9', not 4"):
+            self.update(self.pin('4', reports='9'))
+        self.assertEqual([self.tree(d) for d in self.dirs], self.before)
+        self.assert_no_leftovers()
+
+    def fail_renames(self, first, last):
+        """os.rename fails from its first-th call to its last-th, counted from here."""
+        real, count = os.rename, 0
+
+        def rename(src, dst):
+            nonlocal count
+            count += 1
+            if first <= count <= last:
+                raise OSError('disk')
+            real(src, dst)
+        return mock.patch.object(farm.os, 'rename', rename)
+
+    RENAMES = range(1, 7)   # a runner's bin, config.sh and runsvc.sh, each out and in
+
+    def test_a_failure_at_any_rename_puts_the_old_files_back(self):
+        for n in self.RENAMES:
+            with self.subTest(n=n):
+                with self.fail_renames(n, n), self.assertRaisesRegex(OSError, 'disk'):
+                    self.update(self.new)
+                self.assertEqual([self.tree(d) for d in self.dirs], self.before)
+                self.assert_no_leftovers()
+                self.assertEqual(farm.verify_tool('actions-runner', self.old), ['not installed (no receipt)'])
+        self.update(self.new)
+        self.assert_updated()
+
+    def test_a_retry_completes_what_a_kill_at_any_rename_left(self):
+        """Every rename from the n-th on failing, the rollback's too, leaves the files as a kill there would."""
+        root = Path(self.dirs[0]).parent
+        for n in self.RENAMES:
+            with self.subTest(n=n):
+                self.update(self.old)
+                with self.fail_renames(n, 99), self.assertRaises((OSError, farm.FarmError)) as c:
+                    self.update(self.new)
+                if n > 1:   # nothing had moved before the first
+                    self.assertRegex(str(c.exception), 'half updated.*old files in .*run the update again')
+                    kept = {**self.tree(next(root.glob('.tinyusb.*/old'))), **{
+                        f: t for f, t in self.tree(self.dirs[0]).items() if t != '3' and 'only-in-3' not in f}}
+                    self.assertEqual({f: kept.get(f) for f in ('config.sh', 'bin/runsvc.sh', 'runsvc.sh')},
+                                     dict.fromkeys(('config.sh', 'bin/runsvc.sh', 'runsvc.sh'), '2'))
+                self.assertNotEqual(farm.verify_tool('actions-runner', self.new), [])
+                self.update(self.new)
+                self.assert_updated()
 
 
 def keep_host_globals(case):
@@ -928,15 +1042,11 @@ class TestGuard(unittest.TestCase):
 class TestSelect(unittest.TestCase):
     cfg = {'tool': {'a': {'kind': 'release'}, 'r': {'kind': 'runner'}}}
 
-    def test_update_skips_runner(self):
-        self.assertEqual(list(farm.select(self.cfg, [], True)), ['a'])
-        self.assertEqual(list(farm.select(self.cfg, [], False)), ['a', 'r'])
-
-    def test_naming_runner_in_update_fails(self):
+    def test_select(self):
+        self.assertEqual(list(farm.select(self.cfg, [])), ['a', 'r'])
+        self.assertEqual(list(farm.select(self.cfg, ['r'])), ['r'])
         with self.assertRaises(farm.FarmError):
-            farm.select(self.cfg, ['r'], True)
-        with self.assertRaises(farm.FarmError):
-            farm.select(self.cfg, ['nope'], False)
+            farm.select(self.cfg, ['nope'])
 
 
 class TestReceipt(FarmCase):

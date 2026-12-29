@@ -10,7 +10,7 @@ included. A marker naming a job that never reached `complete` (a killed worker, 
 crash) is only a warning once that scan is clean: its board locks ended with its processes,
 and the next task on each board logs what it left as a failed cleanup (agentrc#464). It decides only at
 the next start, after the runner's orphan cleanup, which runs after every post step (runner
-v2.338.0 JobExtension.FinalizeJob). `complete` only marks its own job reached. Any doubt (an
+v2.339.1 JobExtension.FinalizeJob). `complete` only marks its own job reached. Any doubt (an
 unreadable or unsettled cgroup, no job id) refuses.
 
 Once it proceeds, `start` sweeps what earlier jobs left: every top-level /tmp entry and ~/.cache that
