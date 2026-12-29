@@ -54,11 +54,12 @@ that fails or runs out of that deadline, is judged as below: `pending` while the
 `unknown` once it exited on its own. An init that failed, a command still outstanding (timed
 out, interrupted, its connection lost or answered by a foreign server) or a reset run that
 failed gets no reset and no shutdown: the operation's cleanup is `pending` and its receipt
-names the server left running, for the caller's cleanup log. The one exception is an
-initialised FTDI session whose reset run failed and returned while its adapter is proven
-disconnected (adapter_gone): nothing it sends can
-reach the target, so it gets `shutdown` alone and its confirmed exit, the receipt closes with
-`targetReset: false`, and the operation still fails (a lost adapter otherwise leaves the server
+names the server left running, for the caller's cleanup log. Two exceptions. A reset run that
+answered success with a failed event hook (#734: the P4's reset-assert-post, its debug module answering
+dmstatus 0) is asked once more: when that one is clean the end goes on, and the operation still
+fails, by the first. An initialised FTDI session whose reset run failed and returned while its
+adapter is proven disconnected (adapter_gone): nothing it sends can reach the target, so it gets
+`shutdown` alone and its confirmed exit, the receipt closes with `targetReset: false`, and the operation still fails (a lost adapter otherwise leaves the server
 re-examining a dead handle for good). A server that exited on its own leaves cleanup `unknown`,
 even before its first answer and with an empty log: init starts with the process. There is no
 bare init/shutdown: examining a running app built with the end-of-stack watchpoint panics it,
@@ -912,6 +913,7 @@ def _record(step, answer, events) -> tuple:
     step['outcome'] = 'ok' if ok else 'error'
     if events:
         step['events'] = events
+        step['hookOnly'] = answered_ok and bool(_event_failures(step['log']))   # not a log that could not be read
         reason = '; '.join(events)
     elif ok or step['answer']:
         reason = step['answer']
@@ -1111,18 +1113,23 @@ class Session:
         return answer
 
     def end(self, deadline):
-        """The reviewed end by the monotonic `deadline`."""
+        """The reviewed end by the monotonic `deadline`; a reset run with a failed event hook is asked once more."""
         self.ending = True      # no interrupted end once reset run may be asked
         self.deadline = deadline
         ok, answer = self.ask('reset run')
         failed = None if ok else _Stop(f"'reset run' failed: {answer}")
         if failed and not self._lost_adapter():
-            raise failed
+            if not self.steps[-1].get('hookOnly'):
+                raise failed
+            try:
+                self.check('reset run')
+            except _Stop as stop:
+                raise _Stop(f'{failed}; asked again: {stop}', timed_out=stop.timed_out) from None
         self.steps.append({'cmd': 'shutdown', 'outcome': 'sent'})
         self.tcl.deadline = self.deadline
         _shutdown(self.tcl)
         if not esp_session.wait_exit(self.proc.pid, self.proc, max(self.deadline - time.monotonic(), 0)):
-            raise _Stop('openocd still runs after shutdown')
+            raise _Stop(f"{f'{failed}; ' if failed else ''}openocd still runs after shutdown")
         if failed:
             raise failed
         if self.proc.returncode:
@@ -1924,8 +1931,9 @@ def reset_openocd_esp(flasher: dict, *, workdir, timeout, openocd=None, retains_
     """Reset and run the chip through a managed session: init within `timeout` seconds, then the
     reviewed end, `reset run` and a confirmed shutdown within CLEANUP_TIMEOUT. init examines the
     cores, which panics a running app built with the end-of-stack watchpoint; the reset run
-    that follows reboots it. An init or a reset run that failed, a failed event hook included,
-    leaves the session pending instead. Refused without `retains_lock=True` (refusal).
+    that follows reboots it. An init or a reset run that failed, a failed event hook included
+    (after end's second try), leaves the session pending instead. Refused without
+    `retains_lock=True` (refusal).
     Returns hil_flash's Operation, as flash_openocd_esp without `segments`."""
     _admit_session(retains_lock)
     return _latched(flasher, lambda s: None, workdir=workdir, timeout=timeout, openocd=openocd)

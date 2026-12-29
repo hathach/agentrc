@@ -385,9 +385,9 @@ calling them from code; the rules an operator needs are below.
   anything else is refused before any access, and a consumer calls `refusal(retains_lock=True)` before its own
   preparatory sessions. Each operation is one session, bounded by its `timeout` (a flash with a ROM rewrite runs three
   within it), that is never killed (it starts without `hil_lock`'s `ENV_DROP`, so neither a CI job's end nor a
-  terminal's cleanup ends it): it ends with `reset run` and a confirmed shutdown, or leaves cleanup `pending` with the
-  session's receipt, which the caller logs as retained in the board's cleanup log, and no retry, restore or test of that
-  task may overlap it.
+  terminal's cleanup ends it): it ends with `reset run`, asked once more when only an event hook of it failed (the
+  operation still fails), and a confirmed shutdown, or leaves cleanup `pending` with the session's receipt, which the
+  caller logs as retained in the board's cleanup log, and no retry, restore or test of that task may overlap it.
 - `scripts/hil_openocd_esp.py pending --serial <usj> [--note TEXT]` prints what
   a USJ's pending record lists, each entry's kind, name and whether it ended,
   and the refusal, exiting 1 while one is pending; with `--note`, the reviewed
