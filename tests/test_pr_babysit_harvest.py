@@ -367,6 +367,11 @@ def limit_notice(countdown='39 minutes', text=TICKED_614):
     return text + '\n' + harvest.CR_RATE + f'\n> ## Review limit reached\n> **Next included review available in {countdown}.**'
 
 
+def too_many_notice(text=TICKED_614):
+    return text + '\n' + harvest.CR_RATE + ('\n\n> [!IMPORTANT]\n> ## Review skipped\n> \n> Too many files!\n> \n'
+                                             '> This PR contains 101 files, which is 1 over the limit of 100.\n')
+
+
 def revision(body, at, login='coderabbitai', typename='Bot', deleted=None):
     """One userContentEdits node as GitHub gives it: diff holds the whole body at that revision."""
     return {'editedAt': at, 'deletedAt': deleted, 'editor': {'__typename': typename, 'login': login}, 'diff': body}
@@ -475,6 +480,31 @@ class FailClosed(unittest.TestCase):
         c = dict(summary_614(posted), created_at='2026-12-05T18:30:00Z')
         self.assertEqual(harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [c], EVENT_614, lambda c: iter(posted))['retryAt'], '2026-12-05T19:00:00Z',
                          'a comment posted with the notice: introduced at its creation')
+
+    def test_a_too_many_files_notice_is_a_skip_and_never_a_rate_limit(self):
+        """#733: hathach/agentrc#731's comment 8057683003 at 2026-12-25T08:30:11Z, two minutes after a manual-review check run."""
+        reason = 'review skipped: too many files (101, limit 100)'
+        history = [revision(too_many_notice(), '2026-12-05T18:29:55Z'), *HISTORY_614[1:]]
+        after_limit = [revision(too_many_notice(), '2026-12-05T18:29:55Z'), revision(limit_notice(), '2026-12-05T18:00:00Z'),
+                       revision(SUMMARY_614, '2026-12-05T17:00:00Z')]
+        for what, h in (('edited in after the manual skip', history), ('a rate limit of an older push before it', after_limit)):
+            with self.subTest(what):
+                r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(h)], EVENT_614, lambda c: iter(h))
+                self.assertEqual((r['state'], r['kind'], r['reason'], r.get('retryAt')), ('settled', 'skipped', reason, None))
+        limited = status('success', 'Review rate limited', '2026-12-05T18:29:56Z')
+        r = harvest.coderabbit(HEAD, [limited], [], [summary_614(history)], EVENT_614, lambda c: iter(history))
+        self.assertEqual((r['kind'], r['reason'], r['sha']), ('skipped', reason, HEAD), 'the notice of a rate-limit status')
+        uncounted = [revision(too_many_notice().replace('101 files', 'more files'), '2026-12-05T18:29:55Z'), *HISTORY_614[1:]]
+        r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(uncounted)], EVENT_614, lambda c: iter(uncounted))
+        self.assertEqual((r['kind'], r['reason']), ('skipped', 'review skipped: too many files'))
+        # A real limit after the refusal still waits, from its own edit; so does one whose summary only quotes the words.
+        back = [revision(limit_notice(), '2026-12-05T18:40:00Z'), *history]
+        r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(back)], EVENT_614, lambda c: iter(back))
+        self.assertEqual((r['kind'], r['retryAt']), ('limited', '2026-12-05T19:19:00Z'))
+        quoted = [revision(limit_notice(text=TICKED_614 + '\nHandles "Too many files!" notices'), '2026-12-05T18:29:55Z'), *HISTORY_614[1:]]
+        self.assertEqual(harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(quoted)], EVENT_614, lambda c: iter(quoted))['kind'], 'limited')
+        done = status('success', 'Review completed', '2026-12-05T18:50:00Z')
+        self.assertEqual(harvest.coderabbit(HEAD, [done], [], [summary_614(history)], EVENT_614, lambda c: iter(history))['state'], 'reviewed')
 
     def test_an_edited_notice_is_dated_by_its_current_episode_and_countdown(self):
         again = [revision(limit_notice('20 minutes'), '2026-12-05T18:50:00Z'), revision(TICKED_614, '2026-12-05T18:45:00Z'), *HISTORY_614]
@@ -813,6 +843,9 @@ SEARCH = ('api', '-X', 'GET', 'search/issues', '-f', 'q=repo:o/r is:pr reviewed-
 # hathach/agentrc#498's review 5830338135, the one pause notice the repository got (#515).
 PAUSE_498 = ('Greptile has paused reviews on this repository \u2014 it used its 100 free open-source review credits for this billing period. '
              'Reviews resume automatically on December 1. To continue before then, an organization admin can keep reviews running.')
+CREDIT_PAUSE = comment('greptile-apps[bot]', "Your organization's open-source credits are used up. Approved open-source repositories resume "
+                       'when the next monthly credits arrive, or a billing admin can [let them use standard credits](https://x) to resume '
+                       'now.\n\n<!-- greptile-credit-pause:99e64249-e9cb-4714-8d4b-877faeb2b786 -->', at='2026-12-25T16:05:49Z', id_=8070654969)
 
 
 class RepositoryPause(unittest.TestCase):
@@ -878,6 +911,18 @@ class RepositoryPause(unittest.TestCase):
         self.assertEqual(r['state'], 'absent', 'a notice past its resume date needs no newer review ruled out')
         self.assertIn('ended 2026-12-01T00:00:00Z', r['reason'])
         self.assertFalse([c for c in calls if 'updated:>=' in c], 'nor the search for one')
+
+    def test_a_credit_pause_comment_settles_greptile_limited(self):
+        """#737: adafruit/tinyuf2#697's notice, by the hidden marker alone."""
+        self.assertNotIn(harvest.GREPTILE_PAUSED, CREDIT_PAUSE['body'])
+        now = datetime.fromisoformat('2026-12-26T00:00:00+00:00')
+        r, _ = self.read({498: []}, issue=[CREDIT_PAUSE], now=now)
+        self.assertEqual((r['state'], r['kind'], r['retryAt']), ('settled', 'limited', None))
+        self.assertIn('until 2027-01-25T16:05:49Z (a billing period, as it names no resume date)', r['reason'])
+        r, _ = self.read({498: []}, issue=[CREDIT_PAUSE | {'user': user('greptile-fan')}], now=now)
+        self.assertEqual(r['state'], 'absent')
+        r = harvest.greptile(HEAD, [], [CREDIT_PAUSE], [], EVENT)
+        self.assertEqual((r['state'], r['kind']), ('settled', 'limited'), 'on the head itself')
 
     def test_a_newer_greptile_review_or_the_resume_date_ends_it(self):
         notice = greptile_review(OLD, at='2026-11-09T18:01:03Z', id_=1, body=PAUSE_498)
@@ -1623,7 +1668,8 @@ class EndToEnd(unittest.TestCase):
                 ('pause on an older head', [paused | {'commit_id': OLD}], [], ('harvested', None)),
                 ('pause and a review', [paused, greptile_review(HEAD, id_=52)], [], ('harvested', None)),
                 ('pause and an inline comment', [paused], [inline], ('harvested', None)),
-                ('another author', [paused | {'user': user('hathach')}], [], ('harvested', None))):
+                ('another author', [paused | {'user': user('hathach')}], [], ('harvested', None)),
+                ('a login like it', [paused | {'user': user('greptile-fan')}], [], ('harvested', None))):
             with self.subTest(name):
                 answers = self.answers([HEAD])
                 answers['api --paginate --slurp repos/o/r/pulls/7/reviews?per_page=100'][0][0].extend(reviews)
@@ -1635,6 +1681,22 @@ class EndToEnd(unittest.TestCase):
                 if want[0] == 'settled':
                     self.assertEqual((g['sha'], g['evidence']), (HEAD, [f'review 51 on {HEAD[:8]}']))
                     self.assertIn(51, [c['commentId'] for c in got['comments']], 'the notice is still harvested')
+
+    def test_a_credit_pause_comment_outside_autorun_reads_settled_limited(self):
+        """#737: the notice is an issue comment, which names no head."""
+        now = datetime.fromisoformat('2026-12-26T00:00:00+00:00')
+        for name, issue, reviews, want in (
+                ('credit pause', [CREDIT_PAUSE], [], 'limited'),
+                ('credit pause after a review of an older head', [CREDIT_PAUSE], [greptile_review(OLD, at='2026-12-25T10:00:00Z', id_=52)], 'limited'),
+                ('a review since', [CREDIT_PAUSE], [greptile_review(OLD, at='2026-12-25T20:00:00Z', id_=52)], None),
+                ('a review of the head', [CREDIT_PAUSE], [greptile_review(HEAD, at='2026-12-25T10:00:00Z', id_=52)], None),
+                ('past its bound', [CREDIT_PAUSE | {'created_at': '2026-11-20T00:00:00Z'}], [], None),
+                ('another author', [CREDIT_PAUSE | {'user': user('greptile-fan')}], [], None)):
+            with self.subTest(name):
+                g = harvest.greptile_paused(HEAD, reviews, [], issue, now)
+                self.assertEqual(g and g['kind'], want, g)
+                if g:
+                    self.assertEqual((g['sha'], g['evidence']), (None, ['comment 8070654969']))
 
     def test_a_greptile_pause_reads_without_any_auto_run_artifact(self):
         answers = self.answers([HEAD])

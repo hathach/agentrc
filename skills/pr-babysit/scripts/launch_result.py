@@ -92,6 +92,9 @@ NOTHING_TO_REVIEW = ('CodeRabbit had nothing to review on {head} (its check run 
                      'launch made its review required for every head of this run')
 NOTHING_ASKS = ('the user comments `@coderabbitai full review` on the PR or accepts the head unreviewed, or a new head is pushed; '
                 'a relaunch helps only once CodeRabbit reviewed the head, or on a new head')
+TOO_MANY_FILES = 'CodeRabbit refused {head} ({reason}), and a coderabbitTrigger launch made its review required for every head of this run'
+TOO_MANY_ASKS = ('bring the PR within the file limit (split it, or change its base), or the user accepts the head unreviewed; '
+                 'waiting or relaunching on this head brings no review')
 # A request whose read failed before its claim posted nothing, and the state keeps the head's one retry (#425).
 GREPTILE_RETRY = ('Greptile has not reviewed the head: its request failed on a read before posting, so it posted nothing, and no '
                   'cycle was left to retry it; a relaunch asks Greptile once more on this head from the returned state, once any other '
@@ -257,8 +260,11 @@ def relaunch_ask(ask):
 
 
 def coderabbit_blocker(ask, head):
+    named = head[:7] if isinstance(head, str) and head else 'the head'
     if ask.get('nothingToReview') is True:
-        lead, user = NOTHING_TO_REVIEW.format(head=head[:7] if isinstance(head, str) and head else 'the head'), NOTHING_ASKS
+        lead, user = NOTHING_TO_REVIEW.format(head=named), NOTHING_ASKS
+    elif isinstance(ask.get('tooManyFiles'), str):
+        lead, user = TOO_MANY_FILES.format(head=named, reason=ask['tooManyFiles']), TOO_MANY_ASKS
     else:
         lead, user = CR_UNREVIEWED, USER_ASKS
     return f'{lead}; {relaunch_ask(ask)}' + ('' if ask.get('relaunchAsks') in ASKS else f': {user}')

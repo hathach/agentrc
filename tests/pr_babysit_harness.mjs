@@ -10291,6 +10291,23 @@ test('a failed CodeRabbit review gets one `@coderabbitai review` per head, waite
   assert.deepEqual(requests(plain.labels), [])
 })
 
+test('a PR over CodeRabbit\'s file limit is asked nothing, waits for nothing and stops with the count (#733)', async () => {
+  const reason = 'review skipped: too many files (101, limit 100)'
+  const over = await run({ args: { coderabbitTrigger: true, maxCycles: 4 }, reviews: quiet([skippedCr(reason)]) })
+  assert.deepEqual([over.result.reason, over.result.cycles], ['coderabbit-unreviewed', 1])
+  assert.deepEqual([triggers(over.labels), requests(over.labels)], [[], []])
+  assert.deepEqual(over.result.coderabbitAsk, { relaunchAsks: null, asked: [], tooManyFiles: reason })
+  // The wait after an earlier ask ends with it.
+  let n = 0
+  const asked = await run({ args: { coderabbitTrigger: true, maxCycles: 4 }, reviewsPerCycle: () => quiet([++n === 1 ? skippedCr() : skippedCr(reason)]) })
+  assert.deepEqual([asked.result.reason, asked.result.cycles, triggers(asked.labels)], ['coderabbit-unreviewed', 2, ['crtrigger#1']])
+  // So does a turn waited for among the host's launches.
+  n = 0
+  const turn = await run({ args: { coderabbitTrigger: true, maxCycles: 4 }, reviewsPerCycle: () => quiet([++n === 1 ? limitedCr(at(60)) : skippedCr(reason)]) })
+  assert.deepEqual([turn.result.reason, requests(turn.labels)], ['coderabbit-unreviewed', []])
+  assert.ok(turn.labels.some(l => l.startsWith('crleave#')), turn.labels.join())
+})
+
 // harvest.py's reading of a CodeRabbit check run skipped as "No files to review".
 const noFilesCr = () => bot('coderabbit', { state: 'settled', kind: 'skipped', evidence: ['check run completed/skipped'], reason: 'check run skipped: No files to review' })
 

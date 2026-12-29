@@ -2638,6 +2638,9 @@ const reviewFailed = (cr) => cr.state === 'settled' && cr.kind === 'failed'
 // asked once, for a full review (an incremental `review` answers the same skip), never read as reviewed.
 const NO_FILES_SKIP = /^check run skipped: no files to review/i
 const nothingToReview = (cr) => cr.state === 'settled' && cr.kind === 'skipped' && NO_FILES_SKIP.test(cr.reason)
+// harvest.py's reading of a PR over CodeRabbit's file limit (#733): no ask and no wait brings a review of this head.
+const TOO_MANY_FILES = /^review skipped: too many files/i
+const tooManyFiles = (cr) => cr.state === 'settled' && cr.kind === 'skipped' && TOO_MANY_FILES.test(cr.reason)
 // Manual skips get one tick and one fallback per head, a failed review (#499) or a skip with nothing to review one request
 // per head; a rate limit gets a request each reset window.
 const coderabbitAskable = (cr, clock) => {
@@ -2677,6 +2680,7 @@ const triggerCodeRabbit = async (cycle, r, bots, ended, held) => {
   if (holdsTurn(reviewClock) && (cr.state === 'reviewed' || (cr.state === 'settled' && !limited(cr) && !manual && !reviewFailed(cr) && !nothingToReview(cr)))) {
     return giveUpTurn(cycle, reviewClock)
   }
+  if (tooManyFiles(cr)) return // an earlier ask's wait included
   // Once per head, whatever the outcome: a failed tick is not retried into a storm. Without the switch, only an earlier ask is waited on.
   if (coderabbitTrigger && coderabbitAskable(cr, reviewClock) === 'tick') {
     if (triesSpent('tick') || askAhead(cr, r)) return
@@ -2775,7 +2779,7 @@ const coderabbitAskOf = (cr) => {
   const ends = waitEnds(clock)
   const pastWait = !!(read && read.bots.bots.some(b => b.bot === 'coderabbit' && b.waitSpent)) || next > ends
   const wait = { ...(pastWait ? { pastWait: true } : {}), ...(Number.isFinite(ends) ? { waitEnds: isoSeconds(ends) } : {}) }
-  return { relaunchAsks, asked, ...(nothingToReview(cr) ? { nothingToReview: true } : {}),
+  return { relaunchAsks, asked, ...(nothingToReview(cr) ? { nothingToReview: true } : tooManyFiles(cr) ? { tooManyFiles: cr.reason } : {}),
     ...(limited(cr) ? { nextAt: Number.isFinite(next) ? isoSeconds(next) : null, ...wait }
       : deferredAsk ? { deferred: true, ...(clock.askRefused ? { refused: true } : {}), nextAt: clock.askAt, ...wait }
         : relaunchAsks === 'request' ? { retryAt: cr.retryAt } : {}) }

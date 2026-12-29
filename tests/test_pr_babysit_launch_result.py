@@ -597,6 +597,12 @@ class LaunchResultTest(unittest.TestCase):
                                     'relaunch will not ask CodeRabbit on this head: the user comments `@coderabbitai full review` on the '
                                     'PR or accepts the head unreviewed, or a new head is pushed; a relaunch helps only once CodeRabbit '
                                     'reviewed the head, or on a new head'])
+        over = {'relaunchAsks': None, 'asked': [], 'tooManyFiles': 'review skipped: too many files (101, limit 100)'}
+        self.assertEqual(self.run_it(stopped(over))[1]['blockers'], [
+            'CodeRabbit refused aaaaaaa (review skipped: too many files (101, limit 100)), and a coderabbitTrigger launch made its review '
+            "required for every head of this run; nothing in CodeRabbit's state is ours to ask, so a relaunch will not ask CodeRabbit on "
+            'this head: bring the PR within the file limit (split it, or change its base), or the user accepts the head unreviewed; '
+            'waiting or relaunching on this head brings no review'])
         # An incremental ask (after a failed review) that met a no-files skip names the command it sent.
         earlier = {'relaunchAsks': None, 'asked': [{'ask': 'request', 'at': '2026-11-23T08:40:00Z', 'requests': 1}],
                    'nothingToReview': True}
