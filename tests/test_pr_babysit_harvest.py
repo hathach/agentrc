@@ -506,6 +506,24 @@ class FailClosed(unittest.TestCase):
         done = status('success', 'Review completed', '2026-12-05T18:50:00Z')
         self.assertEqual(harvest.coderabbit(HEAD, [done], [], [summary_614(history)], EVENT_614, lambda c: iter(history))['state'], 'reviewed')
 
+    def test_tied_notices_of_different_kinds_are_unknown_in_either_order(self):
+        at, bot = '2026-09-25T09:30:00Z', 'coderabbitai[bot]'
+        run_ = {'id': 11, 'name': 'CodeRabbit', 'status': 'completed', 'conclusion': 'neutral', 'started_at': '2026-09-25T09:29:00Z',
+                'completed_at': '2026-09-25T09:30:01Z', 'output': {'title': 'Review rate limited'}}
+        files = comment(bot, too_many_notice(), at=at, id_=3)
+        for what, body in (('with a countdown', limit_notice()), ('without one', harvest.CR_RATE + '\n> ## Review limit reached')):
+            rate = comment(bot, body, at=at, id_=4)
+            for path, statuses, checks in (('fresh', [], []), ('status', [status('success', 'Review rate limited', '2026-09-25T09:30:01Z')], []),
+                                           ('run', [], [run_])):
+                for issue in ([files, rate], [rate, files]):
+                    with self.subTest(what, path=path, first=issue[0]['id']):
+                        r = harvest.coderabbit(HEAD, statuses, checks, issue, EVENT)
+                        self.assertEqual((r['state'], r['kind'], r['retryAt']), ('unknown', None, None), r['reason'])
+                        self.assertIn('share 2026-09-25T09:30:00Z and read differently', r['reason'])
+                newer = dict(rate, id=5, created_at='2026-09-25T09:30:01Z', updated_at='2026-09-25T09:30:01Z')
+                with self.subTest(what, path=path, newest='a rate limit alone'):
+                    self.assertEqual(harvest.coderabbit(HEAD, statuses, checks, [files, rate, newer], EVENT)['kind'], 'limited')
+
     def test_an_edited_notice_is_dated_by_its_current_episode_and_countdown(self):
         again = [revision(limit_notice('20 minutes'), '2026-12-05T18:50:00Z'), revision(TICKED_614, '2026-12-05T18:45:00Z'), *HISTORY_614]
         r = harvest.coderabbit(HEAD, [], [SKIP_RUN_614], [summary_614(again)], EVENT_614, lambda c: iter(again))

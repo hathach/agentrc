@@ -265,6 +265,8 @@ def coderabbit(head, statuses, checks, issue, event_at, history=None):
             [stamp(x.get('completed_at') or x.get('started_at')) for x in checks if x.get('name') == 'CodeRabbit']
         floor = max([t for t in (event_at and stamp(event_at), *(t for t in dated if t and t < at)) if t], default=None)
         paired = [c for c in rate if stamp(c['updated_at']) >= at or (floor is not None and stamp(c['updated_at']) > floor)]
+        if why := mixed_kinds(paired):
+            return record('coderabbit', 'unknown', f'rate-limit notices: {why}', ev)
         notice, why = newest_reading(paired, 'updated_at', retry_at)
         reason = s.get('description') if by_status else f"check run: {(run_.get('output') or {}).get('title')}"
         return limited_record(reason, notice, why, ev, head, at)
@@ -298,6 +300,8 @@ def coderabbit(head, statuses, checks, issue, event_at, history=None):
         return record('coderabbit', 'unknown', 'a rate-limit notice, and the head event time is unknown', [*ev, f"comment {rate[0]['id']}"])
     fresh = [c for c in rate if c['created_at'] == c['updated_at'] and applies(c['created_at'], event_at)] + dated
     if fresh:
+        if why := mixed_kinds(fresh):
+            return record('coderabbit', 'unknown', f'rate-limit notices: {why}', ev)
         # Ordered by when each limit was proven: a dated notice's updated_at is its renewal, its created_at only placed it.
         limited, why = newest_reading(fresh, 'updated_at', retry_at)
         return limited_record('rate-limited after the head event', limited or fresh[0], why, ev, None)
@@ -343,6 +347,11 @@ def countdown(body):
 def notice_kind(body):
     """'files' for a body holding CodeRabbit's too-many-files notice, 'rate' for its rate-limit notice, else None."""
     return None if CR_RATE not in body else 'files' if CR_TOO_MANY.search(body) else 'rate'
+
+
+def mixed_kinds(notices):
+    """Why no one notice_kind reads from the newest of these notices, tied; '' when one does."""
+    return newest_reading(notices, 'updated_at', lambda c: notice_kind(c['body']))[1]
 
 
 def dated_notice(c, revisions):
