@@ -193,12 +193,13 @@ def node_ready(dev):
 
 
 def wait_back(port, serial, timeout):
-    """Wait for the probe in RV mode at `port`, its usbfs node openable."""
+    """Wait for the probe at `port`, its usbfs node openable, in RV or DAP mode: it keeps the mode it was switched to
+    (WCH-LinkUserManual V2.7 §1.2), and which one an update from DAP mode comes back in was never observed (#684)."""
     deadline = time.monotonic() + timeout
-    what = f'RV-mode probe{"" if serial is None else " " + serial}'
+    what = f'RV/DAP-mode probe{"" if serial is None else " " + serial}'
     while True:
         back = [d for d in usb_devices()
-                if d['port'] == port and d['mode'] == 'rv' and (serial is None or d['serial'] == serial)]
+                if d['port'] == port and d['mode'] in ('rv', 'dap') and (serial is None or d['serial'] == serial)]
         if any(node_ready(d) for d in back):
             return
         if time.monotonic() >= deadline:
