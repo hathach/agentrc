@@ -697,7 +697,17 @@ class Record(unittest.TestCase):
                  ([('alice', block({'end': self.end, 'items': [item], 'by': 'x'}))], 'report: unknown field by'),
                  ([('alice', block({'end': self.end, 'items': [dict(item, result='skipped')]}))],
                   "report.items[0].result: 'skipped' is not one of fail, pass"),
-                 ([('alice', block({'end': self.end, 'items': [item, item]}))], 'report.items: id suite used 2 times')]
+                 ([('alice', block({'end': self.end, 'items': [item, item]}))], 'report.items: id suite used 2 times'),
+                 ([('alice', block({'end': self.end, 'pass': {'run 1': ['suite'], 'run 2': ['suite']}}))],
+                  'report.items: id suite used 2 times'),
+                 ([('alice', block({'end': self.end, 'pass': {'run 1': ['suite']}, 'items': [dict(item, result='fail')]}))],
+                  'report.items: id suite used 2 times'),
+                 ([('alice', block({'end': self.end, 'pass': {'': ['suite']}}))], 'report.items[0].ref'),
+                 ([('alice', block({'end': self.end, 'pass': {'run 1': [['suite']]}}))], 'report.items[0].id'),
+                 ([('alice', block({'end': self.end, 'pass': {'run 1': ['suite']}, 'by': 'x'}))], 'report: unknown field by'),
+                 # a malformed newest block is an invalid report, never passed over for an older one
+                 *(([('alice', validation(self.end, ('suite', 'pass'))), ('alice', block({'end': self.end, 'pass': bad}))],
+                    'report: unknown field pass') for bad in (['suite'], {'run 1': 'suite'}, {'': [], 'run 1': ['suite']}, None))]
         for ref in ({}, {'ref': None}, {'ref': ''}, {'ref': {'run': 1}}):
             bad = {k: v for k, v in item.items() if k != 'ref'} | ref
             cases.append(([('alice', block({'end': self.end, 'items': [bad]}))], 'report.items[0]'))
@@ -902,6 +912,29 @@ class Record(unittest.TestCase):
         self.assertIn(f'**validation FAILED on `{self.end[:12]}`: suite**', out)
         self.hub.comment('o/r', 7, 'alice', out)
         self.assertStatus('provisional', 'suite is fail')
+
+    def test_a_report_groups_its_passes_by_ref_and_fits_hundreds_of_items(self):
+        # #674: tinyusb's 865 items, 92,673 characters listed singly.
+        ids = [f'hil-stm32h743nucleo-DMA-device.audio_test_freertos_{n}' for n in range(900)]
+        expected = [{'id': i, 'check': 'c', 'kind': 'hardware' if n else 'software', 'source': 's', 'status': 'covered', 'ref': 'r'}
+                    for n, i in enumerate(ids)]
+        self.audit(validation={'expected': expected})
+        self.hub.comments[('o/r', 7)].clear()
+        items = [{'id': i, 'result': 'pass', 'ref': f'CI run {n % 3}'} for n, i in enumerate(ids)]     # refs interleaved
+        self.assertGreater(len(json.dumps(items)), audit.COMMENT_LIMIT)
+        code, out, err = self.report(items)
+        self.assertEqual(code, 0, err)
+        self.assertLessEqual(len(out), audit.COMMENT_LIMIT)
+        [block] = audit.report_blocks(out)
+        self.assertCountEqual(block['items'], items)
+        self.hub.comment('o/r', 7, 'alice', out)
+        self.assertStatus('complete')
+        failed = [dict(items[0], result='fail', ref='CI run 7'), *items[1:]]
+        code, out, err = self.report(failed)
+        self.assertEqual(code, 0, err)
+        self.assertCountEqual(audit.report_blocks(out)[0]['items'], failed)
+        self.hub.comment('o/r', 7, 'alice', out)
+        self.assertStatus('provisional', f'{ids[0]} is fail')
 
     def test_an_oversized_report_is_cut_above_its_block(self):
         self.audit(outcome='word ' * 14000)
