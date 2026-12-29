@@ -1698,7 +1698,8 @@ class BaseImage(Base):
         base, scripts = self.base(), self.sessions('stopped', '')
         self.A.flash.jlink_verify_differs.return_value = 'verifybin b-1000.bin,0x1000'
         self.assertEqual(H.ensure_base(self.flasher, base, self.dir, mock.Mock()), '')
-        self.assertEqual(scripts()[1], ['halt', 'loadfile b.hex 0 noreset', 'verifybin b-1000.bin,0x1000'])
+        # #732: a reset in the same session, before the base can protect its flash again
+        self.assertEqual(scripts()[1], ['r', 'halt', 'loadfile b.hex 0 noreset', 'verifybin b-1000.bin,0x1000'])
         self.assertEqual(base['state'], 'rewritten: the run at 0x1000 differed')
         self.sessions('stopped', 'loadfile failed')
         self.assertEqual(H.ensure_base(self.flasher, self.base(), self.dir, mock.Mock()),
