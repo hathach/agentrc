@@ -46,4 +46,5 @@ mechanics, each with its usage at the top. This page is what to decide around th
   start, once the named record is readable again or the named cause is fixed. An entry it kept is cleanup evidence,
   cleared only by the owning project's recovery, never by hand.
 - A tool whose new install fails its check is not switched; the old one keeps serving. Report the check's output
-  rather than retrying with `--force`. The runners' package then reads as not installed until an `update` completes.
+  rather than retrying with `--force`. A runner update that fails after its download leaves the runners' package
+  reading as not installed until an `update` completes; another tool's failure does not.
