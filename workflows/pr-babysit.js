@@ -495,12 +495,13 @@ if (args.stateRef != null) {
   }
   // state_transfer.py emits the saved state whole. Read-only: a load that brought no line back gets one fresh attempt,
   // unless its script could not claim its file; a line, a refusal or a digest that does not match, is that file's answer.
-  // A line naming another file answers for that one, the relay having mistyped the path (#742): no line of this one.
+  // A line naming another file answers for that one, the relay having mistyped the path (#742): no line of this one. Nor
+  // is an error under another spelling of this one: through a missing directory it reads as no such file.
   // The retry is another model's: haiku repeated its mis-copy of one path in every call of two runs.
   const load = async (label, model) => {
     const got = await emitted(`${IN_CHECKOUT}Editing nothing, ${runExactly(`${STATE_SCRIPT} '${file}'`)}`,
       { label, phase: 'Triage', agentType: 'relay', model, effort: 'low' })
-    if (!got.line || got.line.file === undefined || got.line.file === file) return got
+    if (!got.line || got.line.file === undefined || got.line.file === file || (samePath(got.line.file, file) && !got.line.error)) return got
     const why = `the relay ran state_transfer.py on ${JSON.stringify(got.line.file)}, not on stateRef.outputFile`
     log(`${label}: ${why}`)
     return { why }

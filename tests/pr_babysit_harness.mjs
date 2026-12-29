@@ -10584,6 +10584,26 @@ test('a state:load whose relay mistyped the stateRef path is asked again, by ano
   assert.deepEqual(older.labels.slice(0, 2), ['state:load', 'preflight'])
 })
 
+test('a state:load of the right file under another spelling is taken, its error asked again (#742)', async () => {
+  const { state, stateRef } = await savedForLoad()
+  for (const file of ['/tmp/tasks/./w1.output', '/tmp//tasks/w1.output', '/tmp/tasks/x/../w1.output']) {
+    const loaded = await loadWith(state, stateRef, onLoad(a => ({ ...a, file })))
+    assert.deepEqual(loaded.labels.slice(0, 2), ['state:load', 'preflight'], file)
+    assert.equal(loaded.result.state.cyclesUsed, 2)
+    // A spelling through a missing directory reads ENOENT, though the file is there.
+    const missing = { error: `cannot read ${file}: No such file or directory`, file }
+    const again = await loadWith(state, stateRef, (l, a) => l === 'state:load' ? missing : a)
+    assert.deepEqual(again.labels.slice(0, 3), ['state:load', 'state:load.retry', 'preflight'], file)
+    assert.equal(again.result.state.cyclesUsed, 2)
+    const forged = await loadWith(state, stateRef, onLoad(a => ({ ...a, file, digest: '00000000' })))
+    assert.deepEqual([forged.labels, forged.result.detail], [['state:load'], 'the loaded state does not match stateRef.digest'])
+  }
+  for (const file of ['/tmp/tasks/../w1.output', '/tmp/tasks/./w2.output', '//tmp/tasks/w1.output']) {
+    const other = await loadWith(state, stateRef, onLoad(a => ({ ...a, file })))
+    assert.deepEqual([other.result.reason, other.labels], ['state-transfer-failed', ['state:load', 'state:load.retry']], file)
+  }
+})
+
 test('a state whose cycles are spent loads, then stops before preflight', async () => {
   const { state, stateRef } = await savedForLoad()
   const stopped = await run({ args: { yieldAfterCycle: true, maxCycles: 1, stateRef }, load: state })
