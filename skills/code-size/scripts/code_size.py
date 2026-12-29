@@ -95,9 +95,10 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', '..', 'lib'))
+from stops import held_stops  # noqa: E402
 import windows  # noqa: E402
 
-FILES = ('lib/windows.py',)   # imported from the checkout's lib/
+FILES = ('lib/stops.py', 'lib/windows.py')   # imported from the checkout's lib/
 PROFILE_API = 1   # bump on a change a project profile must follow; main() refuses a profile following another
 WINDOWS = os.name == 'nt'
 if WINDOWS:
@@ -989,11 +990,16 @@ def run(cmd, timeout=None):
     if WINDOWS:
         return _run_nt(cmd, timeout)
     # a group of its own, so a stop reaches what a wrapper (a project's build script) started, not only the wrapper
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                          encoding='utf-8', errors='replace') as proc:
-        try:
-            out, err = proc.communicate(timeout=timeout)
-        except BaseException as stopped:
+    proc = None
+    try:
+        with held_stops():      # a stop during Popen is raised here, where proc names what it forked
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                                    encoding='utf-8', errors='replace')
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException as stopped:
+        if proc is None:
+            raise
+        with proc:
             # SIGTERM lets ninja stop its jobs, which it runs in process groups of their own;
             # a descendant can outlive the SIGKILL holding the pipes open, so stop reading then
             for sig, wait in ((signal.SIGTERM, TERMINATE_GRACE), (signal.SIGKILL, KILL_DRAIN)):
@@ -1006,9 +1012,9 @@ def run(cmd, timeout=None):
                     out, err = ((b or b'').decode(errors='replace') for b in (e.stdout, e.stderr))
             with contextlib.suppress(ProcessLookupError):  # what ignored SIGTERM may outlive the command
                 os.killpg(proc.pid, signal.SIGKILL)
-            if not isinstance(stopped, subprocess.TimeoutExpired):
-                raise
-            return _timed_out(cmd, timeout, out, err)
+        if not isinstance(stopped, subprocess.TimeoutExpired):
+            raise
+        return _timed_out(cmd, timeout, out, err)
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out, stderr=err)
 
 
@@ -1021,10 +1027,14 @@ def _run_nt(cmd, timeout):
     # decoded as Popen's text mode would: UTF-8 with replacement, universal newlines
     with tempfile.TemporaryFile('w+', encoding='utf-8', errors='replace') as out, \
             tempfile.TemporaryFile('w+', encoding='utf-8', errors='replace') as err:
-        proc = subprocess.Popen(cmd, stdout=out, stderr=err)
+        proc = None
         try:
+            with held_stops():
+                proc = subprocess.Popen(cmd, stdout=out, stderr=err)
             proc.communicate(timeout=timeout)
         except BaseException as stopped:
+            if proc is None:
+                raise
             with contextlib.suppress(OSError):  # the stop being handled outranks a failed kill
                 windows.kill_tree(proc, TASKKILL_S + KILL_DRAIN, total=True)   # ninja's compilers too
             if not isinstance(stopped, subprocess.TimeoutExpired):
