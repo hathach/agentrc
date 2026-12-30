@@ -129,6 +129,14 @@ def users(d):
     return found
 
 
+def still_at(d, at):
+    """Whether the path d is still the directory open at `at`."""
+    try:
+        return os.path.samestat(os.fstat(at), os.stat(d, follow_symlinks=False))
+    except FileNotFoundError:
+        return False
+
+
 def claim(records, newest):
     """Make an attempt that was never launched unlaunchable: hil_remote_core's launch refuses a claimed one. The claim
     takes the attempt's age, so a trim that fails half way is tried again tomorrow."""
@@ -152,8 +160,9 @@ def drop(at):
 
 
 def trim(d, delete, now):
-    """The files and bytes that go from the attempt d, or went with delete; Skip when it is not one to trim. Every
-    step works in the directory opened first, whatever its path names later."""
+    """The files and bytes that go from the attempt d, or went with delete; Skip when it is not one to trim. Files
+    are checked and dropped in the directory opened first; its mounts and users are looked up by path, so that must
+    still name it after both."""
     held, oldest = [], (now - DAYS * 86400) * 10**9
     try:
         at = opened(d, held)
@@ -177,6 +186,8 @@ def trim(d, delete, now):
             raise Skip(f'{mounts[0]} is mounted')
         if using := users(d):
             raise Skip(f'in use by {", ".join(using)}')
+        if not still_at(d, at):
+            raise Skip('moved while it was checked')
         if delete:
             claim(records, newest)
             drop(at)

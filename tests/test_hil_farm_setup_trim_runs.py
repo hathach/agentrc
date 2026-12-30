@@ -283,18 +283,33 @@ class TestInUse(TrimCase):
 
 class TestReplaced(TrimCase):
     """The path of an attempt changes under the trim: what is there then is not what was checked."""
-    def test_only_the_attempt_that_was_checked_is_trimmed(self):
-        d, new = self.attempt(), self.attempt('proj/new', age=time.time())
-        real = T.users
+    def assert_skipped_when_moved(self, *replacement):
+        """The attempt proj/a1 moves away, and replacement to its path, between its checks and the process scan."""
+        d, moved = self.root / 'proj/a1', self.root / 'proj/moved'
+        before, real = self.files(d), T.users
 
-        def swap(path):
-            d.rename(self.root / 'proj/moved')
-            new.rename(d)
+        def move(path):
+            d.rename(moved)
+            for new in replacement:
+                new.rename(d)
             return real(path)
-        with mock.patch.object(T, 'users', swap):
-            self.run_trim()
-        self.assertTrue((d / 'build/hil/a.elf').exists() and (d / 'src/main.c').exists())
-        self.assertFalse((self.root / 'proj/moved/build/hil/a.elf').exists())
+        with mock.patch.object(T, 'users', move):
+            rc, out, err = self.run_trim()
+        self.assertEqual((rc, self.files(moved)), (0, before), out + err)
+        self.assertIn('skip  proj/a1: moved while it was checked', out)
+
+    def test_an_attempt_replaced_under_the_checks_is_left_whole(self):
+        d, new = self.attempt(), self.attempt('proj/new').rename(self.tmp / 'new')
+        before = self.files(new)
+        self.assert_skipped_when_moved(new)
+        self.assertEqual(self.files(d), before)
+
+    def test_an_attempt_moved_away_with_a_process_in_it_is_left_whole(self):
+        d = self.attempt()
+        p = subprocess.Popen(['sleep', '60'], cwd=d / 'build')
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.see(p.pid)
+        self.assert_skipped_when_moved()
 
     def test_a_linked_records_dir_never_leads_to_another_attempt(self):
         d, other = self.attempt(), self.attempt('proj/a2', age=time.time())
