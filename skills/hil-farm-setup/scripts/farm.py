@@ -12,7 +12,7 @@
   farm.py guard                     fail unless every runner is stopped and no job runs
   farm.py trusted PATH...           fail when a non-root user could replace anything on the way to a PATH
   farm.py install [--force] [--inputs DIR] [TOOL...]   fresh install: every tool when none is named
-  farm.py update [--force] [--inputs DIR] [TOOL...]    same, but never the runner; refuses while a runner runs
+  farm.py update [--force] [--inputs DIR] [TOOL...]    same, and replaces the runners' package, registrations kept
   farm.py verify [TOOL...]
 
 The host file is $HIL_FARM_HOST when set (setup.sh --host), else the installed one.
@@ -613,7 +613,7 @@ def verify_tool(name, t):
     return probs
 
 
-def install_tool(name, t, force):
+def install_tool(name, t, force, update=False):
     if not force and not verify_tool(name, t):
         print(f'ok    {name} {t.get("version", "")}')
         return
@@ -652,11 +652,20 @@ def install_tool(name, t, force):
                 run(['update-initramfs', '-u', '-k', 'all'])
                 print(f'      {name}: {t["dest"]} installed; reboot pending')
             write_receipt(name, t)
+        elif kind == 'runner' and update:
+            fetch(t['url'], t['sha256'], work / 'runner.tar.gz')
+            # until every dir holds the new pin, nothing may say it is installed: a retry then does them all
+            (RECEIPTS / f'{name}.json').unlink(missing_ok=True)
+            for d in RUNNER_DIRS:
+                update_runner(work / 'runner.tar.gz', Path(d), t['version'])
+            for left in Path(RUNNER_DIRS[0]).parent.glob('.*.hil-farm-*'):  # what a killed run left
+                shutil.rmtree(left, ignore_errors=True)
+            write_receipt(name, t)
         elif kind == 'runner':  # the same pin into every runner dir that has none; never over an installed one
             held = [d for d in RUNNER_DIRS if os.path.exists(f'{d}/bin')]
             rec = read_receipt(name)
             if len(held) == len(RUNNER_DIRS) or (held and not (rec and rec['input'] == input_hash(name, t))):
-                raise FarmError(f'{name}: {", ".join(held)} already hold a runner; runner updates are not supported')
+                raise FarmError(f'{name}: {", ".join(held)} already hold a runner; setup.sh update replaces it')
             fetch(t['url'], t['sha256'], work / 'runner.tar.gz')
             write_receipt(name, t)  # before any dir is published, so a retry after an interruption fills the rest
             for d in RUNNER_DIRS:
@@ -683,6 +692,44 @@ def install_runner(archive, d):
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
+
+
+def update_runner(archive, d, version):
+    """Replace the package files of the stopped runner in d, each top-level entry whole, and nothing else there: its
+    registration, .env, .path, _work and _diag stay. A failure puts the old entries back, or names where they are when
+    it cannot; after that or a kill, another update completes d."""
+    if not d.exists():
+        return install_runner(archive, d)
+    tmp = Path(tempfile.mkdtemp(prefix=f'.{d.name}.hil-farm-', dir=d.parent))
+    new, old, names = tmp / 'new', tmp / 'old', []
+    try:
+        new.mkdir()
+        old.mkdir()
+        extract(archive, new)
+        if (d / '.runner').exists():  # registered: setup.sh runner's copy, which the unit starts
+            shutil.copy2(new / 'bin/runsvc.sh', new / 'runsvc.sh')
+        entries = sorted(os.listdir(new))  # before the check, which leaves a _diag there
+        got = run([str(new / 'bin/Runner.Listener'), '--version']).strip()
+        if got != version:
+            raise FarmError(f'the new runner reports {got!r}, not {version}')
+        names = entries
+        for n in names:
+            if os.path.lexists(d / n):
+                os.rename(d / n, old / n)
+            os.rename(new / n, d / n)
+    except BaseException as e:
+        try:
+            for n in names:
+                if not os.path.lexists(new / n):
+                    os.rename(d / n, new / n)
+                if os.path.lexists(old / n):
+                    os.rename(old / n, d / n)
+        except OSError as undo:
+            raise FarmError(f'{d} is half updated ({e}), its other old files in {old} ({undo}); '
+                            'run the update again')
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def guard(units=None):
@@ -727,20 +774,12 @@ def root_lock():
             lock.close()
 
 
-def select(cfg, names, skip_runner):
+def select(cfg, names):
     tools = cfg['tool']
-    if not names:
-        picked = {n: t for n, t in tools.items() if not (skip_runner and t['kind'] == 'runner')}
-        if skip_runner:
-            for n in set(tools) - set(picked):
-                print(f'skip  {n}: runner updates are not supported')
-        return picked
     unknown = [n for n in names if n not in tools]
     if unknown:
         raise FarmError(f'unknown tools {unknown}')
-    if skip_runner and any(tools[n]['kind'] == 'runner' for n in names):
-        raise FarmError('runner updates are not supported')
-    return {n: tools[n] for n in names}
+    return {n: tools[n] for n in names or tools}
 
 
 def main(argv=None):
@@ -787,7 +826,7 @@ def main(argv=None):
         if args.cmd == 'host-sh':
             print(host_sh(host))
         elif args.cmd == 'fetch':
-            for n, t in select(cfg, args.tools, False).items():
+            for n, t in select(cfg, args.tools).items():
                 if 'url' in t:
                     fetch(t['url'], t['sha256'], Path(args.dir) / n, t.get('form'))
                     print(f'ok    {n}')
@@ -814,7 +853,7 @@ def main(argv=None):
                 raise FarmError('\n'.join(bad))
         elif args.cmd == 'verify':
             bad = 0
-            for n, t in select(cfg, args.tools, False).items():
+            for n, t in select(cfg, args.tools).items():
                 probs = verify_tool(n, t)
                 print(f'ok    {n} {t.get("version", "")}' if not probs else f'FAIL  {n}: ' + '; '.join(probs))
                 bad += bool(probs)
@@ -822,8 +861,8 @@ def main(argv=None):
         else:
             with root_lock():
                 guard()
-                for n, t in select(cfg, args.tools, args.cmd == 'update').items():
-                    install_tool(n, t, args.force)
+                for n, t in select(cfg, args.tools).items():
+                    install_tool(n, t, args.force, args.cmd == 'update')
     except FarmError as e:
         print(f'farm: {e}', file=sys.stderr)
         return 1

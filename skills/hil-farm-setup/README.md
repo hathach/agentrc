@@ -153,12 +153,17 @@ Install only after the owner agreed, with the host's earlier runner service, if 
 4. `S=/usr/local/src/agentrc/skills/hil-farm-setup; sudo $S/scripts/setup.sh update --host $S/hosts/<host>.toml
    <tool>` (or no tool for all of them; add `--inputs DIR` when STM32CubeProgrammer changed). `--host` every time
    applies any change to the host's file, and is a no-op otherwise. It refuses while a runner runs and touches only
-   tools, firmware, udev rules, the environment files and the runner units; a tool is switched only after its new
-   install passes its check, and old installs stay in `/opt/hil-farm/tools/<name>/`.
+   tools, the runners' package, firmware, udev rules, the environment files and the runner units; a tool is switched
+   only after its new install passes its check, and old installs stay in `/opt/hil-farm/tools/<name>/`, the runner's
+   excepted.
 5. `sudo /opt/hil-farm/verify.sh --maintenance`, then `sudo systemctl start` the registered runner units (reboot first
    if the firmware changed) and `sudo /opt/hil-farm/verify.sh`.
 
-The actions runner is installed once into each runner root and not updated this way.
+The actions runner updates the same way (`update actions-runner`): each runner's package files are replaced, its
+registration, environment, `_work` and `_diag` kept. The runners never update themselves (`--disableupdate`), and GitHub
+stops giving jobs to an old release: a warning on each job names the date, so bump the pin before it. After the start,
+a runner may log `Conflict` until GitHub drops its previous session; it reconnects by itself. An update that failed or
+was killed is finished by running it again before the start.
 
 ## Adding a runner to a host in service
 
@@ -171,9 +176,7 @@ pair and unit, and gives the admin read access through the new runner's group; r
 publishes the host file last and saves the previous one as `host.toml.prev`; retry the same command after a failure.
 It does not update tools or udev rules: it refuses while the checkout's `farm.toml` or a lock file differs from
 `/opt/hil-farm`'s copy, and udev rules need `update` first if changed. Run that `update` without `--host`, since its
-host-install refuses a host file that adds a runner, then retry `add-runner`. A changed actions-runner pin cannot be
-cleared that way: `update` skips the runner package but publishes the new pin, so the addition stays refused. Add
-the runner from a commit carrying the installed runners' pin, or migrate the runners outside this procedure first.
+host-install refuses a host file that adds a runner, then retry `add-runner`.
 
 1. Move the root checkout to the reviewed commit, as for an update.
 2. When `pgrep -x Runner.Worker` exits 1, stop every installed runner unit (and the new one if a prior attempt
