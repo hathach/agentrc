@@ -3,8 +3,9 @@
 #   setup.sh install [--host FILE] [--inputs DIR]
 #                              base install: packages, users, sudo, ssh, firewall, tools, rig config (re-runnable)
 #   setup.sh update [--host FILE] [--inputs DIR] [TOOL...]
-#                              converge tools, the runners' package, firmware, udev rules and the environment on this
-#                              farm.toml; never users, sudo, ssh, firewall or the runner's registration
+#                              converge tools, the runners' package, firmware, udev rules, the environment and the
+#                              daily trim on this farm.toml and host file; never users, sudo, ssh, firewall or the
+#                              runner's registration
 #   setup.sh add-runner NAME --host FILE
 #                              add one runner to an installed host, disabled and unregistered; existing runners stay
 #   setup.sh runner <tinyusb|tinyuf2|arduino-tinyusb|nrf52-bootloader> <token>
@@ -251,7 +252,7 @@ install_tools() {  # [update] [TOOL...]
 install_metadata() {
   install -d -m 0755 "$FARM_HOME"
   install -m 0644 "$B/farm.toml" "$B"/*.lock "$B/common.sh" "$FARM_HOME/"
-  install -m 0755 "$B/farm.py" "$B/verify.sh" "$FARM_HOME/"
+  install -m 0755 "$B/farm.py" "$B/verify.sh" "$B/trim_runs.py" "$FARM_HOME/"
   echo "agentrc $SOURCE_REV" > "$FARM_HOME/SOURCE"
   chmod 0644 "$FARM_HOME/SOURCE"
   install -D -m 0755 "$B/fw/renesas_fw_check.sh" "$FARM_HOME/fw/renesas_fw_check.sh"
@@ -367,6 +368,24 @@ EOF
   systemctl daemon-reload
 )
 
+setup_trim() {  # the daily trim of the admin's old remote HIL attempts, where the host file asks for it
+  local timer=${TRIM_UNIT##*/}.timer service=${TRIM_UNIT##*/}.service
+  if [ "$TRIM_RUNS" = 1 ]; then
+    log "old attempts' daily trim"
+    trim_unit service > "$TRIM_UNIT.service"
+    trim_unit timer > "$TRIM_UNIT.timer"
+    systemctl daemon-reload
+    systemctl enable "$timer"
+    systemctl restart "$timer"  # a changed schedule
+  elif [ -e "$TRIM_UNIT.timer" ] || [ -e "$TRIM_UNIT.service" ]; then
+    log "no daily trim: removing its units"
+    [ ! -e "$TRIM_UNIT.timer" ] || systemctl disable --now "$timer"
+    [ ! -e "$TRIM_UNIT.service" ] || systemctl stop "$service"
+    rm -f "$TRIM_UNIT.timer" "$TRIM_UNIT.service"
+    systemctl daemon-reload
+  fi
+}
+
 # a registered runner's jobs could plant links there; root's install -d, chmod and chown would follow them
 runner_dirs_ok() {  # each runner-owned dir, and every component of its path under RUNNER_DIR, a real dir or missing
   local rel p part parts
@@ -476,6 +495,7 @@ case "$CMD" in
     install_tools install
     setup_rig
     setup_runners
+    setup_trim
     log "done; reboot to load the Renesas firmware, then run $FARM_HOME/verify.sh"
     ;;
   update)
@@ -486,6 +506,7 @@ case "$CMD" in
     install_rules
     install_job_hook
     for name in "${RUNNERS[@]}"; do setup_runner_service "$name"; done
+    setup_trim
     log "done; run $FARM_HOME/verify.sh --maintenance, then start the runner units (reboot first if firmware changed)"
     ;;
   add-runner)

@@ -151,8 +151,8 @@ def validate_tool(name, t):
     return errs
 
 
-# iar: verify.sh checks iccarm, cmake and ninja on the runner PATH
-HOST_DEFAULTS = {'shared': False, 'iar': False, 'runner_path': []}
+# iar: verify.sh checks iccarm, cmake and ninja on the runner PATH; trim_runs: a daily trim_runs.py for the admin
+HOST_DEFAULTS = {'shared': False, 'iar': False, 'trim_runs': False, 'runner_path': []}
 HOST_FIELDS = {'profile', 'admin', 'runner', *HOST_DEFAULTS}
 HOST_REQUIRED = {'profile', 'admin', 'runner'}
 IDENTITY = ('profile', 'admin', 'shared', 'runner')  # what only a reinstall or re-registration changes
@@ -165,12 +165,12 @@ def strs(v):
 
 def validate_host(h, cfg):
     errs = []
-    typed = {'profile': str, 'admin': str, 'shared': bool, 'iar': bool, 'runner': dict}
+    typed = {'profile': str, 'admin': str, 'shared': bool, 'iar': bool, 'trim_runs': bool, 'runner': dict}
     bad = [k for k, v in h.items() if k in typed and not isinstance(v, typed[k])
            or k in HOST_FIELDS - set(typed) and not strs(v)]
     if bad:
-        return [f'wrong types for {sorted(bad)}: profile, admin strings; shared, iar booleans; runner a table; '
-                'the rest lists of strings']
+        return [f'wrong types for {sorted(bad)}: profile, admin strings; shared, iar, trim_runs booleans; '
+                'runner a table; the rest lists of strings']
     if HOST_REQUIRED - set(h):
         errs.append(f'missing {sorted(HOST_REQUIRED - set(h))}')
     if set(h) - HOST_FIELDS:
@@ -227,6 +227,7 @@ def host_sh(h):
         return f'declare -gA {name}=({vals})'
     return '\n'.join([
         f'ADMIN={q(h["admin"])}', f'SHARED_HOST={int(h["shared"])}', f'IAR_CHECKS={int(h["iar"])}',
+        f'TRIM_RUNS={int(h["trim_runs"])}',
         arr('RUNNERS', h['runner']),
         assoc('RUNNER_REG_NAMES', lambda r: r['name']), assoc('RUNNER_REG_LABELS', lambda r: ','.join(r['labels']))])
 

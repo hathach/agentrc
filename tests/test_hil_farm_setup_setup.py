@@ -30,7 +30,8 @@ class TestSetup(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.dir = self.tmp / 'checkout'
         self.dir.mkdir()
-        for f in ['setup.sh', 'common.sh', 'farm.py', 'farm.toml', 'job_hook.py', 'requirements.lock', 'pyocd.lock']:
+        for f in ['setup.sh', 'common.sh', 'farm.py', 'farm.toml', 'job_hook.py', 'trim_runs.py', 'requirements.lock',
+                  'pyocd.lock']:
             shutil.copy(FARM / f, self.dir)
         self.os_release('debian', '13', 'Debian GNU/Linux 13 (trixie)')
         self.hooks = self.tmp / 'hooks'
@@ -141,6 +142,47 @@ class TestSetup(unittest.TestCase):
         r = self.setup('update')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('unit tinyusb\nunit tinyuf2\n', r.stdout)
+
+    def test_the_daily_trim_follows_the_host_file(self):
+        units, calls = self.tmp / 'units', self.tmp / 'calls'
+        units.mkdir()
+        common = self.dir / 'common.sh'
+        common.write_text(common.read_text().replace('/etc/systemd/system/hil-trim', str(units / 'hil-trim')))
+        self.stub('systemctl', f'echo "$@" >> {calls}')
+        off = self.host.read_text()
+        self.sourced('setup_trim')   # never asked for: nothing to remove, nothing called
+        self.assertEqual((list(units.iterdir()), calls.exists()), ([], False))
+        self.host = self.tmp / 'on.toml'
+        self.host.write_text('trim_runs = true\n' + off)
+        self.sourced('setup_trim')
+        service = (units / 'hil-trim-runs.service').read_text()
+        self.assertIn('\nUser=admin\nExecStart=/usr/bin/python3 -I /opt/hil-farm/trim_runs.py /home/admin/hil-remote '
+                      '--delete\n', service)
+        self.assertIn('\nReadWritePaths=-/home/admin/hil-remote\n', service)
+        self.assertIn('\nPersistent=true\n', (units / 'hil-trim-runs.timer').read_text())
+        self.assertEqual(calls.read_text().splitlines(), ['daemon-reload', 'enable hil-trim-runs.timer',
+                                                          'restart hil-trim-runs.timer'])
+        calls.unlink()
+        self.host.write_text(off)
+        self.sourced('setup_trim')
+        self.assertEqual(list(units.iterdir()), [])
+        self.assertEqual(calls.read_text().splitlines(), ['disable --now hil-trim-runs.timer',
+                                                          'stop hil-trim-runs.service', 'daemon-reload'])
+
+        calls.unlink()
+        (units / 'hil-trim-runs.service').touch()   # what an interrupted removal left
+        self.stub('systemctl', f'echo "$@" >> {calls}; [ "$1" != disable ]')
+        self.sourced('setup_trim')
+        self.assertEqual(list(units.iterdir()), [])
+
+    def test_a_trim_unit_systemd_refuses_fails_the_update(self):
+        common = self.dir / 'common.sh'
+        common.write_text(common.read_text().replace('/etc/systemd/system/hil-trim', str(self.tmp / 'hil-trim')))
+        host = self.tmp / 'on.toml'
+        host.write_text('trim_runs = true\n' + self.host.read_text())
+        self.host = host
+        self.stub('systemctl', '[ "$1" != enable ]')
+        self.assertNotEqual(self.run_sourced('setup_trim; echo reached').returncode, 0)
 
     def test_each_runner_env_points_at_its_own_hooks(self):
         for name in ('tinyusb', 'tinyuf2'):

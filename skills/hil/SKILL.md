@@ -519,7 +519,8 @@ recovery stay the contract's.
   `apply_run_rules` and `sequence_verdict` give the Verdicts and Caller rules
   below for one attempt and for a retry sequence.
 - A remote attempt is created once, under its own lease, and launched once;
-  it is never wiped by the core, and its retention is the project's.
+  it is never wiped by the core, and its retention is the project's; a farm
+  host may trim it after 30 days (`hil-farm-setup`'s README).
 - A CI report posted on a PR by a `workflow_run` job goes through
   `gh_pr_comment.py` (its usage has the commands), from the agentrc the
   project pins: an Arduino contract names it in `extra_engines`, and tinyusb

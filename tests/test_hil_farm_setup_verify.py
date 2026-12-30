@@ -229,6 +229,54 @@ class TestVerify(unittest.TestCase):
                 self.stub('systemctl', f'[ "$1" = show ] && [ "$3" = UMask ] && echo {umask}')
                 self.assertIn(f'{want} tinyusb runner unit UMask 0022', self.verify().stdout)
 
+    def trim_lines(self, systemctl):
+        self.stub('systemctl', systemctl)
+        return [ln for ln in self.verify('--maintenance').stdout.splitlines() if 'trim' in ln]
+
+    def test_the_daily_trim_must_be_what_this_setup_installs(self):
+        units = self.tmp / 'units'
+        units.mkdir()
+        common = self.dir / 'common.sh'
+        common.write_text(common.read_text().replace('/etc/systemd/system/hil-trim', str(units / 'hil-trim')))
+        healthy = ('case "$1" in show) echo no; echo ;; is-enabled|is-active) exit 0 ;; is-failed) exit 1 ;; '
+                   '*) exit 3 ;; esac')
+        host = self.tmp / 'on.toml'
+        host.write_text('trim_runs = true\n' + self.host.read_text())
+        self.host = host
+        for u in ('service', 'timer'):
+            text = subprocess.run(['bash', '-c', f'. {common}; trim_unit {u}'], capture_output=True, text=True, check=True,
+                                  env={**os.environ, 'PATH': f'{self.stubs}:{os.environ["PATH"]}',
+                                       'HIL_FARM_HOST': str(host)}).stdout
+            (units / f'hil-trim-runs.{u}').write_text(text)
+        self.stub('stat', 'echo root:755')
+        lines = self.trim_lines(healthy)
+        self.assertEqual((len(lines), [ln for ln in lines if not ln.startswith('ok ')]), (8, []), lines)
+        for bad, want in ((healthy.replace('echo no', 'echo yes'), 'loaded as written'),
+                          (healthy.replace('echo no; echo', 'echo no; echo /etc/x.conf'), 'loaded as written'),
+                          (healthy.replace('is-failed) exit 1', 'is-failed) exit 0'), 'last trim did not fail'),
+                          (healthy.replace('is-enabled|is-active) exit 0', 'is-enabled) exit 0 ;; is-active) exit 3'),
+                           'timer active'),
+                          (healthy.replace('is-enabled|is-active) exit 0', 'is-active) exit 0 ;; is-enabled) exit 1'),
+                           'timer enabled')):
+            with self.subTest(want=want):
+                fails = [ln for ln in self.trim_lines(bad) if ln.startswith('FAIL')]
+                self.assertTrue(fails and all(want in ln for ln in fails), fails)
+        unit = units / 'hil-trim-runs.service'
+        unit.write_text(unit.read_text().replace('ProtectSystem=strict\n', ''))
+        self.assertRegex('\n'.join(self.trim_lines(healthy)), r"FAIL  hil-trim-runs\.service is this setup's")
+
+    def test_a_host_without_the_daily_trim_must_have_none(self):
+        self.assertEqual(self.trim_lines('echo inactive; exit 3'), ['ok    no daily trim'])
+        self.assertRegex(self.trim_lines('[ "$1" = is-active ]')[0], '^FAIL  no daily trim')
+        common = self.dir / 'common.sh'
+        common.write_text(common.read_text().replace('/etc/systemd/system/hil-trim', str(self.tmp / 'hil-trim')))
+        for u in ('service', 'timer'):
+            with self.subTest(left=u):
+                left = self.tmp / f'hil-trim-runs.{u}'
+                left.touch()
+                self.assertRegex(self.trim_lines('echo inactive; exit 3')[0], '^FAIL  no daily trim')
+                left.unlink()
+
     def test_env_lines_that_cannot_be_generated_fail(self):
         self.register('tinyusb')
         with open(self.dir / 'common.sh', 'a') as f:
