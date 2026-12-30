@@ -97,6 +97,9 @@ HEAD_ACTIVITIES = {'opened', 'synchronize', 'reopened', 'ready_for_review'}
 CR_PAUSED = '<!-- This is an auto-generated comment: review paused by coderabbit.ai -->'
 CR_RESUME = '`@coderabbitai resume` resumes it'
 CR_RATE = '<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->'
+# A PR over CodeRabbit's file limit gets a notice under the rate-limit marker, though no wait brings a review (#733).
+CR_TOO_MANY = re.compile(r'^> Too many files!\s*$', re.M)
+CR_FILE_COUNT = re.compile(r'This PR contains ([\d,]+) files, which is [\d,]+ over the limit of ([\d,]+)')
 CR_WALKTHROUGH = comment_digest.SUMMARY
 CR_RATE_STATUS = 'review rate limited'
 CR_REVIEW_FAILED = 'review failed'
@@ -125,6 +128,8 @@ COPILOT_NO_FILES = "Copilot wasn't able to review any files in this pull request
 COPILOT_OVERVIEW = ('<!-- ccr-overview', '## Pull request overview')
 REVIEW_SUBMITTED = ('COMMENTED', 'APPROVED', 'CHANGES_REQUESTED')
 GREPTILE_PAUSED = 'Greptile has paused reviews on this repository'
+# The later notice of spent open-source credits (#737), by its hidden marker: it names no resume date.
+GREPTILE_CREDIT_PAUSE = '<!-- greptile-credit-pause:'
 # Greptile posts its pause once, on one PR (#515): an absent Greptile looks for it among the most recently updated PRs
 # Greptile reviewed, and only Greptile's own account (a login no person can hold) counts.
 GREPTILE_BOT = f'{greptile_check.APP}[bot]'
@@ -260,6 +265,8 @@ def coderabbit(head, statuses, checks, issue, event_at, history=None):
             [stamp(x.get('completed_at') or x.get('started_at')) for x in checks if x.get('name') == 'CodeRabbit']
         floor = max([t for t in (event_at and stamp(event_at), *(t for t in dated if t and t < at)) if t], default=None)
         paired = [c for c in rate if stamp(c['updated_at']) >= at or (floor is not None and stamp(c['updated_at']) > floor)]
+        if why := mixed_kinds(paired):
+            return record('coderabbit', 'unknown', f'rate-limit notices: {why}', ev)
         notice, why = newest_reading(paired, 'updated_at', retry_at)
         reason = s.get('description') if by_status else f"check run: {(run_.get('output') or {}).get('title')}"
         return limited_record(reason, notice, why, ev, head, at)
@@ -293,9 +300,11 @@ def coderabbit(head, statuses, checks, issue, event_at, history=None):
         return record('coderabbit', 'unknown', 'a rate-limit notice, and the head event time is unknown', [*ev, f"comment {rate[0]['id']}"])
     fresh = [c for c in rate if c['created_at'] == c['updated_at'] and applies(c['created_at'], event_at)] + dated
     if fresh:
+        if why := mixed_kinds(fresh):
+            return record('coderabbit', 'unknown', f'rate-limit notices: {why}', ev)
         # Ordered by when each limit was proven: a dated notice's updated_at is its renewal, its created_at only placed it.
         limited, why = newest_reading(fresh, 'updated_at', retry_at)
-        return limited_record('rate-limited after the head event', limited or fresh[0], why, ev, None)
+        return limited_record('rate-limited after the head event', limited or newest(fresh, 'updated_at'), why, ev, None)
     if s and run_ and s_at == run_at:
         a, b = coderabbit_status(s, ev, head), coderabbit_run(run_, ev, head, stickies)
         # A manual-review skip is askable and a no-files one is not (#372): which of them each reads must agree too.
@@ -335,9 +344,19 @@ def countdown(body):
     return m and m.group(0)
 
 
+def notice_kind(body):
+    """'files' for a body holding CodeRabbit's too-many-files notice, 'rate' for its rate-limit notice, else None."""
+    return None if CR_RATE not in body else 'files' if CR_TOO_MANY.search(body) else 'rate'
+
+
+def mixed_kinds(notices):
+    """Why no one notice_kind reads from the newest of these notices, tied; '' when one does."""
+    return newest_reading(notices, 'updated_at', lambda c: notice_kind(c['body']))[1]
+
+
 def dated_notice(c, revisions):
     """(edited notice c as if posted at the CodeRabbit edit that started its current, unbroken run of revisions holding
-    CR_RATE, last edited at the CodeRabbit edit that gave its current countdown, or at that start without one; the
+    a notice of its kind, last edited at the CodeRabbit edit that gave its current countdown, or at that start without one; the
     evidence naming both) from its revisions, newest first. Unusable unless the newest is c as read, edited at its
     updated_at or the second before (REST's may trail the edit's own time, #650), and every revision walked is whole, by
     CodeRabbit where it counts, and the run's start is in reach (#615)."""
@@ -349,11 +368,11 @@ def dated_notice(c, revisions):
         raise Unusable('its newest revision is not the comment as read')
     by_cr = lambda r: ((r.get('editor') or {}).get('__typename'), (r.get('editor') or {}).get('login')) == CR_EDITOR
     start, run = newest, [newest]
-    current, same = countdown(newest['diff']), True
+    current, same, kind = countdown(newest['diff']), True, notice_kind(newest['diff'])
     for r in revisions:
         if not whole(r):
             raise Unusable(f"a revision edited at {r.get('editedAt')} was deleted or holds no body")
-        if CR_RATE not in r['diff']:
+        if notice_kind(r['diff']) != kind:
             break
         same = same and countdown(r['diff']) == current
         run += [r] if same else []
@@ -381,7 +400,11 @@ def dated_notice(c, revisions):
 def limited_record(reason, notice, why, ev, sha, limited_at=None):
     """CodeRabbit settled as rate-limited, with the notice's reset time, or an hour after the notice when it gives no
     countdown (#138), or after the limiting status or run (limited_at) when no notice is paired with it; none when a
-    countdown does not read; `why` says why the notices give none."""
+    countdown does not read; `why` says why the notices give none. A too-many-files notice is a skip instead."""
+    if notice and notice_kind(notice.get('body') or '') == 'files':
+        m = CR_FILE_COUNT.search(notice['body'])
+        return record('coderabbit', 'settled', 'review skipped: too many files' + (f' ({m[1]}, limit {m[2]})' if m else ''),
+                      [*ev, f"comment {notice['id']}"], sha, 'skipped')
     at = None if why else retry_at(notice)
     if not at and not notice and not why and limited_at:
         at = (limited_at + ESTIMATED_RESET).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -460,7 +483,23 @@ def manual_only(stickies):
     return None
 
 
+def pause_notice(body):
+    return GREPTILE_PAUSED in (body or '') or GREPTILE_CREDIT_PAUSE in (body or '')
+
+
+def pause_stands(body, at, reviews, now):
+    """Whether a pause notice posted at `at` still holds: until the date it says reviews resume (PAUSE_UNDATED after it
+    when it names none) or a newer Greptile review among `reviews`."""
+    until = resume_at(body, at) or at + PAUSE_UNDATED
+    return now < until and not any(not pause_notice(v.get('body')) and stamp(v['submitted_at']) > at for v in greptile_submitted(reviews))
+
+
+def by_greptile(x):
+    return (x.get('user') or {}).get('login') == GREPTILE_BOT
+
+
 def greptile(head, checks, issue, reviews, event_at, now=None):
+    now = now or datetime.now(timezone.utc)
     runs = [c for c in checks if (c.get('app') or {}).get('slug') == greptile_check.APP and c.get('name') == greptile_check.CHECK]
     r, unordered = latest_run(runs, title=True)
     if unordered:
@@ -475,13 +514,13 @@ def greptile(head, checks, issue, reviews, event_at, now=None):
             kind = 'skipped'
         elif notice and GREPTILE_ERROR in body:
             kind = 'failed'
-        elif GREPTILE_PAUSED in body:
+        elif by_greptile(c) and pause_notice(body) and pause_stands(body, stamp(c['created_at']), reviews, now):
             kind = 'limited'
         else:
             continue
         refusals.append((kind, c['created_at'], f"comment {c['id']}", applies(c['created_at'], event_at)))
     for v in reviews:
-        if 'greptile' in (v['user']['login'] or '').lower() and GREPTILE_PAUSED in (v.get('body') or ''):
+        if by_greptile(v) and pause_notice(v.get('body')) and pause_stands(v['body'], stamp(v['submitted_at']), reviews, now):
             refusals.append(('limited', v['submitted_at'], f"review {v['id']} on {(v.get('commit_id') or '')[:8]}", v.get('commit_id') == head))
     run_at = stamp((r or {}).get('started_at'))
     if r and run_at is None and any(fresh for *_, fresh in refusals):
@@ -508,7 +547,7 @@ def greptile(head, checks, issue, reviews, event_at, now=None):
         return record('greptile', 'settled', 'check run reports an error', ev, head, 'failed')
     below = greptile_check.threshold(r)
     if r['status'] == 'completed' and below == 'complete':
-        return below_threshold(head, r, title, reviews, ev, now or datetime.now(timezone.utc))
+        return below_threshold(head, r, title, reviews, ev, now)
     if r['status'] == 'completed' and r.get('conclusion') in FAILED_RUN and below is None:
         return record('greptile', 'settled', f"check run {r['conclusion']}", ev, head, 'failed')
     return record('greptile', 'unknown', f"check run {r['status']}/{r.get('conclusion')} with a summary this does not read", ev)
@@ -527,8 +566,7 @@ def repo_paused(repo, n, reviews, absent, event_at, now):
         if number not in read:
             read[number] = pages(f'repos/{repo}/pulls/{number}/reviews')
         return [{'at': v['submitted_at'], 'body': v.get('body') or '', 'source': f"review {v['id']} on PR #{number}"}
-                for v in read[number] if (v.get('user') or {}).get('login') == GREPTILE_BOT and v.get('state') in REVIEW_SUBMITTED
-                and stamp(v.get('submitted_at'))]
+                for v in greptile_submitted(read[number])]
 
     try:
         event = stamp(event_at)
@@ -536,9 +574,9 @@ def repo_paused(repo, n, reviews, absent, event_at, now):
             return {**absent, 'reason': f"{absent['reason']}; the repository's Greptile pause notices are read from "
                                         f"{int(PAUSE_GRACE.total_seconds() // 60)} minutes after the head event at {event_at}"}
         prs = {n, *reviewed_prs(repo, '', PAUSE_PRS)[0]}
-        notices = [x for number in sorted(prs) for x in greptile_reviews(number) if GREPTILE_PAUSED in x['body']]
+        notices = [x for number in sorted(prs) for x in greptile_reviews(number) if pause_notice(x['body'])]
         for c in gh_json('api', f'repos/{repo}/issues/comments?sort=created&direction=desc&per_page=100'):
-            if (c.get('user') or {}).get('login') == GREPTILE_BOT and GREPTILE_PAUSED in (c.get('body') or '') and stamp(c.get('created_at')):
+            if by_greptile(c) and pause_notice(c.get('body')) and stamp(c.get('created_at')):
                 notices.append({'at': c['created_at'], 'body': c['body'], 'source': f"comment {c['id']} on {c.get('html_url') or 'the repository'}"})
         notice = max(notices, key=lambda x: stamp(x['at']), default=None)
         if notice is None:
@@ -554,7 +592,7 @@ def repo_paused(repo, n, reviews, absent, event_at, now):
         if not whole:
             raise Unusable(f"more than {PAUSE_SINCE} PRs Greptile reviewed were updated since {notice['at']}, so no newer review can be ruled out")
         for number in dict.fromkeys([n, *since]):
-            later = next((x for x in greptile_reviews(number) if GREPTILE_PAUSED not in x['body'] and stamp(x['at']) > at), None)
+            later = next((x for x in greptile_reviews(number) if not pause_notice(x['body']) and stamp(x['at']) > at), None)
             if later:
                 return {**absent, 'reason': f"{absent['reason']}; its pause in {notice['source']} at {notice['at']} ended by {later['source']} at {later['at']}"}
     except RateLimited:
@@ -594,6 +632,10 @@ def resume_at(body, at):
     return None
 
 
+def greptile_submitted(reviews):
+    return [v for v in reviews if by_greptile(v) and v.get('state') in REVIEW_SUBMITTED and stamp(v.get('submitted_at'))]
+
+
 def head_reviews(reviews, bot, head):
     """A bot's submitted reviews on the head."""
     return [v for v in reviews or [] if bot in (v['user']['login'] or '').lower() and v.get('commit_id') == head and v.get('state') in REVIEW_SUBMITTED]
@@ -602,7 +644,7 @@ def head_reviews(reviews, bot, head):
 def below_threshold(head, r, title, reviews, ev, now):
     """A confidence result below the threshold is Greptile's review scored, once its review on the head is posted; the
     review may land either side of the check, so the result alone waits GREPTILE_REVIEW_WAIT for it."""
-    mine = [v for v in head_reviews(reviews, 'greptile', head) if GREPTILE_PAUSED not in (v.get('body') or '')]
+    mine = [v for v in head_reviews(reviews, 'greptile', head) if not pause_notice(v.get('body'))]
     if mine:
         v = newest(mine, 'submitted_at') or mine[0]
         return record('greptile', 'reviewed', f'review posted, its confidence below the threshold: {title}', [*ev, f"review {v['id']} on {head[:8]}"], head)
@@ -616,14 +658,23 @@ def below_threshold(head, r, title, reviews, ev, now):
                   ev, head, 'failed')
 
 
-def greptile_paused(head, reviews, harvested):
-    """Greptile outside autoRun: settled limited when its only output on the head is a pause notice (#193), else None."""
+def greptile_paused(head, reviews, harvested, issue, now):
+    """Greptile outside autoRun: settled limited when its only output on the head is a pause notice (#193), or when it has
+    none there and a pause it commented on the PR stands, no review of its own newer (#737); else None. No head event is
+    read here, so the comment is not placed on a head."""
     mine = head_reviews(reviews, 'greptile', head)
-    inline = any(c['source'] == 'greptile' and c['kind'] == 'review' and c['commitId'] == head for c in harvested)
-    if not mine or inline or not all(GREPTILE_PAUSED in (v.get('body') or '') for v in mine):
+    if any(c['source'] == 'greptile' and c['kind'] == 'review' and c['commitId'] == head for c in harvested):
         return None
-    v = newest(mine, 'submitted_at') or mine[0]
-    return record('greptile', 'settled', 'paused notice on the head: Greptile did not review it', [f"review {v['id']} on {head[:8]}"], head, 'limited')
+    if mine:
+        if not all(by_greptile(v) and pause_notice(v.get('body')) for v in mine):
+            return None
+        v = newest(mine, 'submitted_at') or mine[0]
+        return record('greptile', 'settled', 'paused notice on the head: Greptile did not review it', [f"review {v['id']} on {head[:8]}"], head, 'limited')
+    c = max((c for c in issue if by_greptile(c) and pause_notice(c.get('body')) and stamp(c.get('created_at'))),
+            key=lambda c: stamp(c['created_at']), default=None)
+    if c is None or not pause_stands(c['body'], stamp(c['created_at']), reviews, now):
+        return None
+    return record('greptile', 'settled', f"paused notice on the PR at {c['created_at']}: no Greptile review since", [f"comment {c['id']}"], None, 'limited')
 
 
 def copilot_reading(body):
@@ -886,7 +937,7 @@ def observe(repo, n, reviewers, auto):
             bots.append(repo_paused(repo, n, reviews, g, event_at, now) if g['state'] == 'absent' else g)
         elif bot == 'copilot':
             bots.append(copilot(head, reviews))
-        elif bot == 'greptile' and (paused := greptile_paused(head, reviews, harvested)):
+        elif bot == 'greptile' and (paused := greptile_paused(head, reviews, harvested, issue, now)):
             bots.append(paused)
         else:
             n_ = sum(c['source'] == bot for c in harvested)

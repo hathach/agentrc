@@ -118,7 +118,8 @@ class CopiedAloneTest(unittest.TestCase):
 class CliTest(unittest.TestCase):
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self._dir.cleanup)
+        # Windows may hold a stub's image a moment past its process's exit; a stub still running outlasts the 10 s
+        self.addCleanup(probe_state.windows.retry, self._dir.cleanup, tries=500)
         d = Path(self._dir.name)
         env = fake_tools(self, d, (('JLinkExe', FAKE_JLINK_STATE), ('fake-addr2line', FAKE_ADDR2LINE)))
         self.elf = d / 'fw.elf'
@@ -1303,7 +1304,8 @@ class FakeToolsCase(unittest.TestCase):
 
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self._dir.cleanup)
+        # Windows may hold a stub's image a moment past its process's exit; a stub still running outlasts the 10 s
+        self.addCleanup(probe_state.windows.retry, self._dir.cleanup, tries=500)
         self.d = Path(self._dir.name)
         env = fake_tools(self, self.d, self.tools)
         self.config = self.d / 'hil.json'

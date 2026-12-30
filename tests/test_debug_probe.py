@@ -340,6 +340,26 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('back at 5-2.5 but its usbfs node is not accessible after 0 s', err)
 
+    def test_fw_update_takes_a_probe_back_in_the_mode_it_returns_in(self):
+        """#684: a probe updated from DAP mode may keep it."""
+        for start, back in (('8012', '8012'), ('8012', '8010'), ('8010', '8012')):
+            with self.subTest(start=start, back=back):
+                d = self.linke('5-2.5', 'BBB', 39)
+                (d / 'idProduct').write_text(f'{start}\n')
+                self.state['after'] = {'model': LINKE, 'v': 42}
+                self.save()
+                real_run = probe.run
+
+                def run(argv, timeout=120):
+                    result = real_run(argv, timeout)
+                    if '-f' in argv:
+                        (d / 'idProduct').write_text(f'{back}\n')
+                    return result
+                with mock.patch.object(probe, 'run', run):
+                    code, out, err = self.main('fw-update', '--serial', 'BBB', '--image', str(self.tmp / 'v42.bin'), '--timeout', '0')
+                self.assertEqual(code, 0, err)
+                self.assertIn('v39 -> v42', out)
+
     def test_fw_update_fails_on_another_model_after_flashing(self):
         self.linke('5-2.5', 'BBB', 39)
         self.state['after'] = {'model': 'WCH-LinkB-CH32V208', 'v': 42}

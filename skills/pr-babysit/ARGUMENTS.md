@@ -110,8 +110,10 @@ A key not listed here throws before anything runs.
   make, if any, for a limit `nextAt`, when the next request is due, with
   `pastWait: true` when that is past `coderabbitWaitHours`, the same two with
   `deferred: true` for a tick or request still waiting for its turn, and
-  `nothingToReview: true` when the reading is a no-files skip; beside
-  `nextAt`, `waitEnds` is when `coderabbitWaitHours` run out.
+  `nothingToReview: true` when the reading is a no-files skip, or
+  `tooManyFiles`, its reason, when the PR is over CodeRabbit's file limit,
+  which no ask or wait changes; beside `nextAt`, `waitEnds` is when
+  `coderabbitWaitHours` run out.
   Needs `autoPush` and `coderabbit` in `autoRun`; the switch itself is never
   restored from a state.
 - `coderabbitWaitHours` (integer >= 1, default 6; a resumed launch defaults

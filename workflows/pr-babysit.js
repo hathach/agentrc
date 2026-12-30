@@ -400,6 +400,20 @@ const emitDirOf = () => emitDir ??= agent(
   if (!dir) emitDir = null // only a directory is kept: the next relay, a .retry included, asks again
   return dir
 })
+// A path a relay typed with `.`, `..` or doubled slashes in it names the same file (#735): the workflow loads each file by
+// its own spelling, so what the check must still refuse is a line written for another one. A relative path, a leading //
+// and another case or drive never match.
+const collapsed = (path) => {
+  const root = /^(?:[A-Za-z]:)?\/(?!\/)/.exec(path)
+  if (!root) return null
+  const parts = []
+  for (const part of path.slice(root[0].length).split('/')) {
+    if (part === '..') parts.pop()
+    else if (part !== '' && part !== '.') parts.push(part)
+  }
+  return root[0] + parts.join('/')
+}
+const samePath = (a, b) => a === b || (typeof a === 'string' && collapsed(a) !== null && collapsed(a) === collapsed(b))
 const emitCount = new Map()
 // One relay's run: { line } as its script wrote it, else { why }, dead when the relay died and left no line.
 const emitted = async (prompt, { label, inputDir, ...opts }) => {
@@ -426,8 +440,8 @@ const emitted = async (prompt, { label, inputDir, ...opts }) => {
   const refused = !!ran && ran.exit === EMIT_REFUSED
   // A stage that ran under the script's AGENTRC_EMIT claimed the script's file for its own result (#619): no run of the
   // script could have claimed it, so the script ran nothing.
-  if (m && m.emit === file && m.line && typeof m.line === 'object' && !Array.isArray(m.line)) {
-    if (prompt.includes(STAGE_LINE) && Object.keys(m.line).length === 1 && m.line.staged === input) {
+  if (m && samePath(m.emit, file) && m.line && typeof m.line === 'object' && !Array.isArray(m.line)) {
+    if (prompt.includes(STAGE_LINE) && Object.keys(m.line).length === 1 && samePath(m.line.staged, input)) {
       log(`${label}: ${file} holds the stage's line — the script ran nothing`)
       return { why: `${file} holds the stage's line, not the script's: the stage ran under the script's AGENTRC_EMIT, so the script ran nothing`, stage: true }
     }
@@ -442,7 +456,7 @@ const emitted = async (prompt, { label, inputDir, ...opts }) => {
   // its own line's words, only where its line says no earlier attempt's script claimed its file (that one may have acted
   // before dying).
   const st = prompt.includes(STAGE_LINE) && await loadData(stageFile)
-  const stageError = st && st.emit === stageFile && st.line && typeof st.line.error === 'string' ? st.line.error : null
+  const stageError = st && samePath(st.emit, stageFile) && st.line && typeof st.line.error === 'string' ? st.line.error : null
   if (stageError !== null && st.line.claimed === false) return { why: stageError, stage: true }
   if (refused || stageError !== null) {
     log(`${label}: ${stageError !== null ? `its stage refused its input (${stageError}), and ` : ''}an earlier attempt of this call ` +
@@ -481,8 +495,17 @@ if (args.stateRef != null) {
   }
   // state_transfer.py emits the saved state whole. Read-only: a load that brought no line back gets one fresh attempt,
   // unless its script could not claim its file; a line, a refusal or a digest that does not match, is that file's answer.
-  const load = (label) => emitted(`${IN_CHECKOUT}Editing nothing, ${runExactly(`${STATE_SCRIPT} '${file}'`)}`,
-    { label, phase: 'Triage', agentType: 'relay', model: 'haiku', effort: 'low' })
+  // A line naming another file answers for that one, the relay having mistyped the path (#742): no line of this one. Nor
+  // is an error under another spelling of this one: through a missing directory it reads as no such file.
+  // The retry is another model's: haiku repeated its mis-copy of one path in every call of two runs.
+  const load = async (label, model) => {
+    const got = await emitted(`${IN_CHECKOUT}Editing nothing, ${runExactly(`${STATE_SCRIPT} '${file}'`)}`,
+      { label, phase: 'Triage', agentType: 'relay', model, effort: 'low' })
+    if (!got.line || got.line.file === undefined || got.line.file === file || (samePath(got.line.file, file) && !got.line.error)) return got
+    const why = `the relay ran state_transfer.py on ${JSON.stringify(got.line.file)}, not on stateRef.outputFile`
+    log(`${label}: ${why}`)
+    return { why }
+  }
   const stateOf = ({ line }) => {
     const st = line && !line.error && line.digest === ref.digest && line.state && typeof line.state === 'object' ? unpacked(line.state) : null
     return st && st.digest === ref.digest && sealOf(st) === ref.digest ? st : null
@@ -503,8 +526,8 @@ if (args.stateRef != null) {
     }
     try { return { line: { ...line, state: JSON.parse(text) } } } catch { return { why: `the state's ${parts.length} parts do not join into JSON` } }
   }
-  let got = await load('state:load')
-  if (!got.line && !got.unclaimable) got = await load('state:load.retry')
+  let got = await load('state:load', 'haiku')
+  if (!got.line && !got.unclaimable) got = await load('state:load.retry', 'sonnet')
   const { line, why } = got.line ? await joined(got.line) : got
   const st = stateOf({ line })
   if (st) {
@@ -2638,6 +2661,9 @@ const reviewFailed = (cr) => cr.state === 'settled' && cr.kind === 'failed'
 // asked once, for a full review (an incremental `review` answers the same skip), never read as reviewed.
 const NO_FILES_SKIP = /^check run skipped: no files to review/i
 const nothingToReview = (cr) => cr.state === 'settled' && cr.kind === 'skipped' && NO_FILES_SKIP.test(cr.reason)
+// harvest.py's reading of a PR over CodeRabbit's file limit (#733): no ask and no wait brings a review of this head.
+const TOO_MANY_FILES = /^review skipped: too many files/i
+const tooManyFiles = (cr) => cr.state === 'settled' && cr.kind === 'skipped' && TOO_MANY_FILES.test(cr.reason)
 // Manual skips get one tick and one fallback per head, a failed review (#499) or a skip with nothing to review one request
 // per head; a rate limit gets a request each reset window.
 const coderabbitAskable = (cr, clock) => {
@@ -2677,6 +2703,7 @@ const triggerCodeRabbit = async (cycle, r, bots, ended, held) => {
   if (holdsTurn(reviewClock) && (cr.state === 'reviewed' || (cr.state === 'settled' && !limited(cr) && !manual && !reviewFailed(cr) && !nothingToReview(cr)))) {
     return giveUpTurn(cycle, reviewClock)
   }
+  if (tooManyFiles(cr)) return // an earlier ask's wait included
   // Once per head, whatever the outcome: a failed tick is not retried into a storm. Without the switch, only an earlier ask is waited on.
   if (coderabbitTrigger && coderabbitAskable(cr, reviewClock) === 'tick') {
     if (triesSpent('tick') || askAhead(cr, r)) return
@@ -2775,7 +2802,7 @@ const coderabbitAskOf = (cr) => {
   const ends = waitEnds(clock)
   const pastWait = !!(read && read.bots.bots.some(b => b.bot === 'coderabbit' && b.waitSpent)) || next > ends
   const wait = { ...(pastWait ? { pastWait: true } : {}), ...(Number.isFinite(ends) ? { waitEnds: isoSeconds(ends) } : {}) }
-  return { relaunchAsks, asked, ...(nothingToReview(cr) ? { nothingToReview: true } : {}),
+  return { relaunchAsks, asked, ...(nothingToReview(cr) ? { nothingToReview: true } : tooManyFiles(cr) ? { tooManyFiles: cr.reason } : {}),
     ...(limited(cr) ? { nextAt: Number.isFinite(next) ? isoSeconds(next) : null, ...wait }
       : deferredAsk ? { deferred: true, ...(clock.askRefused ? { refused: true } : {}), nextAt: clock.askAt, ...wait }
         : relaunchAsks === 'request' ? { retryAt: cr.retryAt } : {}) }

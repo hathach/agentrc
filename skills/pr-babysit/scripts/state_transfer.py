@@ -4,25 +4,26 @@
   state_transfer.py FILE
 
 FILE is a saved Workflow output holding {"result": {"state": ...}}: the line is
-{digest, state, checkout?}, digest the state's own. The state must carry its digest and stay
-within MAX bytes as compact ASCII JSON, the measure pr-babysit's STATE_MAX takes; MAX bounds the
-memory a load takes, not how far a state may grow (#539). The state goes as saved, its long arrays
-still packed (facts.CHUNKS): the line crosses the same VM boundary, and the workflow unpacks it.
+{file, digest, state, checkout?}, file FILE as given, by which the workflow tells a path its relay
+mistyped (#742), and digest the state's own. The state must carry its digest and stay within MAX
+bytes as compact ASCII JSON, the measure pr-babysit's STATE_MAX takes; MAX bounds the memory a
+load takes, not how far a state may grow (#539). The state goes as saved, its long arrays still
+packed (facts.CHUNKS): the line crosses the same VM boundary, and the workflow unpacks it.
 checkout, when the state pins a checkoutDir other than '.', is {dir, same, seal}
 (seal: facts.sealed): same whether git names this directory's worktree top level
 and dir's as one, false when either cannot be read.
 
 Under AGENTRC_EMIT a state over PART bytes, whose one data module could pass the runtime's limit
 on a Workflow script file (524288 bytes in Claude Code 2.1.322), comes instead as
-{digest, parts, checkout?}: its compact ASCII JSON cut in order into strings of PART // 2
+{file, digest, parts, checkout?}: its compact ASCII JSON cut in order into strings of PART // 2
 characters, at most PART bytes once escaped, each the line of its own data module
 <AGENTRC_EMIT>.partN.js (N from 1), created before the line as that file is claimed, so one already
 there makes the line an error.
 
 The workflow runs it under AGENTRC_EMIT and loads the file that names (facts.py's
 report, lib/seal.py's emit), which then gets the line instead of stdout. Exit 0
-with that line; exit 2 with {"error": ...} when FILE cannot be read, holds no
-state, the state exceeds MAX bytes, a part's file cannot be created or the
+with that line; exit 2 with {"error", "file"} (no file for wrong arguments) when FILE
+cannot be read, holds no state, the state exceeds MAX bytes, a part's file cannot be created or the
 arguments are wrong. Never writes but the emitted files.
 """
 
@@ -95,10 +96,14 @@ def collect(argv):
     p = Parser(prog='state_transfer.py', add_help=False)
     p.add_argument('file')
     a = p.parse_args(argv)
-    state, text = state_of(a.file)
-    checkout = checkout_of(state)
-    whole = {'state': state} if EMIT_TO is None or len(text) <= PART else parts_of(text)
-    return {'digest': state['digest'], **whole, **({'checkout': checkout} if checkout else {})}
+    try:
+        state, text = state_of(a.file)
+        checkout = checkout_of(state)
+        whole = {'state': state} if EMIT_TO is None or len(text) <= PART else parts_of(text)
+    except Unusable as e:
+        e.facts = {'file': a.file}
+        raise
+    return {'file': a.file, 'digest': state['digest'], **whole, **({'checkout': checkout} if checkout else {})}
 
 
 if __name__ == '__main__':

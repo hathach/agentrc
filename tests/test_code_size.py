@@ -28,7 +28,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import guard_survivors, proc_stat, tmpdir  # noqa: E402
+from helpers import guard_survivors, kill_quietly, proc_stat, tmpdir  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO / 'skills' / 'code-size' / 'scripts'
@@ -1128,6 +1128,46 @@ class BuildOutput(ProfileCase):
                     if child:
                         with contextlib.suppress(ProcessLookupError):
                             os.kill(child, signal.SIGKILL)
+
+    @posix_only
+    def test_a_stop_signal_inside_popen_still_stops_the_command(self):
+        """#736: the command is forked, Popen has not returned."""
+        for windows_path in (False, True):
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                with self.subTest(sig=sig, windows_path=windows_path):
+                    pids = []
+                    started = subprocess.Popen._execute_child
+
+                    def signalled(proc, *args, **kw):
+                        started(proc, *args, **kw)
+                        pids.append(proc.pid)
+                        signal.raise_signal(sig)
+
+                    def kill_tree(proc, *_, **__):
+                        proc.kill()
+                        proc.wait()
+
+                    previous = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+                    try:
+                        signal.signal(signal.SIGINT, signal.default_int_handler)
+                        sd.exit_on_termination()
+                        with mock.patch.object(subprocess.Popen, '_execute_child', signalled), \
+                                mock.patch.object(sd, 'TERMINATE_GRACE', 0.2), \
+                                mock.patch.object(sd, 'WINDOWS', new=windows_path), \
+                                mock.patch.object(sd.windows, 'kill_tree', kill_tree), \
+                                self.assertRaises((SystemExit, KeyboardInterrupt)):
+                            sd.run(['sleep', '60'])
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(pids[0], 0)
+                    finally:
+                        for s, handler in previous.items():
+                            signal.signal(s, handler)
+                        for pid in pids:
+                            kill_quietly(pid, signal.SIGKILL)
+
+    def test_a_command_that_does_not_start_raises_its_own_error(self):
+        with self.assertRaises(FileNotFoundError):
+            sd.run(['/nonexistent/command'])
 
     def test_a_command_ignoring_sigterm_is_killed_after_the_grace(self):
         start = time.monotonic()

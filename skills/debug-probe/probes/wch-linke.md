@@ -32,7 +32,8 @@ p2 and p17).
   `fw-update` accepts.
 - **No button for an update.** `fw-update` switches a running probe into IAP
   over USB (`81 0f 01 01`); it re-enumerates as `4348:55e0` on the same port,
-  is flashed and verified, and returns in RV mode with its serial.
+  is flashed and verified, and returned in RV mode with its serial. An update
+  started in DAP mode is untested; `probe.py` takes the probe back in either mode.
 - **Recovery.** The IAP button held at power-up is only for a probe whose
   firmware no longer answers USB. A probe left in IAP mode (button pressed,
   update interrupted) enumerates as `4348:55e0`: `probe.py fw-recover --port

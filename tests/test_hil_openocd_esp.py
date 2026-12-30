@@ -248,10 +248,10 @@ def run(cmd):
     if kind == 'err':
         say(f'Error: {text}')
         return f'HIL-ERR {text}'
-    if kind == 'event':
+    if kind in ('event', 'eventerr'):
         say(f'Error: [esp32p4.hp.cpu0] Execution of event {text} failed:')
         say('Traceback (most recent call last):')
-        return model(cmd)
+        return model(cmd) if kind == 'event' else f'HIL-ERR {text}'
     say(f'Info : {cmd} done')
     return f'HIL-OK {text}'
 def reply(conn, text):
@@ -962,8 +962,45 @@ class Lifecycle(SessionCase):
 
     def test_an_event_failure_on_the_ends_reset_run_is_pending_without_shutdown(self):
         op = self.session(script={'reset run': 'event:reset-assert-post'})
-        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run', 'reset run'])
+        why = 'event reset-assert-post failed on esp32p4.hp.cpu0'
+        self.assertEqual(op.session['failure'], f"'reset run' failed: {why}; asked again: 'reset run' failed: {why}")
+        self.assertPending(op)
+
+    def test_a_reset_run_clean_when_asked_again_ends_the_session_and_the_operation_still_fails(self):
+        """#734: the end left openocd running, which held the farm for every job."""
+        op = self.session(script={'reset#1': 'event:reset-assert-post'})
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run', 'reset run', 'shutdown'])
+        self.assertEqual(op.returncode, 1)
         self.assertEqual(op.session['failure'], "'reset run' failed: event reset-assert-post failed on esp32p4.hp.cpu0")
+        self.assertEqual([s['outcome'] for s in op.steps], ['ok', 'error', 'ok', 'sent'])
+        self.assertEnded(op)
+        rec = json.loads(Path(op.session['receipt']).read_text())
+        self.assertEqual((rec['closed'], rec['cleanup'], rec['submitted']), (True, 'done', 2))
+        self.assertEqual(oe.pending(SERIAL).read(), [], 'its entry withdrawn')
+
+    def test_a_server_left_running_after_the_second_reset_run_keeps_the_first_failure(self):
+        with mock.patch.object(oe, 'CLEANUP_TIMEOUT', 1):
+            op = self.session(script={'reset#1': 'event:reset-assert-post'}, FAKE_IGNORE_SHUTDOWN='1')
+        self.assertEqual(op.session['failure'], "'reset run' failed: event reset-assert-post failed on esp32p4.hp.cpu0; "
+                                                'openocd still runs after shutdown')
+        self.assertPending(op)
+
+    def test_a_second_reset_run_that_does_not_return_is_pending(self):
+        for action, why in (('hang', 'still outstanding after the timeout'), ('err:no target', "asked again: 'reset run' failed: no target")):
+            with self.subTest(action), mock.patch.object(oe, 'CLEANUP_TIMEOUT', 1.5):
+                self.reap()
+                self.events_file.unlink(missing_ok=True)
+                fresh_locks(self)
+                op = self.session(script={'reset#1': 'event:reset-assert-post', 'reset#2': action})
+                self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run', 'reset run'])
+                self.assertIn("'reset run' failed: event reset-assert-post failed", op.session['failure'])
+                self.assertIn(why, op.session['failure'])
+                self.assertPending(op)
+
+    def test_a_reset_run_that_answers_an_error_is_not_asked_again_whatever_its_log_shows(self):
+        op = self.session(script={'reset run': 'eventerr:reset-assert-post'})
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'reset run'])
         self.assertPending(op)
 
     def test_an_event_failure_fails_a_command_that_answered_success(self):
@@ -976,7 +1013,7 @@ class Lifecycle(SessionCase):
     def test_an_unreadable_log_fails_the_command_and_the_end_stays_pending(self):
         with self.unreadable_log(after=1):
             op = self.session(lambda s: (s.check('a'), s.check('never')))
-        self.assertEqual(self.tcl(), ['token?', 'done?', 'a', 'reset run'])
+        self.assertEqual(self.tcl(), ['token?', 'done?', 'a', 'reset run'], 'not asked again')
         self.assertIn("'a' failed: its log could not be read", op.session['failure'])
         self.assertEqual([s['outcome'] for s in op.steps], ['ok', 'error', 'error'])
         self.assertPending(op)
@@ -1986,7 +2023,7 @@ class Reset(SessionCase):
 
     def test_an_event_failure_on_reset_run_is_pending(self):
         op = self.reset(script={'reset run': 'event:reset-assert-post'})
-        self.assertEqual((op.returncode, self.tcl()), (1, ['token?', 'done?', 'reset run']))
+        self.assertEqual((op.returncode, self.tcl()), (1, ['token?', 'done?', 'reset run', 'reset run']))
         self.assertPending(op)
 
     def test_an_init_outstanding_at_the_timeout_is_pending(self):

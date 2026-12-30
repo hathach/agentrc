@@ -17,12 +17,13 @@ coverage globs match every path base..R changes; with `landed`, each PR it names
 base..R and every commit there came with one of those merge commits (an ordinary merge brings its branch, a rebase
 merge's earlier commits do not come with its last), is stated reviewed, or is an empty commit of M..R;
 and the newest validation report, a PR comment by an account with write permission holding a fenced block whose
-first line is `repo-audit-validation: 1` and then {"end": E, "items": [{"id", "result": "pass"|"fail", "ref"}]}
-(no other fields; ref non-empty), passes every expected item recorded as covered. A newer report whose author's
-permission cannot be read leaves the record provisional; no older report stands in for it. A caller without push
-access cannot read permissions (HTTP 403): then only the owner of a user's repository (author_association OWNER)
-counts, never an organisation's (MEMBER), so check an organisation's record with push access. The comments are
-listed twice; a second listing that lost or reordered the first's comments refuses (run it again). It prints
+first line is `repo-audit-validation: 1` and then {"end": E, "pass": {ref: [id]}, "items": [{"id", "result":
+"pass"|"fail", "ref"}]} (either of pass and items; no other fields; ref non-empty), passes every expected item
+recorded as covered. A newer report whose author's permission cannot be read leaves the record provisional; no older
+report stands in for it. A caller without push access cannot read permissions (HTTP 403): then only the owner of a
+user's repository (author_association OWNER) counts, never an organisation's (MEMBER), so check an organisation's
+record with push access. The comments are listed twice; a second listing that lost or reordered the first's comments
+refuses (run it again). It prints
 `complete`, `provisional` (the report is missing, malformed, names another end, fails or misses an item) or
 `invalid` (a PR or ref GitHub does not have included; a repository that answers 404 too, as one the caller cannot
 see does, refuses), each reason after it. Exit 0 complete, 1 otherwise, 2 refused.
@@ -30,9 +31,9 @@ see does, refuses), each reason after it. Exit 0 complete, 1 otherwise, 2 refuse
 report checks the record at E as check does, without the validation comment, and that FILE's {"end", "items":
 [{"id", "result", "ref"}]} names E, the commit its results were taken on, and exactly the record's covered items;
 it prints the comment body: the audit report rendered from the record and git, each record string on one line
-after a fixed prefix, then the validation block. A body over GitHub's comment limit keeps the block and cuts the
-report above it at a line, saying so. It refuses when the block alone does not fit, or does not read back as
-printed, and posts nothing: `gh pr comment <pr.number> --repo <pr.repo> -F <body>` does. Exit 0 printed, 2 refused.
+after a fixed prefix, then the validation block, its passed items grouped by ref (#674: 865 did not fit singly). A
+body over GitHub's comment limit keeps the block and cuts the report above it at a line, saying so. It refuses when
+the block alone does not fit, or does not read back as printed, and posts nothing: `gh pr comment <pr.number> --repo <pr.repo> -F <body>` does. Exit 0 printed, 2 refused.
 
 start takes the base from a complete record (its end E, kind `audit`) or from --base with its kind (`bootstrap` for
 a first audit, refused when head holds a record; `override` to replace one); anything else refuses, offering the
@@ -879,16 +880,37 @@ def check_record(rec):
 
 
 def report_blocks(body):
-    """The JSON of each fenced block in a comment whose first line is VALIDATION (None where it does not parse)."""
+    """The JSON of each fenced block in a comment whose first line is VALIDATION (None where it does not parse), pass groups as items."""
     blocks = []
     for m in FENCE.finditer(body.replace('\r\n', '\n')):
         first, _, rest = m.group(1).partition('\n')
         if first.strip() == VALIDATION:
             try:
-                blocks.append(json.loads(rest))
+                blocks.append(ungrouped(json.loads(rest)))
             except ValueError:
                 blocks.append(None)
     return blocks
+
+
+def grouped(end, items):
+    """A report's block: the ids that pass under their ref, each other item whole."""
+    passed = defaultdict(list)
+    for i in items:
+        if i['result'] == 'pass':
+            passed[i['ref']].append(i['id'])
+    rest = [i for i in items if i['result'] != 'pass']
+    return {'end': end, 'pass': passed, **({'items': rest} if rest else {})}
+
+
+def ungrouped(report):
+    """A block with its pass groups as items; one whose groups are malformed as it is, for check_report to refuse."""
+    if not isinstance(report, dict) or 'pass' not in report:
+        return report
+    passed, items = report['pass'], report.get('items', [])
+    if not isinstance(passed, dict) or not isinstance(items, list) or not all(isinstance(v, list) and v for v in passed.values()):
+        return report
+    return {**{k: v for k, v in report.items() if k != 'pass'},
+            'items': [{'id': i, 'result': 'pass', 'ref': ref} for ref, ids in passed.items() for i in ids] + items}
 
 
 def check_report(s, report):
@@ -1094,7 +1116,8 @@ def report(args):
     if problems:
         raise Refused('\n'.join(problems))
     text = render(repo, rec, end, results['items'])
-    block = f'\n```text\n{VALIDATION}\n{json.dumps({"end": end, "items": results["items"]}, indent=1)}\n```\n'
+    sent = grouped(end, results['items'])
+    block = f'\n```text\n{VALIDATION}\n{json.dumps(sent, indent=1)}\n```\n'
     if len(text) + len(block) > COMMENT_LIMIT:
         # the record is fixed once merged: only the report can give way, never the block check reads
         note = f'\n*The report is cut here to fit GitHub\'s comment limit; the record at `{end[:12]}` holds the ' \
@@ -1105,7 +1128,7 @@ def report(args):
                           'report\'s note: shorten the results\' refs')
         text = text[:text.rfind('\n', 0, room) + 1] + note
     body = text + block
-    if report_blocks(body) != [{'end': end, 'items': results['items']}]:
+    if report_blocks(body) != [ungrouped(sent)]:
         raise Refused('the rendered report hides or adds a validation block: a record string escaped its line')
     print(body, end='')
     return 0

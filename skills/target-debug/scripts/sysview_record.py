@@ -33,7 +33,6 @@ Exit: 0 recorded and exported; 2 bad usage or a GUI request off Linux; 3 decodin
 an export failed, or a signal stopped the run (record.json says which).
 """
 import argparse
-import contextlib
 import datetime
 import json
 import os
@@ -53,6 +52,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import probe_state as ps  # noqa: E402
 from sysview_dump import control_block, prepare_out  # noqa: E402
+from stops import held_stops  # noqa: E402  lib/, on the path probe_state sets
 
 TOOLS = ('systemview', 'Xvfb', 'xdotool', 'unshare')
 USB_SYSFS, USB_DEV = Path('/sys/bus/usb/devices'), Path('/dev/bus/usb')
@@ -144,24 +144,6 @@ def group_gone(proc, timeout):
             return True
         time.sleep(0.05)
     return False
-
-
-@contextlib.contextmanager
-def held_stops():
-    """Stop signals, Ctrl-C included, held while a child is started or a cleanup runs and delivered once that is done:
-    one raised inside Popen would lose the child it had just forked, one raised inside a cleanup would leave the
-    groups it had not stopped yet running, each in a session of its own. A block that fails keeps its own error."""
-    held = []
-    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, *ps.STOP_SIGNALS)}
-    try:
-        for sig in previous:
-            signal.signal(sig, lambda signum, _frame: held.append(signum))
-        yield
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-    if held:
-        signal.raise_signal(held[0])
 
 
 def stop_group(proc):

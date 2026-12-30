@@ -704,9 +704,9 @@ def jlink_session(flasher, cmds, run_dir, tracker):
 
 def ensure_base(flasher, base, run_dir, tracker):
     """Check the board holds its base image (each run verified in place) and rewrite it only on a proven
-    difference, with no reset or go after it (the sketch's flash resets the target); '' or why it failed. A session
-    that proves nothing (a read failure, no connection) writes nothing. `state` names this check's outcome, None until
-    it has one (the dict is shared by every image and step)."""
+    difference, after a reset that halts and with no reset or go after it (the sketch's flash resets the target); '' or
+    why it failed. A session that proves nothing (a read failure, no connection) writes nothing. `state` names this
+    check's outcome, None until it has one (the dict is shared by every image and step)."""
     base['state'] = None
     verify = [f'verifybin {path},{start:#x}' for start, path in base['bins']]
     op = jlink_session(flasher, ['halt', *verify], run_dir, tracker)
@@ -718,9 +718,11 @@ def ensure_base(flasher, base, run_dir, tracker):
     if not differs:
         return f'base check: {why} (nothing written)'
     at = differs.rsplit(',', 1)[1]
-    # loadfile resets the target unless told noreset, which needs the address its .hex form ignores (J-Link
-    # Commander, LoadFile)
-    op = jlink_session(flasher, ['halt', f'loadfile {base["hex"]} 0 noreset', *verify], run_dir, tracker)
+    # The base may write-protect its own flash as it boots: the nRF52 bootloader arms the ACL, which only a reset
+    # clears (nRF52840 PS v1.7 §6.3) and the base arms again once it runs, so the reset is in the session that writes.
+    # `r` halts before the first instruction (J-Link Reset Strategies, Cortex-M type 0). loadfile resets the target
+    # unless told noreset, which needs the address its .hex form ignores (J-Link Commander, LoadFile).
+    op = jlink_session(flasher, ['r', 'halt', f'loadfile {base["hex"]} 0 noreset', *verify], run_dir, tracker)
     why = A.flash.jlink_problem(op)
     if why:
         return f'base rewrite after the run at {at} differed: {why}'

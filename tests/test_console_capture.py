@@ -501,6 +501,14 @@ class WindowsBackendTest(unittest.TestCase):
                 rc = e.code
         return rc, json.loads(stdout.getvalue()) if stdout.getvalue().strip() else None, stderr.getvalue()
 
+    def run_reads(self, reads, *args):
+        """Capture until every one of `reads` is taken, however slow the runner; `seconds` only bounds a hang."""
+        self.port.reads = [*reads, lambda: (signal.raise_signal(signal.SIGINT), b'')[1]]
+        rc, out, err = self.run_main(*args, seconds='30')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out['ended'], f'signal {int(signal.SIGINT)}')
+        return out
+
     def calls(self, name):
         return [c for c in self.port.log if c[0] == name]
 
@@ -526,7 +534,9 @@ class WindowsBackendTest(unittest.TestCase):
     def test_raw_8n1_at_the_baud_then_the_saved_settings_back(self):
         self.port.state.XonChar = self.port.state.XoffChar = b'\x00'    # equal: SetCommState would refuse them
         self.port.saved_state = bytes(self.port.state)
+        t0 = time.perf_counter()    # the capture's own clock
         rc, out, err = self.run_main(baud='921600', seconds='0.2')
+        self.assertGreaterEqual(time.perf_counter() - t0, 0.2)
         self.assertEqual(rc, 0, err)
         self.assertEqual(out['device'], '\\\\.\\COM7')
         self.assertEqual(self.port.log[0], ('nt_open', '\\\\.\\COM7'))
@@ -676,15 +686,11 @@ class WindowsBackendTest(unittest.TestCase):
         self.assert_restored_and_closed(out)
 
     def test_chunks_times_and_marks(self):
-        self.port.reads = [b'', b'ESP-ROM:esp32p4\r\nrst:0x17 (CHIP_USB_UART_RESET)\r\n', b'', b'\x00\xff binary\n']
-        t0 = time.monotonic()
-        rc, out, err = self.run_main('--mark', r'rst:0x[0-9a-f]+', seconds='0.6')
-        elapsed = time.monotonic() - t0
-        self.assertEqual(rc, 0, err)
+        out = self.run_reads([b'', b'ESP-ROM:esp32p4\r\nrst:0x17 (CHIP_USB_UART_RESET)\r\n', b'',
+                              b'\x00\xff binary\n'], '--mark', r'rst:0x[0-9a-f]+')
         data = self.out.read_bytes()
         self.assertEqual(data, b'ESP-ROM:esp32p4\r\nrst:0x17 (CHIP_USB_UART_RESET)\r\n\x00\xff binary\n')
         self.assertEqual((out['bytes'], out['chunks']), (len(data), 2))
-        self.assertEqual(out['ended'], 'time')
         self.assertEqual(out['baseline'], 'the open')
         times = [json.loads(line) for line in Path(out['times']).read_text(encoding='utf-8').splitlines()]
         self.assertEqual([(t['offset'], t['len']) for t in times], [(0, 49), (49, 10)])
@@ -693,7 +699,6 @@ class WindowsBackendTest(unittest.TestCase):
         self.assertEqual(out['firstByteAt'], times[0]['t'])
         self.assertEqual(out['marks'], [{'pattern': r'rst:0x[0-9a-f]+', 'offset': 17, 't': times[0]['t'],
                                          'text': 'rst:0x17'}])
-        self.assertGreaterEqual(elapsed, 0.6)
         polls = [c[1] for c in self.calls('nt_read')]
         self.assertTrue(all(1 <= ms <= self.m.READ_POLL_MS for ms in polls), polls)
         self.assert_restored_and_closed(out)
@@ -701,9 +706,7 @@ class WindowsBackendTest(unittest.TestCase):
     def test_each_chunk_time_is_written_as_it_arrives(self):
         times = Path(str(self.out) + '.times')
         seen = []
-        self.port.reads = [b'boot\n', lambda: (seen.append(times.read_bytes()), b'')[1]]
-        rc, out, err = self.run_main(seconds='0.2')
-        self.assertEqual(rc, 0, err)
+        self.run_reads([b'boot\n', lambda: (seen.append(times.read_bytes()), b'')[1]])
         self.assertEqual([json.loads(line)['len'] for line in seen[0].decode().splitlines()], [5])
 
     def test_ctrl_c_and_ctrl_break_end_the_capture_and_restore(self):
@@ -780,10 +783,8 @@ class WindowsBackendTest(unittest.TestCase):
 
     def test_a_few_early_empty_reads_do_not_end_the_capture(self):
         quick = lambda: b''    # noqa: E731
-        self.port.reads = [quick, quick, b'', quick, quick, b'', b'boot\n', quick, quick]
-        rc, out, err = self.run_main(seconds='0.4')
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(out['ended'], 'time')
+        # b'' last: the read that ends the capture is an early empty one too
+        out = self.run_reads([quick, quick, b'', quick, quick, b'', b'boot\n', quick, quick, b''])
         self.assertEqual(out['bytes'], 5)
 
     def test_port_names_and_refusals(self):
