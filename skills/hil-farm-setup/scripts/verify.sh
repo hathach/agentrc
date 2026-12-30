@@ -134,6 +134,22 @@ bad=$(find /tmp/tinyusb-hil-locks -mindepth 1 ! -type f)
 [ -z "$bad" ] && ok "lock dir holds regular files only" || fail "non-regular lock entries: $bad"
 check "/run/tinyusb-hil root 0700" sh -c '[ "$(stat -c %U:%a /run/tinyusb-hil)" = root:700 ]'
 
+trim=${TRIM_UNIT##*/}
+if [ "$TRIM_RUNS" = 1 ]; then
+  check "trim_runs.py root-owned 0755" sh -c "[ \"\$(stat -c %U:%a $HERE/trim_runs.py)\" = root:755 ]"
+  for u in service timer; do
+    check "$trim.$u is this setup's" cmp "$TRIM_UNIT.$u" <(trim_unit "$u")
+    check "$trim.$u loaded as written, no drop-ins" \
+      test "$(systemctl show -p NeedDaemonReload -p DropInPaths --value "$trim.$u" | xargs)" = no
+  done
+  check "$trim.timer enabled" systemctl is-enabled -q "$trim.timer"
+  check "$trim.timer active" systemctl is-active -q "$trim.timer"
+  check "last trim did not fail (journalctl -u $trim)" sh -c "! systemctl is-failed -q $trim.service"
+else
+  check "no daily trim" sh -c "[ ! -e $TRIM_UNIT.timer ] && [ ! -e $TRIM_UNIT.service ] \
+    && ! systemctl is-active -q $trim.timer $trim.service"
+fi
+
 if [ "$maintenance" = 1 ]; then
   check "runners stopped, no job (maintenance)" farm guard
 fi

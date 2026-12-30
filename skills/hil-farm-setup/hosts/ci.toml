@@ -1,6 +1,7 @@
 # ci.lan (VM 100 on pve): the TinyUSB, TinyUF2, Arduino TinyUSB and nRF52 bootloader HIL farm, the host alone.
 profile = "ci"      # this host's name; a host keeps it, so a mistaken file refuses
 admin = "hathach"   # the admin account: SSH key only and passwordless sudo on a dedicated host
+trim_runs = true    # daily: drop the firmware and sources of ~/hil-remote attempts over 30 days old
 
 [runner.tinyusb]  # one table per runner: its name and labels on GitHub
 name = "tinyusb"

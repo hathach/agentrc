@@ -13,7 +13,8 @@ another session rebuilt.
 Staging goes up by rsync; artifacts come back through the rig helper's `fetch`, which opens every
 path component without following a link, so nothing outside the tree is read.
 - An attempt (create_attempt): a create-only <base>/<id> dir under its own lease
-  <base>/<id>.lease, never wiped or removed here (retention is the adapter's). It is staged
+  <base>/<id>.lease, never wiped or removed here (retention is the adapter's, but a farm host may trim
+  one after 30 days: `hil-farm-setup`'s trim_runs.py, whose INPUTS names the staged top-level dirs). It is staged
   until a detached launch (launch), then polled (attempt_status, wait_attempt) and fetched
   (collect) any number of times; nothing here launches it twice.
 

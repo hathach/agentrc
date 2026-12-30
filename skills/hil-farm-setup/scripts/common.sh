@@ -1,7 +1,7 @@
 # shellcheck shell=bash disable=SC2034  # used by the sourcing scripts
 # Sourced by setup.sh and verify.sh: the farm's users, runners and the sshd policy, so both agree.
-# The host's settings come from its host file (farm.py host-sh): ADMIN, SHARED_HOST, IAR_CHECKS, RUNNERS and each
-# runner's GitHub registration name and labels. ADMIN_HOME is empty when the admin does not exist.
+# The host's settings come from its host file (farm.py host-sh): ADMIN, SHARED_HOST, IAR_CHECKS, TRIM_RUNS, RUNNERS and
+# each runner's GitHub registration name and labels. ADMIN_HOME is empty when the admin does not exist.
 _host_sh=$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/farm.py" host-sh) || return 1
 eval "$_host_sh"
 unset _host_sh
@@ -44,5 +44,42 @@ sshd_effective() { sshd -T -C "user=${1:-$ADMIN},host=devpc,addr=192.0.2.1"; }  
 sshd_denies() {  # USER: sshd prints every denied user on one line
   sshd_effective "$1" | awk -v user="$1" '$1 == "denyusers" {for (i = 2; i <= NF; i++) if ($i == user) found = 1}
     END {exit !found}'
+}
+TRIM_UNIT=/etc/systemd/system/hil-trim-runs  # .service and .timer, on a host whose file sets trim_runs
+trim_unit() {  # service|timer: what setup.sh writes and verify.sh compares
+  if [ "$1" = timer ]; then
+    cat <<EOF
+[Unit]
+Description=Daily trim of old remote HIL attempts
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    return
+  fi
+  cat <<EOF
+[Unit]
+Description=Trim old remote HIL attempts
+
+[Service]
+Type=oneshot
+User=$ADMIN
+ExecStart=/usr/bin/python3 -I /opt/hil-farm/trim_runs.py $ADMIN_HOME/hil-remote --delete
+Nice=19
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=-$ADMIN_HOME/hil-remote
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictSUIDSGID=yes
+EOF
 }
 NFT_DROPIN=/etc/systemd/system/nftables.service.d/hil-farm.conf  # a shared host's: its rules and ours in one load

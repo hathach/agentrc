@@ -807,9 +807,9 @@ class TestHost(unittest.TestCase):
                              capture_output=True, text=True, check=True).stdout
         self.assertEqual(out, 'owner|1|1|tinyusb|a.b|x,y-z\n')
         _, h = self.host('dedicated')
-        out = subprocess.run(['bash', '-c', f'set -u; {farm.host_sh(h)}\necho "$SHARED_HOST $IAR_CHECKS ${{RUNNERS[*]}}"'],
+        out = subprocess.run(['bash', '-c', f'set -u; {farm.host_sh(h)}\necho "$SHARED_HOST $IAR_CHECKS $TRIM_RUNS ${{RUNNERS[*]}}"'],
                              capture_output=True, text=True, check=True).stdout
-        self.assertEqual(out, '0 0 tinyusb tinyuf2\n')   # the runner tables' order
+        self.assertEqual(out, '0 0 0 tinyusb tinyuf2\n')   # the runner tables' order
 
     def test_host_validation(self):
         cfg = farm.load()
@@ -825,6 +825,7 @@ class TestHost(unittest.TestCase):
                             (lambda h: h.update(runner={}), 'runner must hold a table'),
                             (lambda h: h['runner'].update(x={'name': 'x', 'labels': ['x']}), 'runner must hold a table'),
                             (lambda h: h.update(iar='yes'), r"wrong types for \['iar'\]"),
+                            (lambda h: h.update(trim_runs=30), r"wrong types for \['trim_runs'\]"),
                             (lambda h: h['runner']['tinyusb'].update(name='a b'), 'runner.tinyusb: name and labels'),
                             (lambda h: h['runner']['tinyusb'].update(labels=[]), 'runner.tinyusb: name and labels'),
                             (lambda h: h['runner']['tinyusb'].update(labels=['a,b']), 'runner.tinyusb'),
@@ -851,6 +852,9 @@ class TestHost(unittest.TestCase):
             self.assertEqual(farm.main(['validate', '--host', str(bad)]), 1)
             self.assertEqual(farm.main(['validate', '--host', str(HOSTS / 'dedicated.toml')]), 0)
         self.assertIn('profile must be a lowercase name', err.getvalue())
+
+    def test_the_daily_trim_is_off_unless_asked_for(self):
+        self.assertIs(self.host('dedicated')[1]['trim_runs'], False)
 
     def test_every_farm_host_file_validates(self):
         hosts = sorted((Path(farm.HERE).parent / 'hosts').glob('*.toml'))

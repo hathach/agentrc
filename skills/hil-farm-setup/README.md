@@ -46,6 +46,7 @@ while a runner runs, and applies:
 |----------------|----------------------------------------------------------------------------------------------|
 | `runner_path`  | the runners' `.path` on this update                                                          |
 | `iar`          | `verify.sh` from now on                                                                      |
+| `trim_runs`    | the daily trim's timer, installed or removed on this update                                  |
 
 ## Install
 
@@ -153,9 +154,9 @@ Install only after the owner agreed, with the host's earlier runner service, if 
 4. `S=/usr/local/src/agentrc/skills/hil-farm-setup; sudo $S/scripts/setup.sh update --host $S/hosts/<host>.toml
    <tool>` (or no tool for all of them; add `--inputs DIR` when STM32CubeProgrammer changed). `--host` every time
    applies any change to the host's file, and is a no-op otherwise. It refuses while a runner runs and touches only
-   tools, the runners' package, firmware, udev rules, the environment files and the runner units; a tool is switched
-   only after its new install passes its check, and old installs stay in `/opt/hil-farm/tools/<name>/`, the runner's
-   excepted.
+   tools, the runners' package, firmware, udev rules, the environment files, the runner units and the daily trim's; a
+   tool is switched only after its new install passes its check, and old installs stay in
+   `/opt/hil-farm/tools/<name>/`, the runner's excepted.
 5. `sudo /opt/hil-farm/verify.sh --maintenance`, then `sudo systemctl start` the registered runner units (reboot first
    if the firmware changed) and `sudo /opt/hil-farm/verify.sh`.
 
@@ -164,6 +165,18 @@ registration, environment, `_work` and `_diag` kept. The runners never update th
 stops giving jobs to an old release: a warning on each job names the date, so bump the pin before it. After the start,
 a runner may log `Conflict` until GitHub drops its previous session; it reconnects by itself. An update that failed or
 was killed is finished by running it again before the start.
+
+## Trimming old remote attempts
+
+A project's remote HIL attempts (`hil_remote_core.py`) stay in the admin's `~/hil-remote/<project>/<id>`, about 20 GB a
+month on `ci`. With `trim_runs = true` in the host file, `hil-trim-runs.timer` runs `trim_runs.py` daily as the admin,
+with no network and only `~/hil-remote` writable: attempts at least 30 days old lose their firmware, flash readbacks
+included, and their staged inputs, and keep their records, reports and logs. The script's docstring has the exact
+rules. An attempt can be collected after its trim, never launched. To see what it would do, run
+`python3 /opt/hil-farm/trim_runs.py ~/hil-remote` as the admin; `journalctl -u hil-trim-runs` has what it did.
+
+After a failure, `verify.sh` fails until a run succeeds: read the journal, clear the cause, then
+`sudo systemctl start hil-trim-runs`. Without `trim_runs`, an update removes both units and touches no attempt.
 
 ## Adding a runner to a host in service
 
