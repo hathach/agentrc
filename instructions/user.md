@@ -303,3 +303,6 @@ In messages to me, not in text published elsewhere:
   pending.
 - Never search the library tree directly; the skill owns its location and
   search.
+- Before suggesting hardware to buy, or picking a board, probe, sensor or
+  adapter for a task, search what I own with the `inventory` skill. Never
+  copy inventory or order data into a public repository.
