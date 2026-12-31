@@ -190,6 +190,28 @@ class InventoryTest(unittest.TestCase):
             self.assertRegex(err, 'own sku|another product')
         self.assertEqual(self.rows('inventory.csv'), [])
 
+    def test_a_repeated_part_number_alone_reuses_its_item(self):
+        code, _, err = self.shop(line('S1', 1, '', '', 'X-1', 'widget'), line('S1', 2, '', '', 'x-1', 'renamed'))
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual([x['item'] for x in self.rows('orders/shop.csv')], ['shop-x-1'] * 2)
+        self.items({'id': 'moved'})
+        self.table(self.data / 'orders/shop.csv', inv.ORDER_COLUMNS,
+                   [{**x, 'item': 'moved'} for x in self.rows('orders/shop.csv')])
+        code, _, err = self.shop(line('S2', 1, '', '', 'X-1', 'widget'))
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual([x['item'] for x in self.rows('orders/shop.csv')], ['moved'] * 3)
+        self.assertEqual([i['id'] for i in self.rows('inventory.csv')], ['moved'])
+
+    def test_a_part_number_alone_matches_only_another_one_alone(self):
+        for first in (line('S1', 1, '', '', 'X-1', 'one'), line('S1', 1, 'X.1', '', '', 'one')):
+            code, _, err = self.shop(first, line('S2', 1, '', '', 'X.1', 'two'))
+            self.assertEqual((code, 'shop-x-1 is already another product' in err), (2, True), first)
+        self.assertEqual(self.rows('inventory.csv'), [])
+        code, _, err = self.shop(line('S1', 1, '', 'Acme', 'X-1', 'one'), line('S1', 2, 'k2', '', 'X-1', 'two'),
+                                 line('S2', 1, '', '', 'X-1', 'three'))
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual([x['item'] for x in self.rows('orders/shop.csv')], ['acme-x-1', 'shop-k2', 'shop-x-1'])
+
     def test_import_that_would_break_the_inventory_writes_nothing(self):
         before = self.snapshot()
         code, _, err = self.shop(line('S1', 1, 'k', '---', '...', 'no letters'))

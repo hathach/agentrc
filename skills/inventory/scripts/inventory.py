@@ -303,7 +303,13 @@ def same_product(a, b):
 def assign(inventory, seller, line, lines):
     """The id of the item `line` bought, a row added for it when it has none; `lines` are the seller's assigned ones."""
     where = f'order {line["order"]} line {line["line"]}'
-    earlier = [x for x in lines if line['sku'] and x['sku'] == line['sku']]
+    if line['sku']:
+        earlier = [x for x in lines if x['sku'] == line['sku']]
+    elif not line['manufacturer']:
+        # By mpn, not by id: slug() gives X-1 and X.1 the same one.
+        earlier = [x for x in lines if not x['sku'] and not x['manufacturer'] and norm(x['mpn']) == norm(line['mpn'])]
+    else:
+        earlier = []
     for other in earlier:
         if not same_product(other, line):
             was = f'{other["manufacturer"]} {other["mpn"] or other["description"]}'.strip()
