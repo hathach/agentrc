@@ -109,7 +109,11 @@ let them cut. Take a download's checksum from its vendor. Not everything found o
 - **`partly`**: the item is done but for what its notes say was left; an item that needs it waits.
 - **The Calibre library** must be closed on both machines, its content server and any file sync included, until the
   apply ends. The old library stays beside the new one; the owner deletes it.
-- **No answer from the target**: what it was doing may still run there. Run `diff` again; a held lock says it does.
+- **No answer from the target**: what it was doing may still run there, which `diff` does not see. Check its lock with
+  `ssh <target> flock -n .local/state/dev-machine-sync/lock true`: exit 1 means it still runs, 0 that it ended. Then
+  run `diff` again.
+- **A copied tool's `.env`, `.netrc` and the like** are named in `diff`, not blocked: an SDK may ship harmless ones. The
+  owner decides before apply.
 - An installer run by `install` writes where it likes. Read it before listing it.
 
 ## The owner's steps

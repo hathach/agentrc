@@ -1,6 +1,8 @@
 """Tests for dev-machine-sync's dev_sync.py: two home directories on this host, `ssh` a stub that runs the command
 with the target's home, and real git, rsync and SQLite between them."""
 import contextlib
+import hashlib
+import http.server
 import importlib.util
 import io
 import json
@@ -10,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -133,6 +136,16 @@ class Rig(unittest.TestCase):
         self.assertEqual(code, expect, text + err)
         return text + err
 
+    def before(self, request, change):
+        """change() runs on the target just before it is sent this request, after apply compared the machines."""
+        ask = self.ds.Target.ask
+
+        def late(target, do, **kw):
+            if do == request:
+                change()
+            return ask(target, do, **kw)
+        return mock.patch.object(self.ds.Target, 'ask', late)
+
     def origin(self, name='origin', **files):
         """A published repository with one commit, cloned at ~/code/<name> here."""
         bare, clone = self.t / f'{name}.git', self.here / 'code' / name
@@ -157,9 +170,11 @@ class ListTests(Rig):
         code, _, err = self.call('diff', 'laptop')
         self.assertEqual(code, 2, err)
         self.assertIn(why, err)
+        self.assertNotIn('hunter2', err)
 
     def test_a_bad_list_is_refused_with_the_reason(self):
         item = '[[item]]\nid = "x"\n'
+        tool = item + f'kind = "tool"\npath = "a"\nsha256 = "{"0" * 64}"\n'
         for text, why in (
                 ('', 'no [[item]]'),
                 ('[[item]]\nkind = "apt"\n', 'unique id'),
@@ -170,6 +185,9 @@ class ListTests(Rig):
                 (item + 'kind = "review"\npath = "a/../b"', 'a plain path'),
                 (item + 'kind = "review"\npath = "~/b"', 'a plain path'),
                 (item + 'kind = "tool"\npath = "a"\nurl = "b"', 'url and sha256'),
+                (tool + 'url = "https://user:hunter2@example.com/t.tgz"', 'url holds a credential'),
+                (tool + 'url = "user:hunter2@example.com/t.tgz"', 'url holds a credential'),
+                (item + 'kind = "review"\npath = "//b"', 'a plain path'),
                 (item + 'kind = "check"\nprograms = ["a b"]', 'bare name'),
                 (item + 'kind = "apt"\npackages = ["-y"]', 'not a package name'),
                 (item + 'kind = "apt"\npackages = "git"', 'list of strings'),
@@ -179,12 +197,18 @@ class ListTests(Rig):
                 self.bad(text, why)
 
     def test_credentials_and_overlaps_are_refused(self):
+        (self.here / '.ssh').mkdir()
+        (self.here / 'keys').symlink_to('.ssh')
         for text, why in (
                 ('[[item]]\nid = "x"\nkind = "file"\npath = ".ssh/config"', 'holds credentials'),
                 ('[[item]]\nid = "x"\nkind = "tool"\npath = ".claude-other"', 'holds credentials'),
+                (f'[[item]]\nid = "x"\nkind = "file"\npath = "{self.here}/.ssh/config"', 'holds credentials'),
+                ('[[item]]\nid = "x"\nkind = "file"\npath = "keys/config"', 'holds credentials'),
+                ('[[item]]\nid = "x"\nkind = "file"\npath = "x"\n'
+                 f'[[item]]\nid = "y"\nkind = "file"\npath = "{self.here}/x"', 'overlaps'),
                 ('[[item]]\nid = "x"\nkind = "tool"\npath = "app/t"\n'
                  '[[item]]\nid = "y"\nkind = "file"\npath = "app/t/f"', 'overlaps')):
-            with self.subTest(why=why):
+            with self.subTest(why=why, text=text):
                 self.manifest(text)
                 code, _, err = self.call('diff', 'laptop')
                 self.assertEqual(code, 3, err)
@@ -278,6 +302,27 @@ class RepoTests(Rig):
         self.assertIn('1 unpushed commits there', self.diff())
         sh(there, 'checkout', '-qb', 'topic')
         self.assertIn('it is on topic there', self.diff())
+
+    def test_a_published_branch_that_was_rewound_fails_and_records_no_install(self):
+        repo, there = self.pair(a='1')
+        tip = self.commit(repo, push=True, a='2')
+        sh(there, 'pull', '-q')
+        sh(repo, 'reset', '-q', '--hard', 'HEAD~1')
+        sh(repo, 'push', '-qf', 'origin', 'HEAD')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\nfollow = "origin/main"\n'
+                      'install = ["true"]')
+        self.assertRegex(self.apply(expect=1), f'failed   r: .*{tip[:10]}')
+        self.assertEqual(sh(there, 'rev-parse', 'main'), tip)
+        self.assertFalse((self.there / self.ds.STATE / 'installed.json').exists())
+
+    def test_a_branch_switched_there_after_the_comparison_is_not_moved(self):
+        repo, there = self.pair(a='1')
+        old = sh(there, 'rev-parse', 'HEAD')
+        self.commit(repo, push=True, a='2')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\nfollow = "origin/main"')
+        with self.before('repo', lambda: sh(there, 'checkout', '-qb', 'topic')):
+            self.assertIn('failed   r: it is on topic there', self.apply(expect=1))
+        self.assertEqual(sh(there, 'rev-parse', 'topic'), old)
 
     def test_submodules_follow_the_pin_and_local_work_in_one_blocks(self):
         lib = self.origin('lib', x='1')
@@ -394,12 +439,30 @@ class FileTests(Rig):
         (self.here / 'x').chmod(0o600)
         self.assertIn('something changed since that diff', self.apply(expect=3, token=token))
 
+    def test_a_target_changed_after_the_comparison_is_left(self):
+        self.write(self.here, 'new', 'new')
+        self.write(self.here, 'old', 'new')
+        (self.here / 'l').symlink_to('new')
+        self.write(self.there, 'old', 'old')
+        self.write(self.there, 'l', 'old')
+        for kind, path in (('file', 'old'), ('file', 'new'), ('link', 'l')):
+            with self.subTest(kind=kind, path=path):
+                self.manifest(f'[[item]]\nid = "i"\nkind = "{kind}"\npath = "{path}"')
+                if kind == 'link':
+                    (self.there / 'new').write_text('what it points to')
+                with self.before(kind, lambda: (self.there / path).write_text('late edit')):
+                    self.assertIn('changed there since diff', self.apply(expect=1))
+                self.assertEqual((self.there / path).read_text(), 'late edit')
+                self.assertFalse((self.there / path).is_symlink())
+
     def test_a_file_that_seems_to_hold_a_secret_is_blocked_and_never_shown(self):
-        self.write(self.here, 'x', 'export SOME_TOKEN=hunter2\n')
         self.manifest('[[item]]\nid = "f"\nkind = "file"\npath = "x"')
-        text = self.diff()
-        self.assertIn('seems to hold a secret', text)
-        self.assertNotIn('hunter2', text)
+        for held in ('export SOME_TOKEN=hunter2\n', '{"api_key":"hunter2"}', "{'password' : 'hunter2'}"):
+            with self.subTest(held=held):
+                self.write(self.here, 'x', held)
+                text = self.diff()
+                self.assertIn('seems to hold a secret', text)
+                self.assertNotIn('hunter2', text)
 
     def test_review_reports_and_apply_leaves_it(self):
         self.write(self.here, 'x', 'a hunter2')
@@ -417,6 +480,11 @@ class FileTests(Rig):
         self.manifest('[[item]]\nid = "f"\nkind = "file"\npath = "d/x"')
         self.assertRegex(self.diff(), 'blocked .*is a symlink on the target')
 
+    def lock_check(self):
+        """The exit code of the skill page's command for whether an apply still runs there."""
+        command, = re.findall(r'`ssh <target> (flock .*?)`', (SKILL / 'SKILL.md').read_text())
+        return subprocess.run(['ssh', 'laptop', command]).returncode
+
     def test_a_running_apply_there_holds_the_lock(self):
         self.write(self.here, 'x', 'new')
         self.manifest('[[item]]\nid = "f"\nkind = "file"\npath = "x"')
@@ -429,8 +497,10 @@ class FileTests(Rig):
         try:
             holder.stdout.readline()
             self.assertIn('an earlier apply still runs', self.apply(expect=1, token=token))
+            self.assertEqual(self.lock_check(), 1)
         finally:
             holder.communicate(b'\n')
+        self.assertEqual(self.lock_check(), 0)
         self.assertFalse((self.there / 'x').exists())
 
     def test_udev_rules_wait_for_their_group_and_a_missed_restart_is_made_up(self):
@@ -440,7 +510,7 @@ class FileTests(Rig):
         target = self.ds.Target('laptop')
         target.source = target.source.replace(b"UDEV = '/etc/udev/rules.d/'", f'UDEV = {self.ds.UDEV!r}'.encode())
         pending = self.there / self.ds.STATE / 'udev-pending'
-        request = {'path': str(rules), 'data': 'YQ==', 'mode': '644', 'stamp': 's'}
+        request = {'path': str(rules), 'data': 'YQ==', 'mode': '644', 'stamp': 's', 'have': {'exists': False}}
         with self.assertRaisesRegex(self.ds.Fail, 'no group no-such-group'):
             target.ask('file', groups=['no-such-group'], **request)
         self.assertFalse(rules.exists() or pending.exists())
@@ -521,12 +591,55 @@ class ToolTests(Rig):
         (self.there / 'app/cli/cli').write_text('v2')
         self.assertRegex(self.diff(), 'differs .*not what this downloaded')
 
+    def test_an_interrupted_download_starts_over_when_the_server_cannot_resume(self):
+        (self.t / 'cli-1.0').mkdir()
+        (self.t / 'cli-1.0/cli').write_text('v1')
+        subprocess.run(['tar', '-C', self.t, '-czf', self.t / 'cli.tar.gz', 'cli-1.0'], check=True)
+        data = (self.t / 'cli.tar.gz').read_bytes()
+
+        class NoRange(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                with contextlib.suppress(ConnectionError):  # curl hangs up once it sees no range
+                    self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), NoRange)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.manifest(f'[[item]]\nid = "t"\nkind = "tool"\npath = "app/cli"\n'
+                      f'url = "http://127.0.0.1:{server.server_port}/cli.tar.gz"\n'
+                      f'sha256 = "{hashlib.sha256(data).hexdigest()}"')
+        part = self.there / f'{self.ds.staging("app/cli")}.download'
+        part.parent.mkdir(parents=True)
+        part.write_bytes(data[:20])
+        with mock.patch.dict(os.environ, no_proxy='127.0.0.1'):
+            self.apply()
+        self.assertEqual((self.there / 'app/cli/cli').read_text(), 'v1')
+        self.assertFalse(part.exists())
+
     def test_a_tool_that_holds_a_credential_directory_is_blocked(self):
         gh = self.here / '.config/gh'
         gh.mkdir(parents=True)
         (gh / 'hosts.yml').write_text('synthetic')
         self.manifest('[[item]]\nid = "t"\nkind = "tool"\npath = ".config"')
         self.assertRegex(self.diff(), 'blocked .*holds credentials: gh/hosts.yml')
+        (self.here / 'me').symlink_to('.')
+        self.manifest('[[item]]\nid = "t"\nkind = "tool"\npath = "me/.config"')
+        self.assertRegex(self.diff(), 'blocked .*holds credentials: gh/hosts.yml')
+
+    def test_credential_files_nested_in_a_copied_tool_are_reported(self):
+        for name in ('sdk/.env', 'sdk/deep/er/.npmrc', 'sdk/env'):
+            (self.here / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.here / name).write_text('synthetic')
+        self.manifest('[[item]]\nid = "t"\nkind = "tool"\npath = "sdk"')
+        text = self.diff()
+        self.assertRegex(text, 'change .*t: copy')
+        self.assertRegex(text, r'credential files.*: \.env, deep/er/\.npmrc\n')
 
     def test_an_item_waits_for_a_need_that_differs(self):
         for home, text in ((self.here, 'v2'), (self.there, 'v1')):
@@ -614,14 +727,27 @@ class ArduinoTests(Rig):
             'arduino-cli core update-index', 'arduino-cli core install acme:avr@2.0',
             'arduino-cli lib update-index', 'arduino-cli lib install --no-deps Lib@1.1'])
 
+    def test_several_versions_of_a_core_there_are_reported_and_left(self):
+        self.setup_home(self.here, '2.0', '1', ' []')
+        self.setup_home(self.there, '1.0', '1', ' []')
+        (self.there / '.arduino15/packages/acme/hardware/avr/2.0').mkdir()
+        self.manifest('[[item]]\nid = "a"\nkind = "arduino"')
+        self.assertRegex(self.diff(), 'differs .*acme:avr has several versions there: 1.0, 2.0')
+        self.library(self.here, 'New', '1')
+        self.assertRegex(self.apply(expect=1), 'partly +a')
+        self.assertNotIn(' core ', self.log.read_text())
+
     def test_a_library_that_is_a_checkout_there_is_left_and_reported(self):
         self.setup_home(self.here, '1', '1', ' []')
         self.setup_home(self.there, '1', '1', ' []')
         self.library(self.here, 'Dev', '2')
         (self.library(self.there, 'Dev', '1') / '.git').mkdir()
-        self.manifest('[[item]]\nid = "a"\nkind = "arduino"')
+        (self.here / 'x').write_text('new')
+        self.manifest('[[item]]\nid = "a"\nkind = "arduino"\n'
+                      '[[item]]\nid = "f"\nkind = "file"\npath = "x"\nneeds = ["a"]')
         self.assertRegex(self.diff(), 'differs .*Dev is a git checkout or link there, left')
         self.library(self.here, 'New', '1')
+        self.assertRegex(self.diff(), r'change +arduino +a: [\s\S]*blocked +file +f: needs a')
         self.assertRegex(self.apply(expect=1), 'partly +a')
 
 
@@ -694,6 +820,15 @@ class LibraryTests(Rig):
         self.assertIn('only there, goes to the old copy: Old', self.diff())
         self.apply()
         self.assertTrue((there / 'One/book.pdf').exists())
+        self.assertEqual(len(self.olds()), 1)
+        self.diff(expect=0)
+
+    def test_a_library_left_beside_its_place_is_put_back_even_when_it_is_the_same(self):
+        self.shelf(self.here, ('One', '1'))
+        shutil.copytree(self.here / 'Books', self.there / 'Books.old-20260101T000000Z')
+        self.assertRegex(self.diff(), r'change [\s\S]*Books\.old-20260101T000000Z')
+        self.apply()
+        self.assertEqual((self.there / 'Books/One/book.pdf').read_text(), '1')
         self.assertEqual(len(self.olds()), 1)
         self.diff(expect=0)
 

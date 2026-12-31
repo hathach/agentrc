@@ -81,13 +81,17 @@ TYPES = {'submodules': bool, 'strip': int,  # of the keys that are no string
 PRIVATE = ('.ssh', '.gnupg', '.aws', '.docker', '.1password', '.claude', '.claude-*', '.claude.json*', '.codex',
            '.netrc', '.git-credentials', '.password-store', '.config/gh', '.config/op', '.local/share/keyrings',
            '.mozilla', '.config/google-chrome', '.pypirc', '.npmrc')
-SECRET = re.compile(rb'PRIVATE KEY-----|\b\w*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY)\w*[ \t]*[=:][ \t]*["\']?\w',
-                    re.I)
+CREDENTIAL_FILES = {'.env', '.netrc', '.npmrc', '.pypirc', '.git-credentials'}  # reported in a copied tool
+SECRET = re.compile(rb'PRIVATE KEY-----|\b\w*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY)\w*["\']?[ \t]*[=:]'
+                    rb'[ \t]*["\']?\w', re.I)
 KERNEL = re.compile(r'linux-(image|headers|modules|kbuild|base)\b')
 
 
 class Fail(Exception):
-    """One item cannot go on; the message says why."""
+    """One item cannot go on; the message says why. code: the exit code of the command that failed."""
+    def __init__(self, why, code=None):
+        super().__init__(why)
+        self.code = code
 
 
 class Refuse(Exception):
@@ -321,7 +325,9 @@ def probe_tool(item, role):
     seen = {'exists': True, 'digest': digest(entries), 'files': len(entries), 'size': tree_size(entries),
             'dir': path.is_dir() and not path.is_symlink()}
     if role == 'main':
-        seen['private'] = [rel for rel in entries if private(os.path.join(item['path'], rel))]
+        bases = spellings(item['path'])
+        seen['private'] = [rel for rel in entries if any(private(os.path.join(b, rel)) for b in bases)]
+        seen['credential_files'] = sorted(rel for rel in entries if os.path.basename(rel) in CREDENTIAL_FILES)
     else:
         seen['installed'] = records().get(item['id'])
     return seen
@@ -387,7 +393,7 @@ def live_library(path):
 
 
 def probe_library(item, role):
-    path = at(item['path'])
+    path = place = at(item['path'])
     if role == 'target':
         path = live_library(path)
     if path.is_symlink():
@@ -404,6 +410,7 @@ def probe_library(item, role):
     finally:
         db.close()
     return {'exists': True, 'digest': digest(entries), 'size': tree_size(entries), 'busy': users_of_library(),
+            'beside': path.name if path != place else None,
             'open': [n for n in entries if n.startswith('metadata.db-')],
             'books': {u: [title, digest([sorted(by_dir[p].items()), str(when)])] for u, title, p, when in rows}}
 
@@ -474,7 +481,7 @@ def act(argv, cwd=None, env=None):
     p = subprocess.run([str(a) for a in argv], cwd=cwd, stdin=subprocess.DEVNULL, stdout=sys.stderr,
                        env={**os.environ, **(env or {})}, pass_fds=(LOCK_FD,))
     if p.returncode:
-        raise Fail(f'{shlex.join(map(str, argv))[:120]}: exit {p.returncode}')
+        raise Fail(f'{shlex.join(map(str, argv))[:120]}: exit {p.returncode}', p.returncode)
 
 
 def change(repo, *args):
@@ -510,6 +517,12 @@ def backup(path, stamp, sudo=()):
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     act([*sudo, 'cp', '-a', '--no-dereference', path, dest])
     return dest
+
+
+def unchanged(p, look):
+    """Fail unless look, the probe of p's kind, still sees what the verdict was made on."""
+    if look(p, 'target') != p['have']:
+        raise Fail(f'{p["path"]} changed there since diff; run diff and apply again')
 
 
 def has(repo, commit):
@@ -569,7 +582,11 @@ def do_repo(p):
         elif not now:
             change(repo, 'checkout', '-q', '--no-overwrite-ignore', '-B', branch, want)
         else:
+            if (on := out(repo, 'branch', '--show-current')) != branch:
+                raise Fail(f'it is on {on or "a detached HEAD"} there now, not {branch}')
             change(repo, 'merge', '-q', '--ff-only', '--no-overwrite-ignore', want)
+    if (now := head(repo)) != want:  # a merge of an ancestor succeeds and moves nothing
+        raise Fail(f'it is at {now[:10]} there, which {want[:10]} does not contain; was {branch} rewound?')
     if branch and not out(repo, 'config', f'branch.{branch}.remote', check=False):
         change(repo, 'branch', f'--set-upstream-to={remote}/{branch}', branch)
     checkout_submodules(repo, p['subs'])
@@ -602,7 +619,14 @@ def do_download(p):
     new = at(staging(p['path']))
     archive = Path(f'{new}.download')
     archive.parent.mkdir(parents=True, exist_ok=True)
-    act(['curl', '-fL', '--retry', '3', '-C', '-', '-o', archive, p['url']])
+    curl = ['curl', '-fL', '--retry', '3', '-o', archive, p['url']]
+    try:
+        act([*curl, '-C', '-'])
+    except Fail as e:
+        if e.code != 33:  # the server cannot resume what an earlier run left
+            raise
+        archive.unlink()
+        act(curl)
     with open(archive, 'rb') as f:
         got = hashlib.file_digest(f, 'sha256').hexdigest()
     if got != p['sha256']:
@@ -621,6 +645,7 @@ def do_link(p):
         raise Fail(f'{p["to"]} is not on the target')
     for parent in (path.parent, new.parent):
         parent.mkdir(parents=True, exist_ok=True)
+    unchanged(p, probe_link)
     if os.path.lexists(path):
         backup(path, p['stamp'])
     new.unlink(missing_ok=True)
@@ -655,6 +680,7 @@ def do_file(p):
     new = f'{path}.dev-sync-{p["stamp"]}'  # beside it for the rename; udev reads only names ending in .rules
     if os.path.lexists(new):
         raise Fail(f'{new} is in the way')
+    unchanged(p, probe_file)
     if str(path).startswith(UDEV):
         (HOME / STATE / 'udev-pending').touch()  # until udevd restarted, whatever stops us
     if path.exists():
@@ -756,12 +782,14 @@ def load(target):
             if type(value) is not kind_of or not strings:
                 bad(f'{name}: {key} is a {"list of strings" if kind_of is list else kind_of.__name__}')
         for p in [item[k] for k in ('path', 'worktree_of') if k in item]:
-            if '..' in Path(p).parts or p.startswith('~') or os.path.normpath(p) != p or p == '.':
+            if '..' in Path(p).parts or p.startswith(('~', '//')) or os.path.normpath(p) != p or p == '.':
                 bad(f'{name}: {p}: a plain path, relative to the home directory')
             if p.startswith('/') and kind != 'file':
                 bad(f'{name}: only a file item takes an absolute path')
         if kind == 'tool' and ('url' in item) != ('sha256' in item):
             bad(f'{name}: url and sha256 go together')
+        if re.match(r'(\w+:/+)?[^/]*@', item.get('url', '')):
+            bad(f'{name}: its url holds a credential')
         if any(not re.fullmatch(r'[\w.+-]+', p) or p.startswith('-') for p in item.get('programs', [])):
             bad(f'{name}: a program is a bare name')
         if any(not re.fullmatch(r'[a-z0-9][a-z0-9.+:-]*', p) or p.endswith(('-', '+')) and p != 'g++'
@@ -775,6 +803,14 @@ def load(target):
             bad(f'{item["id"]}: needs {", ".join(sorted(wrong))}, which is not applied before it')
         before.add(item['id'])
     return host, items
+
+
+def spellings(path):
+    """path as written and with its symlinked parents resolved, each relative to the home directory if below it."""
+    path = at(path)
+    real = Path(os.path.realpath(path.parent), path.name)
+    return [str(p.relative_to(home) if p.is_relative_to(home) else p)
+            for p, home in ((path, HOME), (real, os.path.realpath(HOME)))]
 
 
 def private(path):
@@ -810,7 +846,8 @@ def expand(items):
     for item in result:
         if 'path' not in item:
             continue
-        if item['kind'] in ('file', 'tool', 'link', 'library') and private(item['path']):
+        item['path'], real = spellings(item['path'])
+        if item['kind'] in ('file', 'tool', 'link', 'library') and (private(item['path']) or private(real)):
             raise Refuse(f'{item["id"]}: {item["path"]} holds credentials; the owner logs in on the target instead')
         for other, kind in paths.items():
             a, b = Path(item['path']), Path(other)
@@ -907,8 +944,10 @@ def judge_tool(item, m, t):
                        url=item['url'], sha256=item['sha256'], strip=item.get('strip', 1))
     if not m['exists']:
         return verdict('blocked', 'not here, and no url')
-    return verdict('change', f'copy {m["size"] / 1e9:.1f} GB', room=m['size'], do='copy', path=item['path'],
-                   dir=m['dir'], want=m['digest'])
+    names = m['credential_files']
+    return verdict('change', f'copy {m["size"] / 1e9:.1f} GB',
+                   names and f'copies what may be credential files: {", ".join(names)}',
+                   room=m['size'], do='copy', path=item['path'], dir=m['dir'], want=m['digest'])
 
 
 def judge_link(item, m, t):
@@ -920,7 +959,7 @@ def judge_link(item, m, t):
     if t.get('dir'):
         return verdict('blocked', 'a real directory is there')
     old = f'{t["link"]} -> ' if t['link'] else 'replaces a file: ' if t['exists'] else ''
-    return verdict('change', f'{old}{to}', do='link', path=item['path'], to=to)
+    return verdict('change', f'{old}{to}', do='link', path=item['path'], to=to, have=t)
 
 
 def judge_arduino(item, m, t):
@@ -935,6 +974,8 @@ def judge_arduino(item, m, t):
         elif t['libraries'].get(name) != wanted:
             libraries.append(f'{name}@{wanted}' if wanted else name)
     left += [f'{name} is there more than once: {", ".join(d)}' for name, d in sorted(t['names'].items()) if len(d) > 1]
+    left += [f'{c} has several versions there: {", ".join(t["cores"][c])}' for c in sorted(m['cores'])
+             if len(t['cores'].get(c, [])) > 1]
     if not (urls or cores or libraries):
         return verdict('differs', *left) if left else verdict('same')
     install = [f'{c}@{v}' for c, v in cores.items()]
@@ -950,10 +991,13 @@ def judge_library(item, m, t):
         return verdict('blocked', 'no Calibre library here')
     if t.get('other'):
         return verdict('blocked', 'something that is no Calibre library is there')
-    if t['exists'] and t['digest'] == m['digest']:
+    beside = t.get('beside')
+    if t['exists'] and t['digest'] == m['digest'] and not beside:
         return verdict('same')
     mine, theirs = m['books'], t.get('books', {})
     notes = [f'{len(mine)} books here, {len(theirs)} there, {len(mine.keys() - theirs.keys())} new']
+    if beside:
+        notes.append(f'not in its place there, put back starting from {beside}, which stays')
     notes += [f'only there, goes to the old copy: {theirs[u][0]}' for u in sorted(theirs.keys() - mine.keys())]
     notes += [f'differs, the one here wins: {mine[u][0]}' for u in sorted(mine.keys() & theirs.keys())
               if mine[u][1] != theirs[u][1]]
@@ -974,7 +1018,7 @@ def judge_file(item, m, t):
     if m['secret']:
         return verdict('blocked', 'it seems to hold a secret; make it a review item')
     return verdict('change', 'replace it, with a backup' if t['exists'] else 'new', do='file', path=item['path'],
-                   groups=m['groups'], digest=m['digest'], mode=m['mode'])
+                   groups=m['groups'], digest=m['digest'], mode=m['mode'], have=t)
 
 
 def judge_review(item, m, t):
@@ -1027,7 +1071,8 @@ class Target:
             answer = json.loads(p.stdout.splitlines()[-1])
         except (IndexError, ValueError):
             raise Refuse(f'no answer from {self.host} (ssh exit {p.returncode}); what it was doing may still run '
-                         'there, so run diff again') from None
+                         f'there: `ssh {self.host} flock -n {STATE}/lock true` exits 1 while it does. Then run diff '
+                         'again') from None
         if 'fail' in answer:
             raise Fail(answer['fail'])
         return answer
@@ -1065,7 +1110,7 @@ def compare(target, items):
                 row = verdict('blocked', f'needs {", ".join(waits)}', *row['notes'])
         elif absent := [i for i in needs if i not in {i['of'] for i in items}]:
             row['notes'].append(f'needs {", ".join(absent)}, not looked at in this run')
-        if row['state'] in ('blocked', 'differs'):
+        if row['partial'] or row['state'] in ('blocked', 'differs'):
             unmet.add(item['of'])
         rows[n] = item, row
     if theirs['udev_pending']:
