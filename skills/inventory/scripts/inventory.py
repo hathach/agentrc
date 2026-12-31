@@ -315,16 +315,17 @@ def assign(inventory, seller, line, lines):
             was = f'{other["manufacturer"]} {other["mpn"] or other["description"]}'.strip()
             raise Refusal(2, f'{where}: sku {line["sku"]} is {was!r} in order {other["order"]}; give each variant its '
                              'own sku, or the same one its recorded text')
+    recorded = [x for order in (*inventory.orders.values(), lines) for x in order]
     owners = sorted({x['item'] for x in earlier})
+    if not owners and product(line):
+        # Only without an owner by sku: that is the shop's exact product, so it outranks a split elsewhere.
+        owners = sorted({x['item'] for x in recorded if product(x) == product(line)}
+                        | {i['id'] for i in inventory.items if product(i) == product(line)})
     if len(owners) > 1:
         raise Refusal(2, f'{where}: its product is already split over items {", ".join(owners)}; record the order by '
                          'hand')
     if owners:
         return owners[0]
-    if product(line):
-        for item in inventory.items:
-            if product(item) == product(line):
-                return item['id']
     new_id = slug(f'{line["manufacturer"]}-{line["mpn"]}' if product(line)
                   else f'{seller}-{line["sku"] or line["mpn"]}')
     new = {**dict.fromkeys(ITEM_COLUMNS, ''), 'id': new_id, 'name': line['description'] or new_id,
@@ -332,7 +333,7 @@ def assign(inventory, seller, line, lines):
     for item in inventory.items:
         if item['id'] == new_id:
             # Only an import cut off after inventory.csv leaves such a row with no order line.
-            bought = any(x['item'] == new_id for order in (*inventory.orders.values(), lines) for x in order)
+            bought = any(x['item'] == new_id for x in recorded)
             if not bought and all(norm(item[c]) == norm(new[c]) for c in ('name', 'manufacturer', 'mpn')):
                 return new_id
             raise Refusal(2, f'{where}: {new_id} is already another product, {item["name"]!r}; add its row and order '

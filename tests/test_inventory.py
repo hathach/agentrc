@@ -231,6 +231,38 @@ class InventoryTest(unittest.TestCase):
                     self.assertIn('left, right; record the order by hand', err)
                     self.assertEqual(self.snapshot(), before)
 
+    def recorded_as(self, *owners):
+        """One shop order line of Acme X-1 per item in `owners`, each under a sku of its own: k1, k2..."""
+        self.table(self.data / 'orders/shop.csv', inv.ORDER_COLUMNS,
+                   [{**line(f'S{n}', 1, f'k{n}', 'Acme', 'X-1', 'widget'), 'item': item}
+                    for n, item in enumerate(owners, 1)])
+
+    def test_a_product_split_over_items_by_sku_is_refused_for_a_new_sku(self):
+        for right, owners in (({}, ('left', 'right')), ({'manufacturer': 'ACME', 'mpn': 'x-1'}, ('left',))):
+            self.items({'id': 'left'}, {'id': 'right', **right})
+            self.recorded_as(*owners)
+            self.assertEqual(self.shop(line('S1', 1, 'k1', 'Acme', 'X-1', 'widget'))[0], 0)
+            before = self.snapshot()
+            for seller, sku in (('shop', 'k9'), ('shop', ''), ('taobao', 't1')):
+                with self.subTest(owners=owners, seller=seller, sku=sku):
+                    code, _, err = self.shop(line('N1', 1, sku, 'acme', 'x-1', 'widget'), seller=seller)
+                    self.assertEqual(code, 2)
+                    self.assertIn('order N1 line 1: ', err)
+                    self.assertIn('left, right; record the order by hand', err)
+                    self.assertEqual(self.snapshot(), before)
+            code, _, err = self.shop(line('S9', 1, 'k1', 'Acme', 'X-1', 'widget'))
+            self.assertEqual((code, err), (0, ''))
+            self.assertEqual(self.rows('orders/shop.csv')[-1]['item'], 'left')
+
+    def test_a_new_sku_reuses_the_item_recorded_for_its_full_part_number(self):
+        self.items({'id': 'moved'})
+        self.recorded_as('moved')
+        for seller, sku in (('shop', 'k9'), ('shop', ''), ('taobao', 't1')):
+            code, _, err = self.shop(line('N' + sku, 1, sku, 'ACME', 'x-1', 'widget'), seller=seller)
+            self.assertEqual((code, err), (0, ''))
+            self.assertEqual(self.rows(f'orders/{seller}.csv')[-1]['item'], 'moved')
+        self.assertEqual([i['id'] for i in self.rows('inventory.csv')], ['moved'])
+
     def test_import_that_would_break_the_inventory_writes_nothing(self):
         before = self.snapshot()
         code, _, err = self.shop(line('S1', 1, 'k', '---', '...', 'no letters'))
