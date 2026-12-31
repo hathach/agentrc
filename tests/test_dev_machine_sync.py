@@ -670,6 +670,45 @@ class ToolTests(Rig):
         self.assertEqual([p.name for p in (self.there / 'app/t').rglob('*') if not p.is_dir()], ['run.py'])
         self.assertIn('1 same', self.diff(0))
 
+    def test_a_python_cache_left_in_staging_does_not_reach_the_place(self):
+        (self.here / 'app/t').mkdir(parents=True)
+        (self.here / 'app/t/run.py').write_text('x')
+        left = self.there / self.ds.staging('app/t') / '__pycache__/.env'
+        left.parent.mkdir(parents=True)
+        left.write_text('of a failed extraction')
+        self.manifest('[[item]]\nid = "t"\nkind = "tool"\npath = "app/t"')
+        self.apply()
+        self.assertEqual([p.name for p in (self.there / 'app/t').rglob('*')], ['run.py'])
+
+    def test_a_tool_that_is_one_file_is_not_placed_inside_a_directory_left_in_staging(self):
+        (self.here / 'app').mkdir()
+        (self.here / 'app/cli').write_text('v1')
+        left = self.there / self.ds.staging('app/cli') / '__pycache__/.env'
+        left.parent.mkdir(parents=True)
+        left.write_text('of a failed extraction')
+        self.manifest('[[item]]\nid = "t"\nkind = "tool"\npath = "app/cli"')
+        self.assertIn('a directory was staged in its place', self.apply(expect=1))
+        self.assertFalse((self.there / 'app/cli').exists())
+        self.apply()
+        self.assertEqual((self.there / 'app/cli').read_text(), 'v1')
+
+    def test_only_a_real_directory_counts_as_a_python_cache(self):
+        t = self.here / 'app/t'
+        for name in ('file', 'to_file', 'to_dir', 'to_nothing'):
+            (t / name).mkdir(parents=True)
+        (t / 'file/__pycache__').write_text('x')
+        for name, to in (('to_file', '../file/__pycache__'), ('to_dir', '../file'), ('to_nothing', 'gone')):
+            (t / name / '__pycache__').symlink_to(to)
+        self.manifest('[[item]]\nid = "t"\nkind = "tool"\npath = "app/t"')
+        self.apply()
+        there = self.there / 'app/t'
+        self.assertEqual((there / 'file/__pycache__').read_text(), 'x')
+        self.assertEqual([os.readlink(there / n / '__pycache__') for n in ('to_file', 'to_dir', 'to_nothing')],
+                         ['../file/__pycache__', '../file', 'gone'])
+        self.assertIn('1 same', self.diff(0))
+        (there / 'to_dir/__pycache__').unlink()
+        self.assertIn('differs', self.diff())
+
     def test_an_item_waits_for_a_need_that_differs(self):
         for home, text in ((self.here, 'v2'), (self.there, 'v1')):
             (home / 'app/t').mkdir(parents=True)

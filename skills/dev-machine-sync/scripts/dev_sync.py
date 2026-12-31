@@ -180,7 +180,7 @@ def tree(path):
     whole = path.is_dir() and not path.is_symlink()
     base = path if whole else path.parent
     for root, dirs, names in os.walk(path) if whole else [(base, [], [path.name])]:
-        dirs[:] = [d for d in dirs if d != '__pycache__']
+        dirs[:] = [d for d in dirs if d != '__pycache__' or os.path.islink(os.path.join(root, d))]
         for name in names + [d for d in dirs if os.path.islink(os.path.join(root, d))]:
             p = os.path.join(root, name)
             rel = os.path.relpath(p, base)
@@ -617,6 +617,9 @@ def do_place(p):
         raise Fail(f'{path} appeared meanwhile')
     if p.get('sha256'):
         record(p['id'], [p['sha256'], digest(tree(new))])
+    elif not p['dir'] and new.is_dir() and not new.is_symlink():
+        shutil.rmtree(new)  # left by an earlier run; rsync put the file into it, which the digest cannot tell
+        raise Fail('a directory was staged in its place, now removed; run diff and apply again')
     elif digest(tree(new)) != p['want']:
         raise Fail('the copy is not what diff saw here; run diff and apply again')
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1140,8 +1143,8 @@ def copy(target, r):
     """A tool from this machine: made ready in the target's own staging, checked by content, then put into place."""
     slash = '/' if r['dir'] else ''
     target.rsync(f'{at(r["path"])}{slash}', staging(r['path']) + slash, '--mkpath', '--checksum', '--delete',
-                 '--exclude=__pycache__')  # tree() skips it, so diff never reported what it holds
-    target.ask('place', path=r['path'], want=r['want'])
+                 '--filter=hide __pycache__/')  # what tree() skips; an exclude would keep one already in staging
+    target.ask('place', path=r['path'], dir=r['dir'], want=r['want'])
 
 
 def library(target, r, stamp):
