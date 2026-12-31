@@ -774,6 +774,8 @@ def load(target):
         bad(f'unknown {", ".join(data)}')
     if not items:
         bad('no [[item]]')
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        bad('item is a list of tables, each under [[item]]')
     if not isinstance(host, str) or host.startswith('-'):
         bad('bad ssh')
     ids = set()
@@ -782,7 +784,7 @@ def load(target):
         if not isinstance(name, str) or not re.fullmatch(r'[\w.+-]+', name) or name in ids:
             bad(f'an item needs a unique id of letters, digits and . _ + -, not {name!r}')
         ids.add(name)
-        if kind not in KINDS:
+        if not isinstance(kind, str) or kind not in KINDS:
             bad(f'{name}: kind is one of {", ".join(KINDS)}')
         need, may = KINDS[kind]
         if wrong := set(item) - need - may - {'id', 'kind', 'needs'} or need - set(item):

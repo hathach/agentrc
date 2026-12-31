@@ -177,7 +177,11 @@ class ListTests(Rig):
         tool = item + f'kind = "tool"\npath = "a"\nsha256 = "{"0" * 64}"\n'
         for text, why in (
                 ('', 'no [[item]]'),
+                ('item = ["x"]', 'item is a list of tables'),
+                ('item = 3', 'item is a list of tables'),
+                ('[item]\nid = "x"\nkind = "review"\npath = "a"', 'item is a list of tables'),
                 ('[[item]]\nkind = "apt"\n', 'unique id'),
+                (item + 'kind = []', 'kind is one of'),
                 (item + 'kind = "nope"', 'kind is one of'),
                 (item + 'kind = "repo"', 'missing or unknown path'),
                 (item + 'kind = "review"\npath = "a"\nurl = "b"', 'missing or unknown url'),
