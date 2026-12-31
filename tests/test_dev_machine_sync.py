@@ -660,6 +660,16 @@ class ToolTests(Rig):
         self.assertRegex(text, 'change .*t: copy')
         self.assertRegex(text, r'credential files.*: \.env, deep/er/\.npmrc\n')
 
+    def test_python_caches_in_a_tool_are_not_copied(self):
+        for name in ('run.py', '__pycache__/.env', 'lib/__pycache__/run.pyc'):
+            path = self.here / 'app/t' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('x')
+        self.manifest('[[item]]\nid = "t"\nkind = "tool"\npath = "app/t"')
+        self.apply()
+        self.assertEqual([p.name for p in (self.there / 'app/t').rglob('*') if not p.is_dir()], ['run.py'])
+        self.assertIn('1 same', self.diff(0))
+
     def test_an_item_waits_for_a_need_that_differs(self):
         for home, text in ((self.here, 'v2'), (self.there, 'v1')):
             (home / 'app/t').mkdir(parents=True)

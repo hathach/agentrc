@@ -1139,7 +1139,8 @@ def show(rows):
 def copy(target, r):
     """A tool from this machine: made ready in the target's own staging, checked by content, then put into place."""
     slash = '/' if r['dir'] else ''
-    target.rsync(f'{at(r["path"])}{slash}', staging(r['path']) + slash, '--mkpath', '--checksum', '--delete')
+    target.rsync(f'{at(r["path"])}{slash}', staging(r['path']) + slash, '--mkpath', '--checksum', '--delete',
+                 '--exclude=__pycache__')  # tree() skips it, so diff never reported what it holds
     target.ask('place', path=r['path'], want=r['want'])
 
 
