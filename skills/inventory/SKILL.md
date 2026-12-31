@@ -27,8 +27,9 @@ rules and the exit codes.
 
 ## Changing the data
 
-Edit `inventory.csv` directly, but never an `id`. When two rows are one product, point the order lines of one at the
-other and delete the spare row. Run `check`, then commit in the data repository.
+Edit `inventory.csv` directly, but never an `id`. When two rows are one product, merge the spare row's filled fields
+(`have` and `free` with their `checked` date, `location`, `hil`, each field's `_source`, `notes`) into the row that
+stays, point its order lines there, then delete it. Run `check`, then commit in the data repository.
 
 ## Adding orders
 

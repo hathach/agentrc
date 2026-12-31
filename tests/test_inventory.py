@@ -125,10 +125,13 @@ class InventoryTest(unittest.TestCase):
             self.assertIn(text, err)
         self.assertIn('S1/1 is repeated', self.shop(good, good)[2])
         self.assertEqual(self.run_cli('import', 'shop', self.tmp / 'none.csv', '--orders', 1, '--lines', 1)[0], 2)
-        self.assertEqual(self.shop(good, seller='../shop')[0], 2)
+        for seller in ('../shop', ''):
+            code, _, err = self.shop(good, seller=seller)
+            self.assertEqual((code, 'is not lower-case words' in err), (2, True), seller)
         err = self.shop(*({**good, 'line': str(n), 'qty': 'x'} for n in range(25)))[2]
         self.assertEqual((err.count('qty'), '... and 5 more' in err), (20, True))
         self.assertEqual(self.rows('inventory.csv'), [])
+        self.assertEqual(list((self.data / 'orders').iterdir()), [])
 
     def test_shops_share_an_item_only_by_a_full_part_number(self):
         self.shop(line('S1', 1, 'k1', 'Acme', 'X-1', 'Acme X-1'), line('S1', 2, '900', '', '', 'loose module'))
@@ -263,6 +266,26 @@ class InventoryTest(unittest.TestCase):
         self.table(self.data / 'orders/shop.csv', inv.ORDER_COLUMNS,
                    [{**line('S1', 1, 'k', 'M', 'P', 'd'), 'item': 'gone'}])
         self.assertIn("item 'gone' is not in inventory.csv", self.run_cli('check')[2])
+
+    @unittest.skipIf(os.name == 'nt' or os.geteuid() == 0, 'needs POSIX permissions that bind the caller')
+    def test_unreadable_orders_directory_is_unavailable_not_empty(self):
+        self.shop(line('S1', 1, 'k1', 'Acme', 'X1', 'Acme X1'))
+        before = self.snapshot()
+        orders = self.data / 'orders'
+        self.addCleanup(orders.chmod, 0o700)
+        orders.chmod(0o300)  # files in it can still be opened and replaced by name
+        results = [self.run_cli('find', 'x1'), self.run_cli('check'),
+                   self.shop(line('S2', 1, 'k2', 'Acme', 'X2', 'Acme X2'))]
+        orders.chmod(0o700)
+        for code, out, err in results:
+            self.assertEqual((code, out, 'unavailable' in err), (3, '', True))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_missing_orders_directory_is_empty(self):
+        (self.data / 'orders').rmdir()
+        self.assertEqual(self.run_cli('check')[0], 0)
+        self.assertEqual(self.shop(line('S1', 1, 'k1', 'Acme', 'X1', 'Acme X1'))[0], 0)
+        self.assertEqual(len(self.rows('orders/shop.csv')), 1)
 
     def test_check_counts_lines_by_status(self):
         self.shop(line('S1', 1, 'a', '', '', 'a'), line('S1', 2, 'b', '', '', 'b', 0, 'unclear'))

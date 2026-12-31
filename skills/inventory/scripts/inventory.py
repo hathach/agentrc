@@ -171,12 +171,20 @@ class Inventory:
     def __init__(self, path):
         try:
             self.items = self.load(path / 'inventory.csv', ITEM_COLUMNS)
-            self.orders = {f.stem: self.load(f, ORDER_COLUMNS) for f in sorted((path / 'orders').glob('*.csv'))}
+            self.orders = {f.stem: self.load(f, ORDER_COLUMNS) for f in self.order_files(path / 'orders')}
         except OSError as e:
             raise Refusal(3, f'the inventory is unavailable: {e}') from e
         problems = list(self.problems())
         if problems:
             raise Refusal(3, f'the inventory is broken:{listed(problems)}')
+
+    @staticmethod
+    def order_files(directory):
+        try:
+            # Not glob(), which takes an unreadable directory for an empty one.
+            return sorted(f for f in directory.iterdir() if f.match('*.csv'))
+        except FileNotFoundError:
+            return []
 
     @staticmethod
     def load(file, columns):
@@ -336,7 +344,7 @@ def write(path, columns, rows):
 
 
 def import_orders(path, seller, file, orders, lines):
-    if seller != slug(seller):
+    if not seller or seller != slug(seller):
         raise Refusal(2, f'seller {seller!r} is not lower-case words joined by "-"')
     new = read_orders(seller, file)
     by_order = grouped(new, 'order')
