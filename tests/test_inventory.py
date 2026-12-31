@@ -185,6 +185,33 @@ class InventoryTest(unittest.TestCase):
                 self.assertEqual(self.shop(line(f'S{n}', 1, f'k{n}', 'Acme', f'X{n}', f'Acme X{n}'))[0], 0)
                 self.assertEqual([oct(p.stat().st_mode & 0o777) for p in files], [oct(mode)] * 2)
 
+    def files_of_another_group(self):
+        """The data files after a first import, 0640 with a group new files do not get; that group."""
+        self.assertEqual(self.shop(line('S0', 1, 'k0', 'Acme', 'X0', 'Acme X0'))[0], 0)
+        files = [self.data / 'inventory.csv', self.data / 'orders' / 'shop.csv']
+        others = sorted(set(os.getgroups()) - {p.stat().st_gid for p in files})
+        if not others:
+            self.skipTest('this process has no supplementary group')
+        for path in files:
+            os.chown(path, -1, others[0])
+            path.chmod(0o640)
+        return files, others[0]
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX groups')
+    def test_import_keeps_the_group_of_the_files_it_replaces(self):
+        files, gid = self.files_of_another_group()
+        self.assertEqual(self.shop(line('S1', 1, 'k1', 'Acme', 'X1', 'Acme X1'))[0], 0)
+        self.assertEqual([(p.stat().st_gid, oct(p.stat().st_mode & 0o777)) for p in files], [(gid, '0o640')] * 2)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX groups')
+    def test_import_replaces_nothing_when_it_cannot_keep_the_group(self):
+        self.files_of_another_group()
+        before = self.snapshot()
+        with mock.patch.object(inv.os, 'fchown', side_effect=PermissionError('not a member')):
+            code, _, err = self.shop(line('S1', 1, 'k1', 'Acme', 'X1', 'Acme X1'))
+        self.assertEqual((code, 'not a member' in err), (3, True))
+        self.assertEqual(self.snapshot(), before)
+
     def test_import_is_refused_while_another_holds_the_lock_only(self):
         good = line('S1', 1, 'k1', 'Acme', 'X1', 'Acme X1')
         with inv.facts.locked(self.data / 'inventory.csv'):

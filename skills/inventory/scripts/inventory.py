@@ -346,14 +346,16 @@ def assign(inventory, seller, line, lines):
 
 def write(path, columns, rows):
     tmp = path.with_name(f'.{path.name}.tmp')
-    mode = stat.S_IMODE(path.stat().st_mode) if os.name == 'posix' and path.exists() else None
+    old = path.stat() if os.name == 'posix' and path.exists() else None
     tmp.unlink(missing_ok=True)  # a killed import's, with a mode of its own
     try:
-        # Created with the old file's mode: one set only afterwards leaves time for another user to open it.
+        # Private until it has the old file's group: until then the old mode would let another group open it.
         with open(tmp, 'w', encoding='utf-8', newline='',
-                  opener=lambda p, flags: os.open(p, flags, 0o666 if mode is None else mode)) as f:
-            if mode is not None:
-                os.chmod(tmp, mode)  # the bits the umask took
+                  opener=lambda p, flags: os.open(p, flags, 0o600 if old else 0o666)) as f:
+            if old:
+                if os.fstat(f.fileno()).st_gid != old.st_gid:
+                    os.fchown(f.fileno(), -1, old.st_gid)
+                os.fchmod(f.fileno(), stat.S_IMODE(old.st_mode))  # last: a chown may clear bits
             out = csv.DictWriter(f, columns, lineterminator='\n')
             out.writeheader()
             out.writerows(rows)
