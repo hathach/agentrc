@@ -347,6 +347,140 @@ class RepoTests(Rig):
         self.assertIn('failed   r: it is on topic there', self.apply(expect=1))
         self.assertEqual(sh(there, 'rev-parse', 'topic'), old)
 
+    def test_a_file_edited_there_after_the_comparison_stops_the_update_and_the_install(self):
+        repo, there = self.pair(a='1')
+        text = '[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\ninstall = ["touch", "ran"]\n'
+        old = sh(there, 'rev-parse', 'HEAD')
+        for behind in (False, True):
+            if behind:
+                self.commit(repo, push=True, b='2')  # git itself would carry the edit of a over
+            for follow in ('', 'follow = "origin/main"\n'):
+                with self.subTest(behind=behind, follow=follow):
+                    self.manifest(text + follow)
+                    with self.before('repo', lambda: (there / 'a').write_text('edited')):
+                        self.assertIn('failed   r: 1 changed tracked files there: a', self.apply(expect=1))
+                    self.assertEqual((sh(there, 'rev-parse', 'HEAD'), (there / 'a').read_text()), (old, 'edited'))
+                    self.assertFalse((there / 'ran').exists())
+                    self.assertFalse((self.there / self.ds.STATE / 'installed.json').exists())
+                sh(there, 'checkout', '-q', '--', 'a')
+
+    def test_a_commit_made_there_on_a_detached_head_after_the_comparison_stops_the_update(self):
+        repo, there = self.pair(a='1')
+        sh(there, 'checkout', '-q', '--detach')
+        self.commit(repo, push=True, a='2')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        mine = []
+        with self.before('repo', lambda: mine.append(self.commit(there, b='mine'))):
+            self.assertIn('failed   r: commits no branch holds there, in .', self.apply(expect=1))
+        self.assertEqual([sh(there, 'rev-parse', 'HEAD')], mine)
+
+    def test_work_in_a_submodule_there_after_the_comparison_stops_the_update(self):
+        self.origin('lib', x='1')
+        repo = self.origin()
+        sh(repo, 'submodule', 'add', '-q', str(self.t / 'lib.git'), 'lib')
+        self.commit(repo, push=True, a='2')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.apply()
+        there = self.there / 'code/origin'
+        old = sh(there, 'rev-parse', 'HEAD')
+        self.commit(repo, push=True, a='3')
+        with self.before('repo', lambda: (there / 'lib/x').write_text('edited')):
+            self.assertIn('failed   r: 1 changed tracked files there: lib/x', self.apply(expect=1))
+        sh(there / 'lib', 'checkout', '-q', '--', 'x')
+        with self.before('repo', lambda: self.commit(there / 'lib', x='mine')):
+            self.assertIn('failed   r: commits no branch holds there, in lib/', self.apply(expect=1))
+        self.assertEqual((sh(there, 'rev-parse', 'HEAD'), (there / 'lib/x').read_text()), (old, 'mine'))
+
+    def test_work_made_there_during_a_fetch_stops_the_update_and_the_install(self):
+        lib = self.origin('lib', x='1')
+        repo = self.origin()
+        sh(repo, 'submodule', 'add', '-q', str(self.t / 'lib.git'), 'lib')
+        self.commit(repo, push=True, a='2')
+        text = '[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\n'
+        self.manifest(text)
+        self.apply()
+        self.manifest(text + 'install = ["touch", "ran"]')
+        there = self.there / 'code/origin'
+        commit = 'git commit -q --allow-empty -m mine'
+        for n, (fetched, worked, work, why) in enumerate((
+                (there, there, 'echo edited > a', 'changed tracked files there: a'),
+                (there, there, commit, 'commits no branch holds there, in .'),
+                (there / 'lib', there / 'lib', commit, 'commits no branch holds there, in lib/'),
+                (there / 'lib', there, 'echo edited > a', 'changed tracked files there: a'),
+                (there / 'lib', there, 'git checkout -q HEAD~1', 'it left'))):
+            with self.subTest(fetched=fetched.name, worked=worked.name, work=work):
+                self.commit(lib, push=True, x=f'new {n}')
+                sh(repo / 'lib', 'pull', '-q', 'origin', 'main')
+                sh(repo, 'add', 'lib')
+                self.commit(repo, push=True, a=f'new {n}')
+                old = sh(worked, 'rev-parse', 'HEAD')
+                sh(fetched, 'config', 'remote.origin.uploadpack',
+                   f"(unset GIT_DIR; cd '{worked}' && {work}); git-upload-pack")
+                self.assertRegex(self.apply(expect=1), f'failed   r: .*{why}')
+                self.assertFalse((there / 'ran').exists())
+                sh(fetched, 'config', '--unset', 'remote.origin.uploadpack')
+                sh(worked, 'checkout', '-qf', old)
+
+    def test_a_pin_whose_branch_was_rewritten_upstream_is_no_work_of_the_target(self):
+        repo = self.origin()
+        w = self.here / 'code/w'
+        sh(repo, 'worktree', 'add', '-q', '--detach', str(w))
+        self.commit(w, b='1')
+        sh(w, 'push', '-q', 'origin', 'HEAD:refs/heads/side')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\n[[item]]\nid = "w"\nkind = "repo"\n'
+                      'path = "code/w"\nworktree_of = "code/origin"')
+        self.apply()
+        for checkout, branch in ((repo, 'main'), (w, 'side')):  # the fetch for r takes side from under w too
+            sh(checkout, 'commit', '-q', '--amend', '-m', 'again')
+            sh(checkout, 'push', '-qf', 'origin', f'HEAD:refs/heads/{branch}')
+        self.assertRegex(self.apply(), r'done     r\ndone     w')
+        self.diff(expect=0)
+
+    def test_a_pin_whose_branch_was_deleted_upstream_is_no_work_of_the_target(self):
+        repo = self.origin()
+        sh(repo, 'checkout', '-qb', 'topic')
+        self.commit(repo, push=True, b='1')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.apply()
+        sh(self.there / 'code/origin', 'config', 'fetch.prune', 'true')
+        sh(repo, 'push', '-q', 'origin', ':topic')
+        sh(repo, 'checkout', '-q', 'main')
+        self.commit(repo, push=True, c='1')
+        self.assertIn('done     r', self.apply())
+
+    def test_an_update_that_failed_after_its_fetch_can_be_applied_again(self):
+        repo = self.origin()
+        there = self.there / 'code/origin'
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.apply()
+        (there / 'out').write_text('mine')
+        (repo / 'out').write_text('theirs')
+        sh(repo, 'add', 'out')
+        sh(repo, 'commit', '-q', '--amend', '-m', 'again')
+        sh(repo, 'push', '-qf', 'origin', 'HEAD')
+        self.assertIn('failed   r', self.apply(expect=1))
+        (there / 'out').unlink()
+        self.assertIn('done     r', self.apply())
+
+    def test_a_submodule_commit_on_no_branch_is_no_work_of_the_target(self):
+        lib = self.origin('lib', x='1')
+        repo = self.origin()
+        sh(repo, 'submodule', 'add', '-q', str(self.t / 'lib.git'), 'lib')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\ninstall = ["test", "-e", "ok"]')
+        for text in '23':  # the first is cloned there, the second fetched
+            with self.subTest(text):
+                (self.there / 'code/origin/ok').unlink(missing_ok=True)
+                sh(lib, 'checkout', '-q', '--detach')
+                pin = self.commit(lib, x=text)
+                sh(lib, 'push', '-q', 'origin', f'{pin}:refs/keep/{text}')
+                sh(repo / 'lib', 'fetch', '-q', 'origin', pin)
+                sh(repo / 'lib', 'checkout', '-q', pin)
+                sh(repo, 'add', 'lib')
+                self.commit(repo, push=True, a=text)
+                self.assertIn('failed   r', self.apply(expect=1))
+                (self.there / 'code/origin/ok').write_text('')
+                self.assertIn('done     r', self.apply())
+
     def test_submodules_follow_the_pin_and_local_work_in_one_blocks(self):
         lib = self.origin('lib', x='1')
         repo = self.origin()

@@ -60,6 +60,7 @@ from pathlib import Path
 
 HOME = Path.home()
 STATE = '.local/state/dev-machine-sync'  # on the target: lock, records, backups, and copies not yet in place
+KEPT = 'refs/dev-machine-sync'           # in a checkout there: published commits no other ref holds any more
 UDEV = '/etc/udev/rules.d/'
 SPARE = 5 << 30                          # bytes left free on the target after a copy
 SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15',
@@ -210,6 +211,12 @@ def gitlinks(repo):
             for line in out(repo, 'ls-files', '-s', '-z').split('\0') if line.startswith('160000 ')}
 
 
+def loose(repo, commit):
+    """Whether repo has commit, but on no branch, tag or remote, nor among the published ones we keep."""
+    return bool(out(repo, 'rev-list', '-1', commit, '--not', '--branches', '--tags', '--remotes', f'--glob={KEPT}/*',
+                    check=False))
+
+
 def survey(repo, prefix=''):
     """(changed tracked files, commits only a detached HEAD holds, {submodule: [its HEAD, the recorded one]}), with
     every initialized submodule's."""
@@ -224,8 +231,7 @@ def survey(repo, prefix=''):
         if (git_dir / mark).exists():
             changed.append(f'{prefix}({mark} in progress)')
     stranded = []
-    if not out(repo, 'branch', '--show-current') and out(repo, 'rev-list', '-1', 'HEAD', '--not', '--branches',
-                                                         '--tags', '--remotes', check=False):
+    if not out(repo, 'branch', '--show-current') and loose(repo, 'HEAD'):
         stranded.append(prefix or '.')
     subs = {}
     for path, want in gitlinks(repo).items():
@@ -237,6 +243,14 @@ def survey(repo, prefix=''):
             stranded += s
             subs.update(inner)
     return changed, stranded, subs
+
+
+def in_the_way(changed, stranded):
+    """Why an update there could lose work survey found, or None."""
+    if changed:
+        return (f'{len(changed)} changed tracked files there: {", ".join(changed[:4])}'
+                + (', ...' if len(changed) > 4 else ''))
+    return f'commits no branch holds there, in {", ".join(stranded)}' if stranded else None
 
 
 def records():
@@ -529,11 +543,31 @@ def has(repo, commit):
     return git(repo, 'cat-file', '-e', f'{commit}^{{commit}}', check=False).returncode == 0
 
 
+def keep(repo, commits):
+    """Hold those of these published commits no ref holds, or survey would take them for the target's work."""
+    for commit in commits:
+        if loose(repo, commit):
+            change(repo, 'update-ref', f'{KEPT}/{commit}', commit)
+
+
 def fetch(repo, remote, commit):
-    if not has(repo, commit):
-        change(repo, 'fetch', '--no-recurse-submodules', remote)
-    if not has(repo, commit):
-        change(repo, 'fetch', '--no-recurse-submodules', remote, commit)
+    # of every worktree, since they share the refs a fetch moves or prunes
+    heads = re.findall(r'^HEAD (\w+)\ndetached$', out(repo, 'worktree', 'list', '--porcelain'), re.M)
+    held = [h for h in heads if not loose(repo, h)]
+    try:
+        if not has(repo, commit):
+            change(repo, 'fetch', '--no-recurse-submodules', remote)
+        if not has(repo, commit):
+            change(repo, 'fetch', '--no-recurse-submodules', remote, commit)
+    finally:
+        keep(repo, [commit, *held])
+
+
+def untouched(repo, prefix=''):
+    """Fail if there is work in repo an update could lose or an install would build."""
+    changed, stranded, _ = survey(repo, prefix)
+    if why := in_the_way(changed, stranded):
+        raise Fail(why)
 
 
 def checkout_submodules(repo, paths):
@@ -545,12 +579,14 @@ def checkout_submodules(repo, paths):
         sub = repo / path
         if not (sub / '.git').exists():
             change(repo, 'submodule', 'update', '--init', '--', path)
+            keep(sub, [want])
         elif head(sub) != want:
             try:
                 fetch(sub, 'origin', want)
             except Fail:  # its URL may have moved with the new commit
                 change(repo, 'submodule', 'sync', '--', path)
                 fetch(sub, 'origin', want)
+            untouched(sub, f'{path}/')
             change(sub, 'checkout', '-q', '--no-overwrite-ignore', '--detach', want)
         checkout_submodules(sub, [p[len(path) + 1:] for p in paths if p.startswith(path + '/')])
 
@@ -586,6 +622,8 @@ def do_repo(p):
             change(store, 'worktree', 'add', '-b', branch, repo, want)
     if branch:
         still_on(repo, branch)  # again: the fetch may have taken minutes
+    if not fresh:
+        untouched(repo)
     if (now := head(repo)) != want:
         if not branch:
             change(repo, 'checkout', '-q', '--no-overwrite-ignore', '--detach', want)
@@ -599,6 +637,10 @@ def do_repo(p):
         change(repo, 'branch', f'--set-upstream-to={remote}/{branch}', branch)
     checkout_submodules(repo, p['subs'])
     if p['install']:
+        if not fresh:
+            untouched(repo)  # again: the submodules' fetches may have taken minutes
+            if head(repo) != want:
+                raise Fail(f'it left {want[:10]} there during the update')
         act(login(p['install']), cwd=repo)
         if gone := outputs_missing(p):
             raise Fail(f'install succeeded but left no {", ".join(gone)}')
@@ -919,11 +961,8 @@ def judge_repo(item, m, t):
         if item.get('worktree_of'):
             how = f'add a worktree of {item["worktree_of"]}'
         return verdict('change', f'{how} at {what}', install, left, **request)
-    if t['changed']:
-        return verdict('blocked', f'{len(t["changed"])} changed tracked files there: {", ".join(t["changed"][:4])}'
-                       + (', ...' if len(t['changed']) > 4 else ''))
-    if t['stranded']:
-        return verdict('blocked', f'commits no branch holds there, in {", ".join(t["stranded"])}')
+    if why := in_the_way(t['changed'], t['stranded']):
+        return verdict('blocked', why)
     if follow and t['head']:
         if t['branch'] != m['follow_branch']:
             return verdict('blocked', f'it is on {t["branch"] or "a detached HEAD"} there, not {m["follow_branch"]}')
