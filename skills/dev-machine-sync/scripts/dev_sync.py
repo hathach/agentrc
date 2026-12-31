@@ -543,24 +543,28 @@ def has(repo, commit):
     return git(repo, 'cat-file', '-e', f'{commit}^{{commit}}', check=False).returncode == 0
 
 
-def keep(repo, commits):
-    """Hold those of these published commits no ref holds, or survey would take them for the target's work."""
-    for commit in commits:
-        if loose(repo, commit):
-            change(repo, 'update-ref', f'{KEPT}/{commit}', commit)
+def keep(repo, commit):
+    """Hold this published commit if no ref does, or survey would take it for the target's work."""
+    if loose(repo, commit):
+        change(repo, 'update-ref', f'{KEPT}/{commit}', commit)
 
 
 def fetch(repo, remote, commit):
     # of every worktree, since they share the refs a fetch moves or prunes
     heads = re.findall(r'^HEAD (\w+)\ndetached$', out(repo, 'worktree', 'list', '--porcelain'), re.M)
-    held = [h for h in heads if not loose(repo, h)]
+    held = {h for h in heads if has(repo, h) and not loose(repo, h)}
+    for h in held:  # before the fetch, which may take their last ref and then be killed
+        change(repo, 'update-ref', f'{KEPT}/{h}', h)
     try:
         if not has(repo, commit):
             change(repo, 'fetch', '--no-recurse-submodules', remote)
         if not has(repo, commit):
             change(repo, 'fetch', '--no-recurse-submodules', remote, commit)
     finally:
-        keep(repo, [commit, *held])
+        keep(repo, commit)
+        for h in held:
+            if out(repo, 'for-each-ref', '--count=1', '--contains', h, 'refs/heads', 'refs/tags', 'refs/remotes'):
+                change(repo, 'update-ref', '-d', f'{KEPT}/{h}')
 
 
 def untouched(repo, prefix=''):
@@ -579,7 +583,7 @@ def checkout_submodules(repo, paths):
         sub = repo / path
         if not (sub / '.git').exists():
             change(repo, 'submodule', 'update', '--init', '--', path)
-            keep(sub, [want])
+            keep(sub, want)
         elif head(sub) != want:
             try:
                 fetch(sub, 'origin', want)
@@ -1130,10 +1134,12 @@ class Target:
         return answer
 
     def rsync(self, source, dest, *options):
-        """rsync to a path under the target's home, holding its lock."""
+        """rsync to a path under the target's home, holding its lock; what is only there is deleted."""
         locked = f'mkdir -p -m 700 {STATE} && flock -n {STATE}/lock rsync'
-        argv = ['rsync', '-a', '--partial-dir=.rsync-partial', '-e', shlex.join(SSH), '--rsync-path', locked, *options,
-                source, f'{self.host}:{dest}']
+        # --partial-dir shields partials from deletion; the risk rule lifts that, after the transfer resumed from them
+        argv = ['rsync', '-a', '--checksum', '--partial-dir=.rsync-partial', '--delete-after',
+                '--filter=risk .rsync-partial/', '-e', shlex.join(SSH), '--rsync-path', locked, *options, source,
+                f'{self.host}:{dest}']
         p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, errors='replace')
         if p.returncode:
             raise Fail(f'rsync exit {p.returncode}; run diff and apply again to resume')
@@ -1183,7 +1189,7 @@ def show(rows):
 def copy(target, r):
     """A tool from this machine: made ready in the target's own staging, checked by content, then put into place."""
     slash = '/' if r['dir'] else ''
-    target.rsync(f'{at(r["path"])}{slash}', staging(r['path']) + slash, '--mkpath', '--checksum', '--delete',
+    target.rsync(f'{at(r["path"])}{slash}', staging(r['path']) + slash, '--mkpath',
                  '--filter=hide __pycache__/')  # what tree() skips; an exclude would keep one already in staging
     target.ask('place', path=r['path'], dir=r['dir'], want=r['want'])
 
@@ -1191,7 +1197,7 @@ def copy(target, r):
 def library(target, r, stamp):
     path = r['path']
     target.ask('seed', path=path)
-    target.rsync(f'{at(path)}/', f'{staging(path)}/', '--checksum', '--delete')
+    target.rsync(f'{at(path)}/', f'{staging(path)}/')
     again = probe_library({'path': path}, 'main')
     if again.get('digest') != r['want'] or again['busy'] or again['open']:
         raise Fail('the library here changed or was opened during the copy; run diff and apply again')

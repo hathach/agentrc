@@ -448,6 +448,38 @@ class RepoTests(Rig):
         self.commit(repo, push=True, c='1')
         self.assertIn('done     r', self.apply())
 
+    def test_an_update_killed_in_its_fetch_can_be_applied_again(self):
+        repo = self.origin()
+        there = self.there / 'code/origin'
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.apply()
+        sh(repo, 'commit', '-q', '--amend', '-m', 'again')
+        sh(repo, 'push', '-qf', 'origin', 'HEAD')
+        hook = there / '.git/hooks/reference-transaction'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\n[ "$1" = committed ] && grep -q refs/remotes/ || exit 0\n'
+                        'read -r _ _ _ python _ < "/proc/$PPID/stat"\nkill -9 "$python"\n')
+        hook.chmod(0o755)
+        self.assertIn('no answer from laptop', self.apply(expect=3))
+        subprocess.run(['flock', self.there / self.ds.STATE / 'lock', 'true'], check=True)  # git outlives the kill
+        hook.unlink()
+        self.assertIn('done     r', self.apply())
+        self.assertEqual(sh(there, 'rev-parse', 'HEAD'), sh(repo, 'rev-parse', 'HEAD'))
+
+    def test_only_commits_no_other_ref_holds_stay_kept(self):
+        repo = self.origin()
+        there = self.there / 'code/origin'
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.apply()
+        self.commit(repo, push=True, a='2')
+        self.apply()
+        self.assertEqual(sh(there, 'for-each-ref', self.ds.KEPT), '')
+        old = sh(repo, 'rev-parse', 'HEAD')
+        sh(repo, 'commit', '-q', '--amend', '-m', 'again')
+        sh(repo, 'push', '-qf', 'origin', 'HEAD')
+        self.apply()
+        self.assertEqual(sh(there, 'for-each-ref', '--format=%(objectname)', self.ds.KEPT), old)
+
     def test_an_update_that_failed_after_its_fetch_can_be_applied_again(self):
         repo = self.origin()
         there = self.there / 'code/origin'
@@ -818,6 +850,16 @@ class ToolTests(Rig):
         self.apply()
         self.assertEqual([p.name for p in (self.there / 'app/t').rglob('*')], ['run.py'])
 
+    def test_a_partial_file_left_in_staging_does_not_reach_the_place(self):
+        (self.here / 'app/t/sub').mkdir(parents=True)
+        (self.here / 'app/t/sub/run.py').write_text('x')
+        left = self.there / self.ds.staging('app/t') / 'sub/.rsync-partial/gone'
+        left.parent.mkdir(parents=True)
+        left.write_text('of a file since deleted here')
+        self.manifest('[[item]]\nid = "t"\nkind = "tool"\npath = "app/t"')
+        self.apply()
+        self.assertEqual(sorted(p.name for p in (self.there / 'app/t').rglob('*')), ['run.py', 'sub'])
+
     def test_a_tool_that_is_one_file_is_not_placed_inside_a_directory_left_in_staging(self):
         (self.here / 'app').mkdir()
         (self.here / 'app/cli').write_text('v1')
@@ -1017,6 +1059,15 @@ class LibraryTests(Rig):
         self.assertEqual(self.olds(), [])
         self.apply()
         self.assertEqual((there / 'One/book.pdf').read_text(), 'later')
+
+    def test_a_partial_file_left_in_staging_does_not_reach_the_library(self):
+        self.shelf(self.here, ('One', '1'))
+        left = self.there / self.ds.staging('Books') / 'One/.rsync-partial/gone.pdf'
+        left.parent.mkdir(parents=True)
+        left.write_text('of a book since renamed here')
+        self.apply()
+        self.assertEqual([p.name for p in (self.there / 'Books/One').iterdir()], ['book.pdf'])
+        self.diff(expect=0)
 
     def test_a_swap_cut_between_its_renames_is_completed_by_the_next_apply(self):
         self.shelf(self.here, ('One', '1'))
