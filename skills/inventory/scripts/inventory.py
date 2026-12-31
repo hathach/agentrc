@@ -317,16 +317,17 @@ def assign(inventory, seller, line, lines):
                              'own sku, or the same one its recorded text')
     recorded = [x for order in (*inventory.orders.values(), lines) for x in order]
     owners = sorted({x['item'] for x in earlier})
-    if not owners and product(line):
+    key = product(line)
+    if not owners and key:
         # Only without an owner by sku: that is the shop's exact product, so it outranks a split elsewhere.
-        owners = sorted({x['item'] for x in recorded if product(x) == product(line)}
-                        | {i['id'] for i in inventory.items if product(i) == product(line)})
+        owners = sorted({x['item'] for x in recorded if product(x) == key}
+                        | {i['id'] for i in inventory.items if product(i) == key})
     if len(owners) > 1:
         raise Refusal(2, f'{where}: its product is already split over items {", ".join(owners)}; record the order by '
                          'hand')
     if owners:
         return owners[0]
-    new_id = slug(f'{line["manufacturer"]}-{line["mpn"]}' if product(line)
+    new_id = slug(f'{line["manufacturer"]}-{line["mpn"]}' if key
                   else f'{seller}-{line["sku"] or line["mpn"]}')
     new = {**dict.fromkeys(ITEM_COLUMNS, ''), 'id': new_id, 'name': line['description'] or new_id,
            'manufacturer': line['manufacturer'], 'mpn': line['mpn']}
