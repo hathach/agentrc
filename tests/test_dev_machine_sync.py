@@ -1,0 +1,739 @@
+"""Tests for dev-machine-sync's dev_sync.py: two home directories on this host, `ssh` a stub that runs the command
+with the target's home, and real git, rsync and SQLite between them."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from helpers import git_env, guard_survivors, make_stub, tmpdir  # noqa: E402
+
+if os.name == 'nt':
+    raise unittest.SkipTest('syncs two Debian machines')
+
+SKILL = Path(__file__).resolve().parents[1] / 'skills' / 'dev-machine-sync'
+SCRIPT = SKILL / 'scripts' / 'dev_sync.py'
+
+SSH = '''
+import os, sys
+if os.environ.get('STUB_DOWN'):
+    print('ssh: no route', file=sys.stderr); sys.exit(255)
+args = sys.argv[1:]
+while args[0] == '-o':
+    del args[:2]
+assert args[0] == 'laptop', args
+os.environ['HOME'] = os.environ['STUB_HOME']
+os.chdir(os.environ['HOME'])
+os.execvp('sh', ['sh', '-c', ' '.join(args[1:])])
+'''
+SUDO = '''
+import os, sys
+args = sys.argv[1:]
+assert args[0] == '-n', args
+os.execvp(args[1], args[1:])
+'''
+RECORD = '''
+import os, sys
+with open(os.environ['STUB_LOG'], 'a') as f:
+    print(os.path.basename(sys.argv[0]), *sys.argv[1:], file=f)
+'''
+APT = RECORD + '''
+if '-s' in sys.argv:
+    print(open(os.environ['STUB_LOG'] + '.sim').read())
+'''
+
+
+def setUpModule():
+    guard_survivors(__name__)
+
+
+def sh(cwd, *args):
+    return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@unittest.skipUnless(shutil.which('rsync') and shutil.which('flock'), 'needs rsync and flock')
+class Rig(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tmpdir(self))
+        self.here, self.there, bin_dir = self.t / 'here', self.t / 'there', self.t / 'bin'
+        for d in (self.here, self.there, bin_dir):
+            d.mkdir()
+        cfg = self.t / 'gitconfig'
+        cfg.write_text('[init]\n defaultBranch = main\n[protocol "file"]\n'
+                       ' allow = always\n[uploadpack]\n allowAnySHA1InWant = true\n')
+        make_stub(bin_dir, 'ssh', SSH)
+        make_stub(bin_dir, 'sudo', SUDO)
+        make_stub(bin_dir, 'systemctl', RECORD)
+        make_stub(bin_dir, 'arduino-cli', RECORD)
+        make_stub(bin_dir, 'apt-get', APT)
+        make_stub(bin_dir, 'apt-mark', "print('heldpkg')")
+        make_stub(bin_dir, 'dpkg-query', "print('git git installed')")
+        make_stub(bin_dir, 'dpkg', "import sys; [print('pkg:', a) for a in sys.argv if a.endswith('owned.rules')]")
+        self.log = self.t / 'log'
+        self.log.write_text('')
+        self.bin = bin_dir
+        # a login shell on the target reads this; the host's /etc/profile resets PATH before it
+        for home in (self.here, self.there):
+            (home / '.bash_profile').write_text(f'PATH="{bin_dir}:$PATH"\n')
+        env = git_env(GIT_CONFIG_GLOBAL=str(cfg), HOME=str(self.here),
+                      PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}', STUB_HOME=str(self.there),
+                      STUB_LOG=str(self.log))
+        env.pop('XDG_CONFIG_HOME', None)
+        patch = mock.patch.dict(os.environ, env, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        spec = importlib.util.spec_from_file_location('dev_sync', SCRIPT)
+        self.ds = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.ds)
+        # one host plays both machines: this side claims the target's home and another machine id
+        real = self.ds.facts()
+        self.ds.facts = lambda: {**real, 'machine': 'main', 'home': str(self.there)}
+        self.ds.SPARE = 0
+        self.ds.users_of_library = lambda: []
+        connect = self.ds.Target.__init__
+
+        def quiet(target, host):  # a Calibre the host itself runs is not the target's
+            connect(target, host)
+            target.source = target.source.replace(b'\nserve()\n', b'\nusers_of_library = lambda: []\nserve()\n')
+        self.ds.Target.__init__ = quiet
+
+    def manifest(self, text):
+        path = self.here / '.config/agentrc/dev-machine-sync/laptop.toml'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def call(self, *argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                code = self.ds.main(list(argv))
+            except SystemExit as e:
+                code = e.code
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def diff(self, expect=1, only=()):
+        code, text, err = self.call('diff', 'laptop', *[a for o in only for a in ('--only', o)])
+        self.assertEqual(code, expect, text + err)
+        return text
+
+    def token(self, text):
+        return re.search(r'^token (\w+)$', text, re.M)[1]
+
+    def apply(self, expect=0, only=(), token=None):
+        token = token or self.token(self.diff(only=only))
+        code, text, err = self.call('apply', 'laptop', '--proceed', token, *[a for o in only for a in ('--only', o)])
+        self.assertEqual(code, expect, text + err)
+        return text + err
+
+    def origin(self, name='origin', **files):
+        """A published repository with one commit, cloned at ~/code/<name> here."""
+        bare, clone = self.t / f'{name}.git', self.here / 'code' / name
+        sh(self.t, 'init', '-q', '--bare', str(bare))
+        sh(self.t, 'clone', '-q', str(bare), str(clone))
+        self.commit(clone, push=True, **(files or {'a': '1'}))
+        return clone
+
+    def commit(self, repo, push=False, **files):
+        for name, text in files.items():
+            (repo / name).write_text(text)
+            sh(repo, 'add', '-f', name)
+        sh(repo, 'commit', '-qm', 'c')
+        if push:
+            sh(repo, 'push', '-q', 'origin', 'HEAD')
+        return sh(repo, 'rev-parse', 'HEAD')
+
+
+class ListTests(Rig):
+    def bad(self, text, why):
+        self.manifest(text)
+        code, _, err = self.call('diff', 'laptop')
+        self.assertEqual(code, 2, err)
+        self.assertIn(why, err)
+
+    def test_a_bad_list_is_refused_with_the_reason(self):
+        item = '[[item]]\nid = "x"\n'
+        for text, why in (
+                ('', 'no [[item]]'),
+                ('[[item]]\nkind = "apt"\n', 'unique id'),
+                (item + 'kind = "nope"', 'kind is one of'),
+                (item + 'kind = "repo"', 'missing or unknown path'),
+                (item + 'kind = "review"\npath = "a"\nurl = "b"', 'missing or unknown url'),
+                (item + 'kind = "repo"\npath = "/abs"', 'only a file item'),
+                (item + 'kind = "review"\npath = "a/../b"', 'a plain path'),
+                (item + 'kind = "review"\npath = "~/b"', 'a plain path'),
+                (item + 'kind = "tool"\npath = "a"\nurl = "b"', 'url and sha256'),
+                (item + 'kind = "check"\nprograms = ["a b"]', 'bare name'),
+                (item + 'kind = "apt"\npackages = ["-y"]', 'not a package name'),
+                (item + 'kind = "apt"\npackages = "git"', 'list of strings'),
+                (item + 'kind = "review"\npath = "a"\nneeds = ["y"]', 'not applied before it'),
+                ('ssh = "-oProxyCommand=x"\n' + item + 'kind = "review"\npath = "a"', 'bad ssh')):
+            with self.subTest(why=why, text=text):
+                self.bad(text, why)
+
+    def test_credentials_and_overlaps_are_refused(self):
+        for text, why in (
+                ('[[item]]\nid = "x"\nkind = "file"\npath = ".ssh/config"', 'holds credentials'),
+                ('[[item]]\nid = "x"\nkind = "tool"\npath = ".claude-other"', 'holds credentials'),
+                ('[[item]]\nid = "x"\nkind = "tool"\npath = "app/t"\n'
+                 '[[item]]\nid = "y"\nkind = "file"\npath = "app/t/f"', 'overlaps')):
+            with self.subTest(why=why):
+                self.manifest(text)
+                code, _, err = self.call('diff', 'laptop')
+                self.assertEqual(code, 3, err)
+                self.assertIn(why, err)
+
+    def test_the_example_in_the_skill_page_is_a_valid_list(self):
+        self.manifest(re.search(r'```toml\n(.*?)```', (SKILL / 'SKILL.md').read_text(), re.S)[1])
+        _, items = self.ds.load('laptop')
+        self.assertEqual({i['kind'] for i in items}, set(self.ds.KINDS), 'an example of every kind')
+
+    def test_an_unreachable_or_wrong_machine_is_refused(self):
+        self.manifest('[[item]]\nid = "x"\nkind = "review"\npath = "a"')
+        with mock.patch.dict(os.environ, STUB_DOWN='1'):
+            self.assertEqual(self.call('diff', 'laptop')[0], 3)
+        facts = self.ds.facts()
+        self.assertIsNone(self.ds.mismatch(facts, {**facts, 'machine': 'other'}))
+        self.assertIn('this machine', self.ds.mismatch(facts, facts))
+        for key in ('user', 'home', 'release', 'arch'):
+            self.assertIn(key, self.ds.mismatch(facts, {**facts, 'machine': 'other', key: 'x'}))
+
+
+class RepoTests(Rig):
+    def test_a_missing_checkout_is_cloned_at_the_same_commit_and_then_is_the_same(self):
+        repo = self.origin()
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.assertIn('clone', self.diff())
+        self.apply()
+        self.assertEqual(sh(self.there / 'code/origin', 'rev-parse', 'HEAD'), sh(repo, 'rev-parse', 'HEAD'))
+        self.diff(expect=0)
+
+    def test_diff_changes_nothing_on_the_target(self):
+        self.origin()
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.diff()
+        self.assertEqual(sorted(p.name for p in self.there.iterdir()), ['.bash_profile'])
+
+    def pair(self, **files):
+        """The repo here and its copy there, one commit behind."""
+        repo = self.origin(**files)
+        there = self.there / 'code/origin'
+        sh(self.t, 'clone', '-q', str(self.t / 'origin.git'), str(there))
+        return repo, there
+
+    def test_a_pin_moves_a_detached_head_and_leaves_branches_stashes_and_untracked_files(self):
+        repo, there = self.pair(a='1')
+        old = sh(there, 'rev-parse', 'HEAD')
+        (there / 'a').write_text('wip')
+        sh(there, 'stash')
+        (there / 'mine').write_text('keep')
+        new = self.commit(repo, push=True, a='2')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.apply()
+        self.assertEqual([sh(there, 'rev-parse', r) for r in ('HEAD', 'main')], [new, old])
+        self.assertEqual(((there / 'mine').read_text(), len(sh(there, 'stash', 'list').splitlines())), ('keep', 1))
+
+    def test_what_an_update_could_lose_blocks_it(self):
+        repo, there = self.pair(a='1')
+        self.commit(repo, push=True, a='2')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        (there / 'a').write_text('edited')
+        self.assertRegex(self.diff(), r'blocked .*changed tracked files there: a')
+        sh(there, 'checkout', '-q', '--', 'a')
+        sh(there, 'checkout', '-q', '--detach')
+        self.commit(there, b='mine')
+        self.assertRegex(self.diff(), 'blocked .*commits no branch holds')
+
+    def test_an_untracked_or_ignored_file_in_the_way_is_kept_and_fails_the_item(self):
+        repo, there = self.pair(a='1', **{'.gitignore': 'out\n'})
+        self.commit(repo, push=True, out='theirs')
+        (there / 'out').write_text('mine')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.assertIn('failed   r', self.apply(expect=1))
+        self.assertEqual((there / 'out').read_text(), 'mine')
+
+    def test_unpushed_commits_need_follow_which_fast_forwards_to_the_published_tip(self):
+        repo, there = self.pair(a='1')
+        tip = self.commit(repo, push=True, a='2')
+        self.commit(repo, a='wip')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.assertIn('1 unpushed commits here; name a published branch', self.diff())
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\nfollow = "origin/main"')
+        self.assertIn('stays here: 1 unpushed commits', self.diff())
+        self.apply()
+        self.assertEqual([sh(there, 'rev-parse', 'main'), sh(there, 'branch', '--show-current')], [tip, 'main'])
+
+    def test_follow_never_moves_another_branch_or_over_unpushed_commits(self):
+        repo, there = self.pair(a='1')
+        self.commit(repo, push=True, a='2')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\nfollow = "origin/main"')
+        self.commit(there, b='mine')
+        self.assertIn('1 unpushed commits there', self.diff())
+        sh(there, 'checkout', '-qb', 'topic')
+        self.assertIn('it is on topic there', self.diff())
+
+    def test_submodules_follow_the_pin_and_local_work_in_one_blocks(self):
+        lib = self.origin('lib', x='1')
+        repo = self.origin()
+        sh(repo, 'submodule', 'add', '-q', str(self.t / 'lib.git'), 'lib')
+        self.commit(repo, push=True, a='2')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.apply()
+        there = self.there / 'code/origin/lib'
+        self.assertEqual((there / 'x').read_text(), '1')
+        want = self.commit(lib, push=True, x='2')
+        sh(repo / 'lib', 'pull', '-q', 'origin', 'main')
+        sh(repo, 'add', 'lib')
+        self.commit(repo, push=True, a='3')
+        (there / 'x').write_text('edited')
+        self.assertIn('changed tracked files there: lib/x', self.diff())
+        sh(there, 'checkout', '-q', '--', 'x')
+        self.apply()
+        self.assertEqual(sh(there, 'rev-parse', 'HEAD'), want)
+        self.diff(expect=0)
+
+    def test_a_worktree_is_added_to_its_own_checkout_there(self):
+        repo, there = self.pair(a='1')
+        sh(repo, 'worktree', 'add', '-q', '--detach', '.worktrees/w')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\n[[item]]\nid = "w"\nkind = "repo"\n'
+                      'path = "code/origin/.worktrees/w"\nworktree_of = "code/origin"')
+        self.apply()
+        self.assertIn(str(there / '.worktrees/w'), sh(there, 'worktree', 'list'))
+
+    def test_install_runs_until_it_succeeded_for_this_commit_and_its_outputs_exist(self):
+        self.origin(**{'install.sh': 'echo ran >> "$HOME/ran"; test -e "$HOME/ok" && touch "$HOME/built"\n'})
+        text = ('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\ninstall = ["sh", "install.sh"]\n'
+                'outputs = ["built"]\n')
+        self.manifest(text)
+        self.assertIn('failed   r', self.apply(expect=1))
+        (self.there / 'ok').write_text('')
+        self.assertIn('run sh install.sh', self.diff())
+        self.apply()
+        self.diff(expect=0)
+        (self.there / 'built').unlink()
+        self.assertIn('run sh install.sh', self.diff())
+        self.apply()
+        self.manifest(text.replace('"install.sh"]', '"install.sh", "more"]'))
+        self.assertIn('run sh install.sh more', self.diff())
+        self.assertEqual((self.there / 'ran').read_text().count('ran'), 3)
+
+    def test_a_checkout_behind_a_symlink_there_is_not_touched(self):
+        repo, there = self.pair(a='1')
+        old = sh(there, 'rev-parse', 'HEAD')
+        there.rename(self.there / 'elsewhere')
+        there.symlink_to(self.there / 'elsewhere')
+        self.commit(repo, push=True, a='2')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        self.assertRegex(self.diff(), 'blocked .*origin is a symlink on the target')
+        self.assertEqual(sh(self.there / 'elsewhere', 'rev-parse', 'HEAD'), old)
+
+    def test_a_remote_of_another_repository_there_shows_in_diff(self):
+        repo, there = self.pair(a='1')
+        self.commit(repo, push=True, a='2')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        sh(there, 'remote', 'rename', 'origin', 'mine')
+        self.assertNotIn('adds the remote', self.diff())
+        sh(there, 'remote', 'set-url', 'mine', 'https://user:hunter2@example.com/fork')
+        self.assertIn('adds the remote origin', self.diff())
+        sh(there, 'remote', 'rename', 'mine', 'origin')
+        text = self.diff()
+        self.assertRegex(text, 'blocked .*origin is another repository there')
+        self.assertNotIn('hunter2', text)
+
+    def test_a_glob_makes_one_item_per_checkout_and_only_selects_among_them(self):
+        self.origin('one')
+        self.origin('two')
+        self.manifest('[[item]]\nid = "all"\nkind = "repo"\npath = "code/*"')
+        self.apply(only=['all:code/two'])
+        self.assertEqual([p.name for p in (self.there / 'code').iterdir()], ['two'])
+        self.assertEqual(self.diff(only=['all']).count('clone'), 1)
+
+    def test_a_remote_url_with_a_credential_is_not_sent(self):
+        repo = self.origin()
+        sh(repo, 'remote', 'add', 'x', 'https://user:hunter2@example.com/r.git')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        text = self.diff()
+        self.assertIn('holds a credential', text)
+        self.assertNotIn('hunter2', text)
+
+
+class FileTests(Rig):
+    def write(self, home, path, text):
+        p = home / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def test_a_file_is_replaced_with_a_backup_that_keeps_its_mode(self):
+        self.write(self.here, '.config/x', 'new')
+        old = self.write(self.there, '.config/x', 'old')
+        old.chmod(0o600)
+        self.manifest('[[item]]\nid = "f"\nkind = "file"\npath = ".config/x"')
+        self.apply()
+        self.assertEqual((old.read_text(), old.stat().st_mode & 0o777), ('new', 0o600))
+        saved = [p for p in (self.there / '.local/state/dev-machine-sync/backup').rglob('x') if p.is_file()]
+        self.assertEqual([(p.read_text(), p.stat().st_mode & 0o777) for p in saved], [('old', 0o600)])
+        self.diff(expect=0)
+
+    def test_a_change_after_diff_needs_a_new_diff(self):
+        self.write(self.here, 'x', 'new')
+        there = self.write(self.there, 'x', 'old')
+        self.manifest('[[item]]\nid = "f"\nkind = "file"\npath = "x"')
+        token = self.token(self.diff())
+        there.write_text('other')
+        self.assertIn('something changed since that diff', self.apply(expect=3, token=token))
+        self.assertEqual(there.read_text(), 'other')
+        token = self.token(self.diff())
+        (self.here / 'x').chmod(0o600)
+        self.assertIn('something changed since that diff', self.apply(expect=3, token=token))
+
+    def test_a_file_that_seems_to_hold_a_secret_is_blocked_and_never_shown(self):
+        self.write(self.here, 'x', 'export SOME_TOKEN=hunter2\n')
+        self.manifest('[[item]]\nid = "f"\nkind = "file"\npath = "x"')
+        text = self.diff()
+        self.assertIn('seems to hold a secret', text)
+        self.assertNotIn('hunter2', text)
+
+    def test_review_reports_and_apply_leaves_it(self):
+        self.write(self.here, 'x', 'a hunter2')
+        there = self.write(self.there, 'x', 'b')
+        self.write(self.here, 'y', 'y')
+        self.manifest('[[item]]\nid = "v"\nkind = "review"\npath = "x"\n[[item]]\nid = "f"\nkind = "file"\npath = "y"')
+        self.assertRegex(self.diff(), 'differs .*v: edit it by hand')
+        self.assertNotIn('hunter2', self.apply(expect=1))
+        self.assertEqual((there.read_text(), (self.there / 'y').read_text()), ('b', 'y'))
+
+    def test_a_symlinked_parent_there_blocks(self):
+        self.write(self.here, 'd/x', 'new')
+        (self.there / 'real').mkdir()
+        (self.there / 'd').symlink_to('real')
+        self.manifest('[[item]]\nid = "f"\nkind = "file"\npath = "d/x"')
+        self.assertRegex(self.diff(), 'blocked .*is a symlink on the target')
+
+    def test_a_running_apply_there_holds_the_lock(self):
+        self.write(self.here, 'x', 'new')
+        self.manifest('[[item]]\nid = "f"\nkind = "file"\npath = "x"')
+        token = self.token(self.diff())
+        state = self.there / '.local/state/dev-machine-sync'
+        state.mkdir(parents=True)
+        holder = subprocess.Popen(['flock', str(state / 'lock'), 'sh', '-c', 'echo held; read x'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(holder.stdout.close)
+        try:
+            holder.stdout.readline()
+            self.assertIn('an earlier apply still runs', self.apply(expect=1, token=token))
+        finally:
+            holder.communicate(b'\n')
+        self.assertFalse((self.there / 'x').exists())
+
+    def test_udev_rules_wait_for_their_group_and_a_missed_restart_is_made_up(self):
+        # the absolute path is one file for both machines here, so the target is asked directly
+        rules = self.t / 'rules.d/9-x.rules'
+        self.ds.UDEV = f'{rules.parent}/'
+        target = self.ds.Target('laptop')
+        target.source = target.source.replace(b"UDEV = '/etc/udev/rules.d/'", f'UDEV = {self.ds.UDEV!r}'.encode())
+        pending = self.there / self.ds.STATE / 'udev-pending'
+        request = {'path': str(rules), 'data': 'YQ==', 'mode': '644', 'stamp': 's'}
+        with self.assertRaisesRegex(self.ds.Fail, 'no group no-such-group'):
+            target.ask('file', groups=['no-such-group'], **request)
+        self.assertFalse(rules.exists() or pending.exists())
+        target.ask('file', groups=['root'], **request)
+        self.assertEqual((rules.read_text(), rules.stat().st_mode & 0o777), ('a', 0o644))
+        self.assertTrue(pending.exists())
+        rules.write_text('# GROUP="no"\nA=="b", GROUP="plugdev", MODE="0660"\n')
+        self.assertEqual(self.ds.probe_file({'path': str(rules)}, 'main')['groups'], ['plugdev'])
+        # the restart an earlier apply missed is a change of its own
+        self.manifest('[[item]]\nid = "f"\nkind = "file"\npath = "same"')
+        for home in (self.here, self.there):
+            (home / 'same').write_text('same')
+        self.assertIn('restart systemd-udevd', self.diff())
+        self.apply()
+        self.assertEqual(self.log.read_text(), 'systemctl restart systemd-udevd\n')
+        self.diff(expect=0)
+
+    def test_a_glob_of_files_leaves_out_what_a_package_owns(self):
+        for name in ('owned.rules', 'mine.rules'):
+            self.write(self.here, f'rules/{name}', 'x')
+        self.manifest('[[item]]\nid = "u"\nkind = "file"\npath = "rules/*.rules"')
+        self.apply()
+        self.assertEqual([p.name for p in (self.there / 'rules').iterdir()], ['mine.rules'])
+
+    def test_needs_holds_an_item_back_when_the_other_failed(self):
+        self.origin()
+        self.write(self.here, 'x', 'new')
+        self.write(self.here, 'y', 'new')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\ninstall = ["false"]\n'
+                      '[[item]]\nid = "f"\nkind = "file"\npath = "x"\nneeds = ["r"]\n'
+                      '[[item]]\nid = "g"\nkind = "file"\npath = "y"')
+        self.assertIn('failed   f: needs r', self.apply(expect=1))
+        self.assertEqual([(self.there / n).exists() for n in 'xy'], [False, True])
+
+
+class ToolTests(Rig):
+    def test_a_tool_is_copied_when_missing_and_left_when_it_differs(self):
+        d = self.here / 'app/tool'
+        (d / 'bin').mkdir(parents=True)
+        (d / 'bin/cc').write_text('#!/bin/sh\n')
+        (d / 'bin/cc').chmod(0o755)
+        (d / 'bin/link').symlink_to('cc')
+        self.manifest('[[item]]\nid = "t"\nkind = "tool"\npath = "app/tool"')
+        part = self.there / self.ds.staging('app/tool')
+        part.mkdir(parents=True)
+        (part / 'left').write_text('of an interrupted copy')
+        own = self.there / 'app/tool.sync-new'
+        own.mkdir(parents=True)
+        (own / 'file').write_text("the owner's")
+        self.apply()
+        there = self.there / 'app/tool'
+        self.assertEqual(sorted(p.name for p in there.rglob('*')), ['bin', 'cc', 'link'])
+        self.assertTrue(os.access(there / 'bin/cc', os.X_OK))
+        self.assertFalse(part.exists())
+        self.assertTrue((own / 'file').exists())
+        self.diff(expect=0)
+        (d / 'bin/cc').write_text('#!/bin/ab\n')
+        self.assertRegex(self.diff(), 'differs .*left as it is', 'the same size is not the same tool')
+        (d / 'bin/cc').write_text('#!/bin/sh\n')
+        (there / 'own').write_text('x')
+        self.assertRegex(self.diff(), 'differs .*left as it is')
+
+    def test_a_download_is_checked_then_unpacked_into_place(self):
+        src = self.t / 'cli-1.0'
+        src.mkdir()
+        (src / 'cli').write_text('v1')
+        subprocess.run(['tar', '-C', self.t, '-czf', self.t / 'cli.tar.gz', 'cli-1.0'], check=True)
+        text = f'[[item]]\nid = "t"\nkind = "tool"\npath = "app/cli"\nurl = "{(self.t / "cli.tar.gz").as_uri()}"\n'
+        self.manifest(text + f'sha256 = "{"0" * 64}"')
+        self.assertIn('the list says', self.apply(expect=1))
+        self.assertFalse((self.there / 'app/cli').exists())
+        good = subprocess.run(['sha256sum', self.t / 'cli.tar.gz'], capture_output=True, text=True).stdout.split()[0]
+        self.manifest(text + f'sha256 = "{good}"')
+        self.apply()
+        self.assertEqual([(p.name, p.read_text()) for p in (self.there / 'app/cli').iterdir()], [('cli', 'v1')])
+        self.assertEqual([p.name for p in (self.there / 'app').iterdir()], ['cli'], 'no download left')
+        self.diff(expect=0)
+        (self.there / 'app/cli/cli').write_text('v2')
+        self.assertRegex(self.diff(), 'differs .*not what this downloaded')
+
+    def test_a_tool_that_holds_a_credential_directory_is_blocked(self):
+        gh = self.here / '.config/gh'
+        gh.mkdir(parents=True)
+        (gh / 'hosts.yml').write_text('synthetic')
+        self.manifest('[[item]]\nid = "t"\nkind = "tool"\npath = ".config"')
+        self.assertRegex(self.diff(), 'blocked .*holds credentials: gh/hosts.yml')
+
+    def test_an_item_waits_for_a_need_that_differs(self):
+        for home, text in ((self.here, 'v2'), (self.there, 'v1')):
+            (home / 'app/t').mkdir(parents=True)
+            (home / 'app/t/x').write_text(text)
+        text = '[[item]]\nid = "t"\nkind = "tool"\npath = "app/t"\n'
+        self.manifest(text + '[[item]]\nid = "l"\nkind = "link"\npath = "l"\nto = "app/t"\nneeds = ["t"]')
+        self.assertRegex(self.diff(), 'blocked .*l: needs t')
+        self.assertIn('needs t, not looked at in this run', self.diff(only=['l']))
+
+    def test_links_are_made_as_here_replacing_a_file_but_not_a_directory(self):
+        for home in (self.here, self.there):
+            (home / 'app/v2').mkdir(parents=True)
+            (home / 'bin').mkdir()
+        (self.here / 'bin/tool').symlink_to('../app/v2')
+        (self.there / 'bin/tool').write_text('the old program')
+        self.manifest('[[item]]\nid = "l"\nkind = "link"\npath = "bin/*"')
+        self.apply()
+        self.assertEqual(os.readlink(self.there / 'bin/tool'), '../app/v2')
+        saved = (self.there / '.local/state/dev-machine-sync/backup').rglob('tool')
+        self.assertEqual([p.read_text() for p in saved], ['the old program'])
+        self.diff(expect=0)
+        (self.there / 'bin/tool').unlink()
+        (self.there / 'bin/tool').write_text('one')
+        token = self.token(self.diff())
+        (self.there / 'bin/tool').write_text('two')
+        self.assertIn('something changed', self.apply(expect=3, token=token))
+        (self.there / 'bin/tool').unlink()
+        (self.there / 'bin/tool').mkdir()
+        self.assertIn('a real directory is there', self.diff())
+
+    def test_a_link_to_nothing_there_fails(self):
+        (self.here / 'l').symlink_to('gone')
+        self.manifest('[[item]]\nid = "l"\nkind = "link"\npath = "l"')
+        self.assertIn('gone is not on the target', self.apply(expect=1))
+
+    def test_apt_installs_only_the_missing_and_refuses_what_it_must_not_change(self):
+        self.manifest('[[item]]\nid = "a"\nkind = "apt"\npackages = ["git", "ninja-build"]')
+        sim = Path(f'{self.log}.sim')
+        for text, why in (('Inst linux-image-6.12-amd64 (6.12)', 'changes kernel packages: linux-image'),
+                          ('Remv vim [1]', 'removes: vim'), ('Inst heldpkg [1] (2)', 'changes held: heldpkg')):
+            sim.write_text(f'Inst ninja-build (1.12)\n{text}\n')
+            self.assertRegex(self.diff(), f'blocked .*{why}')
+        sim.write_text('Inst ninja-build (1.12)\nInst libc6 [2.40] (2.41)\nConf ninja-build (1.12)\n')
+        self.assertIn('upgrades libc6', self.diff())
+        self.log.write_text('')
+        self.apply()
+        real = [line for line in self.log.read_text().splitlines() if ' -s ' not in line]
+        self.assertEqual(real, ['apt-get install -y --no-remove -o Dpkg::Options::=--force-confold ninja-build'])
+
+    def test_check_compares_versions_and_a_missing_program(self):
+        make_stub(self.bin, 'both', "print('both 1.0')")
+        make_stub(self.bin, 'mixed', "import os; print('mixed', os.environ['HOME'][-5:])")
+        self.manifest('[[item]]\nid = "c"\nkind = "check"\nprograms = ["both", "mixed", "no-such-program"]')
+        text = self.diff()
+        self.assertIn('mixed: mixed there there, mixed /here here', text)
+        self.assertNotIn('both', text)
+
+
+class ArduinoTests(Rig):
+    def setup_home(self, home, core, library, urls):
+        (home / f'.arduino15/packages/acme/hardware/avr/{core}').mkdir(parents=True)
+        (home / '.arduino15/arduino-cli.yaml').write_text(f'board_manager:\n    additional_urls:{urls}\nlibrary:\n')
+        self.library(home, 'Lib', library)
+
+    def library(self, home, name, version):
+        d = home / 'Arduino/libraries' / name
+        d.mkdir(parents=True)
+        (d / 'library.properties').write_text(f'name={name}\nversion={version}\n')
+        return d
+
+    def test_urls_cores_and_libraries_reach_this_machines_versions(self):
+        self.setup_home(self.here, '2.0', '1.1', '\n        - http://a,http://b')
+        self.setup_home(self.there, '1.0', '1.0', ' [http://c]')
+        (self.library(self.here, 'Git', '3') / '.git').mkdir()
+        self.library(self.there, 'Extra', '1')
+        (self.here / '.arduino15/packages/acme/hardware/avr/.settings').mkdir()
+        self.manifest('[[item]]\nid = "a"\nkind = "arduino"')
+        text = self.diff()
+        self.assertIn('replacing acme:avr 1.0', text)
+        self.assertEqual(self.log.read_text(), '', 'diff never starts arduino-cli')
+        self.apply()
+        self.assertEqual(self.log.read_text().splitlines(), [
+            'arduino-cli config set board_manager.additional_urls http://c http://a http://b',
+            'arduino-cli core update-index', 'arduino-cli core install acme:avr@2.0',
+            'arduino-cli lib update-index', 'arduino-cli lib install --no-deps Lib@1.1'])
+
+    def test_a_library_that_is_a_checkout_there_is_left_and_reported(self):
+        self.setup_home(self.here, '1', '1', ' []')
+        self.setup_home(self.there, '1', '1', ' []')
+        self.library(self.here, 'Dev', '2')
+        (self.library(self.there, 'Dev', '1') / '.git').mkdir()
+        self.manifest('[[item]]\nid = "a"\nkind = "arduino"')
+        self.assertRegex(self.diff(), 'differs .*Dev is a git checkout or link there, left')
+        self.library(self.here, 'New', '1')
+        self.assertRegex(self.apply(expect=1), 'partly +a')
+
+
+class LibraryTests(Rig):
+    def shelf(self, home, *books):
+        root = home / 'Books'
+        root.mkdir(exist_ok=True)
+        db = sqlite3.connect(root / 'metadata.db')
+        db.execute('CREATE TABLE IF NOT EXISTS books (uuid, title, path, last_modified)')
+        for title, text in books:
+            (root / title).mkdir(exist_ok=True)
+            (root / title / 'book.pdf').write_text(text)
+            db.execute('INSERT INTO books VALUES (?, ?, ?, ?)', (f'u-{title}', title, title, '2026'))
+        db.commit()
+        db.close()
+        return root
+
+    def setUp(self):
+        super().setUp()
+        self.manifest('[[item]]\nid = "b"\nkind = "library"\npath = "Books"')
+
+    def olds(self):
+        return sorted(self.there.glob('Books.old-*'))
+
+    def test_the_library_is_replaced_whole_and_the_old_one_is_independent(self):
+        self.shelf(self.here, ('One', '1'), ('Two', '2'), ('Same', 's'))
+        root = self.shelf(self.there, ('One', 'edited'), ('Mine', 'm'), ('Same', 's'))
+        text = self.diff()
+        self.assertIn('only there, goes to the old copy: Mine', text)
+        self.assertIn('differs, the one here wins: One', text)
+        self.assertNotIn('Same', text)
+        self.apply()
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ['One', 'Same', 'Two', 'metadata.db'])
+        self.diff(expect=0)
+        old, = self.olds()
+        self.assertEqual((old / 'Mine/book.pdf').read_text(), 'm')
+        with open(root / 'Same/book.pdf', 'a') as f:
+            f.write('note')
+        self.assertEqual((old / 'Same/book.pdf').read_text(), 's')
+
+    def test_an_open_library_blocks(self):
+        root = self.shelf(self.here, ('One', '1'))
+        self.ds.users_of_library = lambda: ['calibre']
+        self.assertRegex(self.diff(), 'blocked .*close calibre here first')
+        self.ds.users_of_library = lambda: []
+        (root / 'metadata.db-journal').write_text('')
+        self.assertRegex(self.diff(), 'blocked .*close metadata.db-journal here first')
+
+    def test_a_change_here_during_the_copy_stops_before_the_swap(self):
+        self.shelf(self.here, ('One', '1'))
+        there = self.shelf(self.there, ('Old', 'o'))
+        rsync = self.ds.Target.rsync
+
+        def late(target, *args):
+            result = rsync(target, *args)
+            (self.here / 'Books/One/book.pdf').write_text('later')
+            return result
+        with mock.patch.object(self.ds.Target, 'rsync', late):
+            self.assertIn('changed or was opened during the copy', self.apply(expect=1))
+        self.assertTrue((there / 'Old').exists())
+        self.assertEqual(self.olds(), [])
+        self.apply()
+        self.assertEqual((there / 'One/book.pdf').read_text(), 'later')
+
+    def test_a_swap_cut_between_its_renames_is_completed_by_the_next_apply(self):
+        self.shelf(self.here, ('One', '1'))
+        there = self.shelf(self.there, ('Old', 'o'))
+        there.rename(self.there / 'Books.old-20260101T000000Z')
+        shutil.copytree(self.here / 'Books', self.there / self.ds.staging('Books'))
+        self.assertIn('only there, goes to the old copy: Old', self.diff())
+        self.apply()
+        self.assertTrue((there / 'One/book.pdf').exists())
+        self.assertEqual(len(self.olds()), 1)
+        self.diff(expect=0)
+
+    def test_another_filesystem_there_blocks_before_anything_moves(self):
+        self.shelf(self.here, ('One', '1'))
+        there = self.shelf(self.there, ('Old', 'o'))
+        with mock.patch.object(self.ds, 'HOME', self.there), \
+                mock.patch.object(self.ds, 'device', lambda p: str(p).endswith(self.ds.STATE)):
+            seen = self.ds.probe([{'id': 'b', 'kind': 'library', 'path': 'Books'}], 'target')
+        self.assertIn('another filesystem', seen['b']['error'])
+        self.assertTrue((there / 'Old').exists())
+
+    def test_no_space_there_blocks(self):
+        self.shelf(self.here, ('One', '1'))
+        self.ds.SPARE = 1 << 60
+        self.assertRegex(self.diff(), 'blocked .*GB free there')
+
+
+class AnswerTests(Rig):
+    def test_a_lost_connection_is_not_reported_as_done(self):
+        self.manifest('[[item]]\nid = "f"\nkind = "file"\npath = "x"')
+        (self.here / 'x').write_text('1')
+        token = self.token(self.diff())
+        ask = self.ds.Target.ask
+
+        def cut(target, do, **request):
+            if do == 'file':
+                with mock.patch.dict(os.environ, STUB_DOWN='1'):
+                    return ask(target, do, **request)
+            return ask(target, do, **request)
+        with mock.patch.object(self.ds.Target, 'ask', cut):
+            text = self.apply(expect=3, token=token)
+        self.assertIn('may still run there', text)
+        self.assertNotIn('done', text)
+
+    def test_the_answer_is_one_json_line_after_any_noise(self):
+        p = mock.Mock(stdout=b'motd\n' + json.dumps({'done': None}).encode() + b'\n', returncode=0)
+        with mock.patch.object(self.ds.subprocess, 'run', return_value=p):
+            self.assertEqual(self.ds.Target('laptop').ask('udev'), {'done': None})
+
+
+if __name__ == '__main__':
+    unittest.main()
