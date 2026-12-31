@@ -241,6 +241,13 @@ schematics in a directory you name:
 |---|---|---|
 | [`read-pcb`](skills/read-pcb/SKILL.md) | answer board-wiring questions (which pin, net, part or revision) from the schematic | `pcb.py find --in <dir> <board>`, then `net <sch> <net>` |
 
+Hardware the user owns, from CSV files in a private repository at
+`~/code/inventory` (`INVENTORY_DIR` overrides):
+
+| Skill | Use it to | Start with |
+|---|---|---|
+| [`inventory`](skills/inventory/SKILL.md) | find a board, probe, sensor or part already owned before buying one, and record new shop orders | `inventory.py find esp32-p4` |
+
 Firmware footprint; the project supplies the launcher, its builds and its CI
 baseline through the `Code size` section of its `Build contract:`:
 
