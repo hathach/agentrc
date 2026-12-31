@@ -555,9 +555,17 @@ def checkout_submodules(repo, paths):
         checkout_submodules(sub, [p[len(path) + 1:] for p in paths if p.startswith(path + '/')])
 
 
+def still_on(repo, branch):
+    """Fail unless repo has branch checked out, or no commit yet."""
+    if head(repo) and (on := out(repo, 'branch', '--show-current')) != branch:
+        raise Fail(f'it is on {on or "a detached HEAD"} there now, not {branch}')
+
+
 def do_repo(p):
     repo, want, branch = at(p['path']), p['want'], p['branch']
     fresh = not (repo / '.git').exists()
+    if branch and not fresh:
+        still_on(repo, branch)
     store = at(p['worktree_of']) if fresh and p['worktree_of'] else repo
     if fresh and store == repo:
         repo.mkdir(parents=True, exist_ok=True)
@@ -576,14 +584,14 @@ def do_repo(p):
             change(store, 'worktree', 'add', repo, branch)
         else:
             change(store, 'worktree', 'add', '-b', branch, repo, want)
+    if branch:
+        still_on(repo, branch)  # again: the fetch may have taken minutes
     if (now := head(repo)) != want:
         if not branch:
             change(repo, 'checkout', '-q', '--no-overwrite-ignore', '--detach', want)
         elif not now:
             change(repo, 'checkout', '-q', '--no-overwrite-ignore', '-B', branch, want)
         else:
-            if (on := out(repo, 'branch', '--show-current')) != branch:
-                raise Fail(f'it is on {on or "a detached HEAD"} there now, not {branch}')
             change(repo, 'merge', '-q', '--ff-only', '--no-overwrite-ignore', want)
     if (now := head(repo)) != want:  # a merge of an ancestor succeeds and moves nothing
         raise Fail(f'it is at {now[:10]} there, which {want[:10]} does not contain; was {branch} rewound?')

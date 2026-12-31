@@ -324,6 +324,25 @@ class RepoTests(Rig):
             self.assertIn('failed   r: it is on topic there', self.apply(expect=1))
         self.assertEqual(sh(there, 'rev-parse', 'topic'), old)
 
+    def test_a_branch_switched_there_at_the_same_commit_gets_no_remote_and_no_install(self):
+        _, there = self.pair(a='1')
+        sh(there, 'config', '--remove-section', 'remote.origin')  # unlike `remote remove`, main keeps its upstream
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\nfollow = "origin/main"\n'
+                      'install = ["touch", "ran"]')
+        with self.before('repo', lambda: sh(there, 'checkout', '-qb', 'topic')):
+            self.assertIn('failed   r: it is on topic there', self.apply(expect=1))
+        self.assertEqual((sh(there, 'remote'), (there / 'ran').exists()), ('', False))
+        self.assertFalse((self.there / self.ds.STATE / 'installed.json').exists())
+
+    def test_a_branch_switched_there_during_the_fetch_is_not_moved(self):
+        repo, there = self.pair(a='1')
+        old = sh(there, 'rev-parse', 'HEAD')
+        self.commit(repo, push=True, a='2')
+        sh(there, 'config', 'remote.origin.uploadpack', f"git -C '{there}' checkout -qb topic; git-upload-pack")
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"\nfollow = "origin/main"')
+        self.assertIn('failed   r: it is on topic there', self.apply(expect=1))
+        self.assertEqual(sh(there, 'rev-parse', 'topic'), old)
+
     def test_submodules_follow_the_pin_and_local_work_in_one_blocks(self):
         lib = self.origin('lib', x='1')
         repo = self.origin()
