@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import guard_survivors, tmpdir  # noqa: E402
+from helpers import guard_survivors, tmpdir, umask  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'skills' / 'inventory' / 'scripts' / 'inventory.py'
@@ -169,6 +169,21 @@ class InventoryTest(unittest.TestCase):
             code, _, err = self.shop(line('S2', 1, 'k2', 'Acme', 'X2', 'Acme X2'))
         self.assertEqual((code, 'disk' in err), (3, True))
         self.assertEqual(self.snapshot(), before)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX mode bits')
+    def test_import_keeps_the_mode_of_the_files_it_replaces(self):
+        files = [self.data / 'inventory.csv', self.data / 'orders' / 'shop.csv']
+        with umask(0o022):
+            self.assertEqual(self.shop(line('S0', 1, 'k0', 'Acme', 'X0', 'Acme X0'))[0], 0)
+            self.assertEqual(files[1].stat().st_mode & 0o777, 0o644)  # a new file: the umask's
+            for n, mode in enumerate((0o600, 0o400, 0o664), 1):
+                for path in files:
+                    path.chmod(mode)
+                    leftover = path.with_name(f'.{path.name}.tmp')
+                    leftover.touch()
+                    leftover.chmod(0o444)  # by an import killed while the file had this mode
+                self.assertEqual(self.shop(line(f'S{n}', 1, f'k{n}', 'Acme', f'X{n}', f'Acme X{n}'))[0], 0)
+                self.assertEqual([oct(p.stat().st_mode & 0o777) for p in files], [oct(mode)] * 2)
 
     def test_import_is_refused_while_another_holds_the_lock_only(self):
         good = line('S1', 1, 'k1', 'Acme', 'X1', 'Acme X1')

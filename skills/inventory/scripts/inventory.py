@@ -43,6 +43,7 @@ import errno
 import io
 import os
 import re
+import stat
 import sys
 import unicodedata
 from pathlib import Path
@@ -345,8 +346,14 @@ def assign(inventory, seller, line, lines):
 
 def write(path, columns, rows):
     tmp = path.with_name(f'.{path.name}.tmp')
+    mode = stat.S_IMODE(path.stat().st_mode) if os.name == 'posix' and path.exists() else None
+    tmp.unlink(missing_ok=True)  # a killed import's, with a mode of its own
     try:
-        with open(tmp, 'w', encoding='utf-8', newline='') as f:
+        # Created with the old file's mode: one set only afterwards leaves time for another user to open it.
+        with open(tmp, 'w', encoding='utf-8', newline='',
+                  opener=lambda p, flags: os.open(p, flags, 0o666 if mode is None else mode)) as f:
+            if mode is not None:
+                os.chmod(tmp, mode)  # the bits the umask took
             out = csv.DictWriter(f, columns, lineterminator='\n')
             out.writeheader()
             out.writerows(rows)
