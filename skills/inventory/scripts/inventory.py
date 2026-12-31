@@ -315,8 +315,12 @@ def assign(inventory, seller, line, lines):
             was = f'{other["manufacturer"]} {other["mpn"] or other["description"]}'.strip()
             raise Refusal(2, f'{where}: sku {line["sku"]} is {was!r} in order {other["order"]}; give each variant its '
                              'own sku, or the same one its recorded text')
-    if earlier:
-        return earlier[0]['item']
+    owners = sorted({x['item'] for x in earlier})
+    if len(owners) > 1:
+        raise Refusal(2, f'{where}: its product is already split over items {", ".join(owners)}; record the order by '
+                         'hand')
+    if owners:
+        return owners[0]
     if product(line):
         for item in inventory.items:
             if product(item) == product(line):

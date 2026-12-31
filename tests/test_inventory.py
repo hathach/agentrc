@@ -212,6 +212,25 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ''))
         self.assertEqual([x['item'] for x in self.rows('orders/shop.csv')], ['acme-x-1', 'shop-k2', 'shop-x-1'])
 
+    def test_a_product_split_over_items_is_refused_not_guessed(self):
+        self.items({'id': 'left', 'mpn': 'X-1'}, {'id': 'right', 'mpn': 'X-1'})
+        for sku in ('', 'k1'):
+            split = [{**line(f'S{n}', 1, sku, '', 'X-1', 'widget'), 'item': item}
+                     for n, item in enumerate(('left', 'right'), 1)]
+            for rows in (split, split[::-1]):
+                with self.subTest(sku=sku, first=rows[0]['item']):
+                    self.table(self.data / 'orders/shop.csv', inv.ORDER_COLUMNS, rows)
+                    self.assertEqual(self.run_cli('check')[0], 0)
+                    self.assertIn('2 item(s)', self.run_cli('find', 'x-1')[1])
+                    recorded = [{c: x[c] for c in LINE} for x in rows]
+                    self.assertEqual(self.shop(*recorded)[0], 0)
+                    before = self.snapshot()
+                    code, _, err = self.shop(*recorded, line('S3', 1, sku, '', 'X-1', 'widget'))
+                    self.assertEqual(code, 2)
+                    self.assertIn('order S3 line 1: ', err)
+                    self.assertIn('left, right; record the order by hand', err)
+                    self.assertEqual(self.snapshot(), before)
+
     def test_import_that_would_break_the_inventory_writes_nothing(self):
         before = self.snapshot()
         code, _, err = self.shop(line('S1', 1, 'k', '---', '...', 'no letters'))
