@@ -36,8 +36,10 @@ Exit 0 found or done, 1 no matching record, 2 bad usage or a refused import, 3 t
 """
 import argparse
 import collections
+import contextlib
 import csv
 import datetime
+import errno
 import io
 import os
 import re
@@ -385,6 +387,16 @@ def check(inventory):
     return 0
 
 
+def emit(text):
+    try:
+        print(text, end='', flush=True)
+    except OSError as e:
+        # The reader, such as `head`, had enough; Windows reports that as EINVAL. Keep the exit flush from failing too.
+        if not (isinstance(e, BrokenPipeError) or os.name == 'nt' and e.errno == errno.EINVAL):
+            raise
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=f'{__doc__}\nHeaders, every column required in this order:\n'
                                      f'  inventory.csv    {",".join(ITEM_COLUMNS)}\n'
@@ -404,13 +416,15 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding='utf-8')
     try:
         path = data_dir()
-        if args.command == 'import':
-            code = import_orders(path, args.seller, args.file, args.orders, args.lines)
-        elif args.command == 'find':
-            code = find(Inventory(path), args.words, args.kind)
-        else:
-            code = check(Inventory(path))
-        sys.stdout.flush()  # here, so a closed pipe is caught below and not at exit
+        # Held back, so that an EINVAL from the data is never taken for a closed pipe.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            if args.command == 'import':
+                code = import_orders(path, args.seller, args.file, args.orders, args.lines)
+            elif args.command == 'find':
+                code = find(Inventory(path), args.words, args.kind)
+            else:
+                code = check(Inventory(path))
+        emit(out.getvalue())
         return code
     except Refusal as e:
         print(e, file=sys.stderr)
@@ -418,9 +432,6 @@ def main(argv=None):
     except facts.Busy as e:
         print(f'another import is running: {e}', file=sys.stderr)
         return 2
-    except BrokenPipeError:  # the reader, such as `head`, had enough; keep the exit flush from failing too
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        return 0
     except OSError as e:
         print(f'the inventory is unavailable: {e}', file=sys.stderr)
         return 3

@@ -72,7 +72,7 @@ class InventoryTest(unittest.TestCase):
         return self.run_cli('import', seller, path, '--orders', orders, '--lines', len(lines))
 
     def snapshot(self):
-        return {str(p.relative_to(self.data)): p.read_bytes() for p in self.data.rglob('*') if p.is_file()}
+        return {p.relative_to(self.data).as_posix(): p.read_bytes() for p in self.data.rglob('*') if p.is_file()}
 
     def test_adafruit_import_keeps_identical_lines_and_replays_in_any_order(self):
         code, out, err = self.adafruit(*ADAFRUIT)
