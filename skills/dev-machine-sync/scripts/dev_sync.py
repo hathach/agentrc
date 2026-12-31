@@ -101,13 +101,18 @@ class Refuse(Exception):
 
 # --- both machines ---------------------------------------------------------------------------------------------------
 
+GIT = ['git', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false']
+
+
 def run(argv, check=True, env=None, **kw):
-    """The finished process; its output captured as text. On failure Fail with the last line it wrote."""
+    """The finished process; its output captured as text. On failure Fail with its first error line, else its last."""
     p = subprocess.run([str(a) for a in argv], capture_output=True, text=True, errors='replace',
                        stdin=subprocess.DEVNULL, env={**os.environ, 'LC_ALL': 'C.UTF-8', **(env or {})}, **kw)
     if check and p.returncode:
-        last = (p.stderr.strip() or p.stdout.strip() or f'exit {p.returncode}').splitlines()[-1]
-        raise Fail(f'{" ".join(map(str, argv[:4]))}: {last}')
+        lines = (p.stderr.strip() or p.stdout.strip() or f'exit {p.returncode}').splitlines()
+        why = next((line for line in lines if line.startswith(('error: ', 'fatal: '))), lines[-1])
+        shown = ['git', *argv[len(GIT):]] if argv[:len(GIT)] == GIT else argv
+        raise Fail(f'{" ".join(map(str, shown[:4]))}: {why}')
     return p
 
 
@@ -115,8 +120,7 @@ def git(repo, *args, check=True, **kw):
     """git in repo, never prompting, never taking the index lock to refresh it, never leaving a gc behind."""
     env = {'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0',
            'GIT_SSH_COMMAND': os.environ.get('GIT_SSH_COMMAND', 'ssh -o BatchMode=yes -o ConnectTimeout=15')}
-    return run(['git', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-C', repo, *args], check=check, env=env,
-               **kw)
+    return run([*GIT, '-C', repo, *args], check=check, env=env, **kw)
 
 
 def out(repo, *args, check=True):
@@ -217,28 +221,37 @@ def loose(repo, commit):
                     check=False))
 
 
-def survey(repo, prefix=''):
+def published(repo):
+    """Whether a remote's branch, or one of the published commits we keep, contains HEAD."""
+    return bool(head(repo)) and not out(repo, 'rev-list', '-1', 'HEAD', '--not', '--remotes', f'--glob={KEPT}/*')
+
+
+def survey(repo, prefix='', recorded=False):
     """(changed tracked files, commits only a detached HEAD holds, {submodule: [its HEAD, the recorded one]}), with
-    every initialized submodule's."""
+    every initialized submodule's. recorded: a published commit records HEAD, so it is nobody's own work, though
+    plain git, which fetches a submodule's commit by its id, may leave it on no branch."""
     status = out(repo, 'status', '--porcelain=v2', '-z', '--untracked-files=no', '--ignore-submodules=all')
     changed = [prefix + line.split(' ', 8)[-1] for line in status.split('\0') if line[:2] in ('1 ', '2 ', 'u ')]
     if head(repo):
-        changed += [prefix + line.split('\t', 1)[1] for line in
-                    out(repo, 'diff-index', '--cached', '--ignore-submodules=none', 'HEAD').splitlines()
-                    if '160000' in line[:14]]  # :<old mode> <new mode>
+        staged = out(repo, 'diff-index', '--cached', '--ignore-submodules=none', '-z', 'HEAD').split('\0')
+        changed += [prefix + path for modes, path in zip(staged[::2], staged[1::2])
+                    if '160000' in modes[:14]]  # :<old mode> <new mode>
     git_dir = Path(repo, out(repo, 'rev-parse', '--git-dir'))
     for mark in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply'):
         if (git_dir / mark).exists():
             changed.append(f'{prefix}({mark} in progress)')
     stranded = []
-    if not out(repo, 'branch', '--show-current') and loose(repo, 'HEAD'):
+    if not recorded and not out(repo, 'branch', '--show-current') and loose(repo, 'HEAD'):
         stranded.append(prefix or '.')
-    subs = {}
-    for path, want in gitlinks(repo).items():
+    subs, links = {}, gitlinks(repo)
+    recorded = recorded or bool(links) and published(repo)
+    for path, want in links.items():
         sub = repo / path
         if (sub / '.git').exists():
-            subs[prefix + path] = [head(sub), want]
-            c, s, inner = survey(sub, f'{prefix}{path}/')
+            now = head(sub)
+            subs[prefix + path] = [now, want]
+            spared = recorded and now == want and prefix + path not in changed  # a staged one is not published yet
+            c, s, inner = survey(sub, f'{prefix}{path}/', spared)
             changed += c
             stranded += s
             subs.update(inner)
@@ -550,6 +563,13 @@ def keep(repo, commit):
 
 
 def fetch(repo, remote, commit):
+    """Have commit in repo, for HEAD to move to."""
+    if head(repo) != commit:
+        # the submodule commits survey spares: the fetch may drop the ref that published HEAD, the move drops HEAD
+        _, stranded, subs = survey(repo)
+        for path, (now, _) in subs.items():
+            if f'{path}/' not in stranded:
+                keep(repo / path, now)
     # of every worktree, since they share the refs a fetch moves or prunes
     heads = re.findall(r'^HEAD (\w+)\ndetached$', out(repo, 'worktree', 'list', '--porcelain'), re.M)
     held = {h for h in heads if has(repo, h) and not loose(repo, h)}
@@ -837,8 +857,8 @@ def load(target):
             bad(f'{name}: missing or unknown {", ".join(sorted(wrong))}')
         for key, value in item.items():
             kind_of = TYPES.get(key, str)
-            strings = kind_of is not list or value and all(type(v) is str and v for v in value)
-            if type(value) is not kind_of or not strings:
+            strings = type(value) is list and value and all(type(v) is str and v for v in value)
+            if not (strings if kind_of is list else type(value) is kind_of):
                 bad(f'{name}: {key} is a {"list of strings" if kind_of is list else kind_of.__name__}')
         for p in [item[k] for k in ('path', 'worktree_of') if k in item]:
             if '..' in Path(p).parts or p.startswith(('~', '//')) or os.path.normpath(p) != p or p == '.':

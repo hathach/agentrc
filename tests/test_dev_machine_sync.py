@@ -195,6 +195,8 @@ class ListTests(Rig):
                 (item + 'kind = "check"\nprograms = ["a b"]', 'bare name'),
                 (item + 'kind = "apt"\npackages = ["-y"]', 'not a package name'),
                 (item + 'kind = "apt"\npackages = "git"', 'list of strings'),
+                (item + 'kind = "apt"\npackages = 3', 'list of strings'),
+                (item + 'kind = "review"\npath = "a"\nneeds = true', 'list of strings'),
                 (item + 'kind = "review"\npath = "a"\nneeds = ["y"]', 'not applied before it'),
                 ('ssh = "-oProxyCommand=x"\n' + item + 'kind = "review"\npath = "a"', 'bad ssh')):
             with self.subTest(why=why, text=text):
@@ -284,7 +286,7 @@ class RepoTests(Rig):
         self.commit(repo, push=True, out='theirs')
         (there / 'out').write_text('mine')
         self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
-        self.assertIn('failed   r', self.apply(expect=1))
+        self.assertIn(f'failed   r: git -C {there} checkout: error: ', self.apply(expect=1))
         self.assertEqual((there / 'out').read_text(), 'mine')
 
     def test_unpushed_commits_need_follow_which_fast_forwards_to_the_published_tip(self):
@@ -512,6 +514,96 @@ class RepoTests(Rig):
                 self.assertIn('failed   r', self.apply(expect=1))
                 (self.there / 'code/origin/ok').write_text('')
                 self.assertIn('done     r', self.apply())
+
+    def with_submodule(self, path='lib'):
+        """(lib here, repo here, its copy there made by plain git) with it at a commit no branch of lib holds."""
+        lib = self.origin('lib', x='1')
+        repo = self.origin()
+        sh(repo, 'submodule', 'add', '-q', str(self.t / 'lib.git'), path)
+        self.commit(repo, push=True, a='2')
+        sh(lib, 'commit', '-q', '--amend', '-m', 'again')
+        sh(lib, 'push', '-qf', 'origin', 'HEAD')
+        there = self.there / 'code/origin'
+        sh(self.t, 'clone', '-q', '--recurse-submodules', str(self.t / 'origin.git'), str(there))
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/origin"')
+        return lib, repo, there
+
+    def repin(self, repo):
+        sh(repo / 'lib', 'fetch', '-q')
+        sh(repo / 'lib', 'checkout', '-q', '--detach', 'origin/main')
+        sh(repo, 'add', 'lib')
+
+    def test_a_submodule_plain_git_left_on_no_branch_is_not_taken_for_work_there(self):
+        lib, repo, there = self.with_submodule()
+        self.assertEqual(sh(there / 'lib', 'branch', '-r', '--contains', 'HEAD'), '', 'the case under test')
+        self.diff(expect=0)
+        self.repin(repo)
+        self.commit(repo, push=True, a='3')
+        self.apply()
+        self.assertEqual(sh(there / 'lib', 'rev-parse', 'HEAD'), sh(lib, 'rev-parse', 'HEAD'))
+        self.diff(expect=0)
+
+    def rewrite_with_a_new_pin(self, repo):
+        self.repin(repo)
+        sh(repo, 'commit', '-q', '--amend', '-m', 'rewritten')
+        sh(repo, 'push', '-qf', 'origin', 'HEAD')
+
+    def test_a_recorded_submodule_commit_outlives_a_rewrite_of_the_branch_that_published_it(self):
+        lib, repo, there = self.with_submodule()
+        self.rewrite_with_a_new_pin(repo)
+        self.apply()
+        self.assertEqual(sh(there / 'lib', 'rev-parse', 'HEAD'), sh(lib, 'rev-parse', 'HEAD'))
+        self.diff(expect=0)
+
+    def test_it_outlives_one_whose_update_an_edit_made_since_diff_stops(self):
+        lib, repo, there = self.with_submodule()
+        self.rewrite_with_a_new_pin(repo)
+        with self.before('repo', lambda: (there / 'a').write_text('mine')):
+            self.assertIn('changed tracked files there: a', self.apply(expect=1))
+        sh(there, 'checkout', '-q', '--', 'a')
+        self.apply()
+        self.assertEqual(sh(there / 'lib', 'rev-parse', 'HEAD'), sh(lib, 'rev-parse', 'HEAD'))
+
+    def test_a_nested_submodule_is_spared_when_only_the_outer_repository_was_pulled_there(self):
+        _, repo, there = self.with_submodule()
+        outer = self.origin('outer')
+        sh(outer, 'submodule', 'add', '-q', str(self.t / 'origin.git'), 'mid')
+        sh(outer, 'submodule', 'update', '-q', '--init', '--recursive')
+        self.commit(outer, push=True, a='2')
+        there = self.there / 'code/outer'
+        sh(self.t, 'clone', '-q', '--recurse-submodules', str(self.t / 'outer.git'), str(there))
+        self.repin(repo)
+        self.commit(repo, push=True, a='3')
+        sh(outer / 'mid', 'pull', '-q', 'origin', 'main')
+        sh(outer / 'mid', 'submodule', 'update', '-q')
+        sh(outer, 'add', 'mid')
+        self.commit(outer, push=True, a='3')
+        sh(there, 'pull', '-q', '--no-recurse-submodules')
+        self.manifest('[[item]]\nid = "r"\nkind = "repo"\npath = "code/outer"')
+        self.assertIn('check out submodules', self.diff())
+        self.apply()
+        self.assertEqual(sh(there / 'mid/lib', 'rev-parse', 'HEAD'), sh(outer / 'mid/lib', 'rev-parse', 'HEAD'))
+        self.diff(expect=0)
+
+    def test_a_submodule_commit_staged_there_since_diff_is_never_kept_as_published(self):
+        _, repo, there = self.with_submodule('café')  # git quotes such a path unless asked for -z
+        self.commit(repo, push=True, a='3')
+
+        def stage():
+            self.commit(there / 'café', x='mine')
+            sh(there, 'add', 'café')
+        with self.before('repo', stage):
+            self.assertIn('changed tracked files there: café', self.apply(expect=1))
+        sh(there, 'reset', '-q', '--', 'café')
+        self.assertRegex(self.diff(), 'blocked .*commits no branch holds there, in café/')
+
+    def test_a_submodule_commit_only_an_unpushed_commit_there_records_blocks(self):
+        _, repo, there = self.with_submodule()
+        self.commit(there / 'lib', x='mine')
+        sh(there, 'add', 'lib')
+        self.commit(there, b='mine')
+        self.commit(repo, push=True, a='3')
+        self.assertRegex(self.diff(), 'blocked .*commits no branch holds there, in lib/')
 
     def test_submodules_follow_the_pin_and_local_work_in_one_blocks(self):
         lib = self.origin('lib', x='1')

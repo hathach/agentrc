@@ -115,6 +115,8 @@ let them cut. Take a download's checksum from its vendor. Not everything found o
 - **A copied tool's `.env`, `.netrc` and the like** are named in `diff`, not blocked: an SDK may ship harmless ones. The
   owner decides before apply.
 - An installer run by `install` writes where it likes. Read it before listing it.
+- **An Arduino core that is a git checkout** brings no compiler: list its own download step as `install` (`python3
+  get.py` in its `tools/`), or the board package's directory under `.arduino15/packages/` as a `tool`.
 
 ## The owner's steps
 
