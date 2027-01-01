@@ -1944,6 +1944,18 @@ class EnumerationComplete(unittest.TestCase):
                         raise error('fetch failed')
                     self.assertEqual(self.complete(mod, http_get), missing)
 
+    def test_nxp_asks_its_api_under_the_clients_own_names(self):
+        argvs = []
+
+        def run(argv, **kw):
+            argvs.append(argv)
+            return subprocess.CompletedProcess(argv, 0 if argv[0] == 'curl' else 8, b'{}\n200', b'')
+        with unittest.mock.patch.object(doclib.subprocess, 'run', run):
+            vendor_nxp._page('t522', 'c731_c1770', 0)
+            doclib.get_json('https://example.com/x.json')
+        named = [(argv[0], any(a == '-A' or a.startswith('--user-agent') for a in argv)) for argv in argvs]
+        self.assertEqual(named, [('wget', False), ('curl', False), ('wget', True), ('curl', True)])
+
     def test_nxp_reports_an_empty_page_short_of_its_total(self):
         self.patch(vendor_nxp, PACE_SECONDS=0)
         for total, complete in ((5, False), (0, True)):

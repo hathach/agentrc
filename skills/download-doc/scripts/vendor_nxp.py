@@ -91,8 +91,9 @@ def family_of(code: str) -> str | None:
 
 
 def _page(type_tax: str, device_tax: str, start: int, max_: int = 100) -> dict:
+    # ua=None: the API answers an outdated browser version with a 404.
     return get_json(API.format(start=start, max=max_, type_tax=type_tax,
-                               device_tax=device_tax), timeout=45)
+                               device_tax=device_tax), timeout=45, ua=None)
 
 
 DEFAULT_DEVICE = "Arm MCU"

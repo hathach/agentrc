@@ -61,22 +61,22 @@ class NotFound(RuntimeError):
     failed and proves nothing."""
 
 
-def _wget(url: str, timeout: int, accept: str) -> tuple:
+def _wget(url: str, timeout: int, accept: str, ua: str | None) -> tuple:
     """-> (payload, ""): wget reports no status, so curl's decides absence."""
     try:
         p = subprocess.run(["wget", "-q", "-O", "-", "-T", str(timeout), "-t", "2",
-                            f"--user-agent={UA}", f"--header=Accept: {accept}", url],
+                            *([f"--user-agent={ua}"] if ua else []), f"--header=Accept: {accept}", url],
                            capture_output=True)
     except FileNotFoundError:  # no wget, as on stock Windows: curl alone
         return b"", ""
     return (p.stdout if p.returncode == 0 else b""), ""
 
 
-def _curl(url: str, timeout: int, accept: str) -> tuple:
+def _curl(url: str, timeout: int, accept: str, ua: str | None) -> tuple:
     """-> (payload, final HTTP status), both empty when no response completed."""
     # -g is mandatory: NXP's brace-wrapped query is a literal path segment. No -L: a
     # redirect is not followed, so it never reads as a missing document.
-    p = subprocess.run(["curl", "-sg", "--compressed", "-m", str(timeout), "-A", UA,
+    p = subprocess.run(["curl", "-sg", "--compressed", "-m", str(timeout), *(["-A", ua] if ua else []),
                         "-H", f"Accept: {accept}", "-w", "\n%{http_code}", url], capture_output=True)
     if p.returncode:
         return b"", ""
@@ -101,12 +101,13 @@ def last_modified(url: str) -> str | None:
 
 
 def http_get(url: str, timeout: int = 60, accept: str = "application/json",
-             validate=None) -> bytes:
+             validate=None, ua: str | None = UA) -> bytes:
     """GET a URL, returning validated bytes. Raises NotFound if the server answered 404
-    or 410, RuntimeError if no client produced a payload that passes `validate`."""
+    or 410, RuntimeError if no client produced a payload that passes `validate`.
+    `ua=None` sends each client's own User-Agent."""
     problems = []
     for name, client in (("wget", _wget), ("curl", _curl)):
-        data, status = client(url, timeout, accept)
+        data, status = client(url, timeout, accept, ua)
         if status in GONE:   # the server's own answer, whatever page it sent with it
             problems.append(f"{name}: HTTP {status}")
             continue
@@ -130,8 +131,8 @@ def _is_json(b: bytes) -> bool:
         return False
 
 
-def get_json(url: str, timeout: int = 60) -> dict:
-    return json.loads(http_get(url, timeout, validate=_is_json))
+def get_json(url: str, timeout: int = 60, ua: str | None = UA) -> dict:
+    return json.loads(http_get(url, timeout, validate=_is_json, ua=ua))
 
 
 def download(url: str, dest: Path, timeout: int = 120) -> Path | None:
