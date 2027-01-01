@@ -65,6 +65,11 @@ tree with counts — read the taxonomy out of it.
 identifier) `RevisionNo`, and `Size` in KB. Paginate with `start`/`max`; `max=100`
 works.
 
+⚠️ **`title` is a web address for a login-type document**, and sometimes `untitled`, `Document <code>` or a file
+name: about half the Arm-MCU catalogue on 2027-01-02. `metaData.PageTitle` had the real title for all of them, so the
+adapter takes that when `titles.described` rejects `title`. It is no replacement for a good `title`, which more often
+names the chip.
+
 `RevisionNo` is free text and often a **date** — see SKILL.md on why revision
 comparison refuses to order dates against numbers.
 

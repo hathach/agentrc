@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import titles   # noqa: E402
 from doclib import Doc, begin_enumeration, get_json, partial_enumeration   # noqa: E402
 
 USB_SCOPE = None
@@ -137,10 +138,14 @@ def enumerate_docs(types=None, device=DEFAULT_DEVICE, limit=None) -> list:
                 if re.search(r"_(ZH|JA|CN|JP)$", code, re.I):
                     continue
                 url = r.get("url") or ""
+                title = (r.get("title") or "").strip()
+                # A login-type document's `title` is its download address.
+                if not titles.described(title, code):
+                    title = (md.get("PageTitle") or "").strip() or title
                 out[code] = Doc(
                     vendor="nxp", doc_id=code, doc_type=kind,
                     version=str(md.get("RevisionNo") or r.get("RevisionNo") or "") or None,
-                    title=(r.get("title") or "").strip(),
+                    title=title,
                     url=url, author=AUTHOR,
                     family=[f for f in [family_of(code)] if f] or
                            ([device] if device != DEFAULT_DEVICE else []),

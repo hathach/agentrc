@@ -1956,6 +1956,23 @@ class EnumerationComplete(unittest.TestCase):
         named = [(argv[0], any(a == '-A' or a.startswith('--user-agent') for a in argv)) for argv in argvs]
         self.assertEqual(named, [('wget', False), ('curl', False), ('wget', True), ('curl', True)])
 
+    def test_nxp_takes_the_page_title_when_the_title_describes_nothing(self):
+        def book(title, page_title):
+            page = {'totalcount': 1, 'results': [{
+                'url': 'https://www.nxp.com/webapp/Download?colCode=AN14791', 'title': title,
+                'metaData': {'code': 'AN14791', 'RevisionNo': '4.0', 'PageTitle': page_title}}]}
+            with unittest.mock.patch.object(vendor_nxp, '_page', lambda *a: page):
+                return vendor_nxp.enumerate_docs(types=['application-note'])[0].calibre_title()
+        self.patch(vendor_nxp, PACE_SECONDS=0)
+        for junk in ('https://www.nxp.com/webapp/Download?colCode=AN14791&amp;location=null', 'Document AN14791',
+                     'AN14791.pdf', 'Untitled Document', ''):
+            with self.subTest(junk):
+                self.assertEqual(book(junk, 'Low Power Checklist'),
+                                 'AN14791 Low Power Checklist — Application note Rev 4.0')
+        self.assertEqual(book('MCX W71 Low Power Checklist', 'Checklist'),
+                         'AN14791 MCX W71 Low Power Checklist — Application note Rev 4.0')
+        self.assertEqual(book('AN14791.pdf', None), 'AN14791 Application note Rev 4.0')
+
     def test_nxp_reports_an_empty_page_short_of_its_total(self):
         self.patch(vendor_nxp, PACE_SECONDS=0)
         for total, complete in ((5, False), (0, True)):
