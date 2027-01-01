@@ -22,6 +22,11 @@ bot-block and is nothing of the sort. `curl -g` returns 200 and a full result se
 this cost real debugging time and was misdiagnosed as blocking twice. wget doesn't
 glob, so it needs no equivalent flag.
 
+⚠️ **The API also answers 404 to an outdated browser `User-Agent`**, with the same
+"Page not available" page. On 2027-01-01 Chrome 139 and 142 got it, while Chrome 145, 149 and 159,
+and curl's and wget's own names, got a 200. The adapter therefore sends the client's own name here
+(`ua=None`), which does not age as `doclib.UA` does.
+
 Where NXP *does* discriminate by client shape is the plain HTML paths
 (`https://www.nxp.com/…` pages, not the API): plain curl has been seen to get the
 745-byte page there where a full browser header set gets a 200. That's why
