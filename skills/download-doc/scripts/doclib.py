@@ -391,9 +391,10 @@ class Doc:
     # Whether the downloaded PDF can be checked against this ID. False where the ID
     # is a filename stem rather than something printed in the document (Espressif).
     verify_id: bool = True
-    # The number a document prints where doc_id is a filename stem (verify_id False) and
-    # the adapter can derive it (Microchip). The title leads with it; without one, a stem
-    # trails the title in parentheses, as older books have it, and keeps it unique.
+    # The vendor's document number where doc_id cannot be checked (verify_id False): from
+    # the index (Microchip, WCH) or the adapter's printed_number(pdf) after the download
+    # (Renesas, TI). The title leads with it; without one, a stem trails the title in
+    # parentheses and keeps it unique.
     number: str | None = None
     language: str = "eng"   # ISO 639-2 code, Calibre's languages field
 
@@ -767,17 +768,29 @@ class RemoveError(RuntimeError):
 
 # ---------------------------------------------------------------- planning
 
-def page1_text(path: Path, pages: int = 2) -> str:
-    """The first pages' text, or "" when there is none to read: no pdftotext, a failed
-    extraction, or a document without a text layer."""
-    if not shutil.which("pdftotext"):
+def _poppler(tool: str, *args) -> str:
+    """The tool's output, or "" when it is missing or fails."""
+    if not shutil.which(tool):
         return ""
-    # -enc UTF-8: Git for Windows' xpdf pdftotext writes Latin-1 by default.
-    p = subprocess.run(["pdftotext", "-enc", "UTF-8", "-f", "1", "-l", str(pages), str(path), "-"],
+    # -enc UTF-8: Git for Windows' xpdf tools write Latin-1 by default.
+    p = subprocess.run([tool, "-enc", "UTF-8", *map(str, args)],
                        capture_output=True, encoding="utf-8", errors="replace")
-    if p.returncode != 0:
-        return ""
-    return re.sub(r"\s+", " ", p.stdout or "").strip()
+    return p.stdout or "" if p.returncode == 0 else ""
+
+
+def pdf_info(path: Path) -> str:
+    return _poppler("pdfinfo", path)
+
+
+def pdf_text(path: Path, first: int, last: int, *options: str) -> str:
+    """Those pages' text as pdftotext lays it out, one form feed after each page."""
+    return _poppler("pdftotext", "-f", first, "-l", last, *options, path, "-")
+
+
+def page1_text(path: Path, pages: int = 2) -> str:
+    """The first pages' text on one line, or "" when there is none to read: no pdftotext, a
+    failed extraction, or a document without a text layer."""
+    return re.sub(r"\s+", " ", pdf_text(path, 1, pages)).strip()
 
 
 def verify_identity(pdf: Path, doc: "Doc") -> tuple:

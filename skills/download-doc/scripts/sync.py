@@ -88,6 +88,8 @@ def verified(pdf: Path, doc, mod) -> tuple:
         extra = mod.describe_pdf(pdf)
         if extra:
             doc.desc = f"{doc.desc}\n{extra}".strip()
+    if not doc.verify_id and doc.number is None and hasattr(mod, "printed_number"):
+        doc.number = mod.printed_number(pdf)
     return pdf, verdict
 
 

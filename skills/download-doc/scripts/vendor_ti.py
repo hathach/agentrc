@@ -25,11 +25,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from doclib import Doc, NotFound, begin_enumeration, http_get, last_modified, partial_enumeration   # noqa: E402
+from doclib import Doc, NotFound, begin_enumeration, http_get, last_modified, partial_enumeration, pdf_info   # noqa: E402
 
 AUTHOR = "Texas Instruments"
 BSP = Path.home() / "code" / "tinyusb" / "hw" / "bsp"
 DS = "https://www.ti.com/lit/ds/symlink/{}.pdf"
+# pdfinfo's Author: "Texas Instruments, Incorporated [SLAS590,P" — number, then revision.
+_LITERATURE = re.compile(r"^Author:.*\[(S[A-Z]{3}[A-Z0-9]{3,4})\b", re.M)
 
 USB_SCOPE = None
 USB_SCOPE_NOTE = "USB capability is read from each part's datasheet"
@@ -90,6 +92,12 @@ def enumerate_docs(families=None, types=None, refresh=False, parts=None) -> list
     if parts and missing:
         raise SystemExit(f"no TI datasheet for named part(s): {', '.join(missing)}")
     return docs
+
+
+def printed_number(path: Path) -> str | None:
+    """The literature number, from the PDF's own metadata."""
+    m = _LITERATURE.search(pdf_info(path))
+    return m.group(1) if m else None
 
 
 if __name__ == "__main__":

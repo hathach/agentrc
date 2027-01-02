@@ -140,7 +140,8 @@ def _doc(data: dict, file_host: str, language: str, suffix: str) -> Doc | None:
         version=str(data.get("version") or "") or None,
         title=_title(data.get("content") or name),
         url=FILE.format(file_host, data["id"]), author=AUTHOR, family=[m.group(1)],
-        desc=(data.get("content") or "")[:300], verify_id=False, language=language)
+        desc=(data.get("content") or "")[:300], verify_id=False, number=stem + suffix,
+        language=language)
 
 
 if __name__ == "__main__":

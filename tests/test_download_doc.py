@@ -662,6 +662,71 @@ class MicrochipNumber(unittest.TestCase):
         })
 
 
+class PrintedNumber(unittest.TestCase):
+    """The title leads with the number only the downloaded file carries."""
+
+    def read(self, mod, text='', info=''):
+        """printed_number of a PDF whose text and pdfinfo output are these."""
+        def pages(_path, first, last, *_options):
+            return ''.join(p + '\f' for p in text.split('\f')[:-1][first - 1:last])
+        with unittest.mock.patch.object(doclib, 'pdf_text', pages), \
+                unittest.mock.patch.object(doclib, 'pdf_info', lambda _path: info), \
+                unittest.mock.patch.object(vendor_ti, 'pdf_info', lambda _path: info):
+            return mod.printed_number(Path('x.pdf'))
+
+    def test_renesas_takes_the_running_footer_over_a_cited_document(self):
+        for cited in ("RX65N Group User's Manual: Hardware (R01UH0590EJ0240)", 'Technical Update TN-RX*-A115A/E'):
+            cover = f'Application Note\n{cited}\n'
+            footer = 'R01AN4366EJ0100_RX66T Rev.1.00    Page {} of 3\n'
+            self.assertEqual(self.read(vendor_renesas, ''.join(
+                [cover + footer.format(1) + '\f', footer.format(2) + '\f', footer.format(3) + '\f'])),
+                'R01AN4366EJ', cited)
+
+    def test_a_reference_list_on_the_last_page_does_not_override_the_footer(self):
+        footer = 'R01AN4366EJ0100 Rev.1.00    Page 1 of 3\n\f'
+        self.assertEqual(self.read(vendor_renesas, footer * 2 + 'References\nR01UH0590EJ0240 Rev.2.40\n\f'),
+                         'R01AN4366EJ')
+
+    def test_renesas_reads_the_older_number_form(self):
+        self.assertEqual(self.read(vendor_renesas, 'REU05B0143-0120 Rev.1.20\f'), 'REU05B0143')
+
+    def test_renesas_reads_a_number_set_apart_in_a_header(self):
+        self.assertEqual(self.read(vendor_renesas, 'RX671 Group          R20AN0644EJ0100\ntext\f'), 'R20AN0644EJ')
+
+    def test_a_long_manual_is_numbered_by_its_back_cover(self):
+        related = 'Datasheet     Electrical characteristics     R01DS0276EJ\f'
+        text = 'RX65N Group\f' + related + 'text\f' * 27 + 'R01UH0590EJ0240\f'
+        self.assertEqual(self.read(vendor_renesas, text, 'Pages:           30\n'), 'R01UH0590EJ')
+
+    def test_a_technical_update_is_numbered_by_its_table_not_its_header(self):
+        page = 'RENESAS TECHNICAL UPDATE TN-RX*-A100A/E\nProduct Category MPU & MCU Document No. {} Rev. 1.00\n\f'
+        self.assertEqual(self.read(vendor_renesas, page.format('TN-RX*-A115A/E')), 'TN-RX-A115A/E')
+        self.assertIsNone(self.read(vendor_renesas, page.format('TN-RX*-A10\x1bA/E')))
+
+    def test_a_cited_number_alone_gives_none(self):
+        for text in ('RENESAS TECHNICAL UPDATE\nsee R01UH0590EJ0230 Rev.2.30\n\f',
+                     "See RX65N Group User's Manual (R01UH0590EJ0240) for details.\n\f",
+                     'Refer to R01UH0590EJ0240 Rev.2.40 for details.\n\f', ''):
+            self.assertIsNone(self.read(vendor_renesas, text), text)
+
+    def test_ti_reads_the_literature_number_without_its_revision(self):
+        self.assertEqual(self.read(vendor_ti, info='Title:  x\nAuthor:  Texas Instruments, Incorporated [SLAS590,P\n]\n'),
+                         'SLAS590')
+        self.assertIsNone(self.read(vendor_ti, info='Author:  Texas Instruments\n'))
+
+    def test_a_fetched_file_gives_the_title_its_number(self):
+        doc = doclib.Doc(vendor='ti', doc_id='TCA9548A', doc_type='datasheet', version=None,
+                         title='TCA9548A Datasheet', url='u', author=vendor_ti.AUTHOR, verify_id=False)
+        with unittest.mock.patch.object(vendor_ti, 'printed_number', return_value='SCPS207'):
+            sync.verified(Path('x.pdf'), doc, vendor_ti)
+        self.assertEqual((doc.calibre_title(), doc.ident), ('SCPS207 TCA9548A Datasheet', 'ti:TCA9548A'))
+
+    def test_wch_leads_with_its_own_code(self):
+        doc = vendor_wch._doc({'name': 'CH592DS1.PDF', 'id': 1, 'version': '1.9',
+                               'content': 'CH591 and CH592 datasheet'}, 'host', 'eng', '')
+        self.assertEqual(doc.calibre_title(), 'CH592DS1 CH591 and CH592 datasheet Rev 1.9')
+
+
 class TiParts(unittest.TestCase):
     """Named parts replace the BSP scan; a named part with no datasheet is an error."""
 
