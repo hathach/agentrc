@@ -26,8 +26,8 @@ PROSE = re.compile(r'^(this|the|it|introducing)\b', re.I)
 DOCWORDS = r'(reference manual|user manual|users? guide|data ?sheet|errata|' \
            r'programming manual|application note|design reference|product brief)'
 DOCLINE = re.compile(DOCWORDS, re.I)
-# an index title that is only the document type: "Data Sheet", "Errata Sheet"
-GENERIC = re.compile(DOCWORDS + r'( sheet)?', re.I)
+# an index title that is only the document type: "Data Sheet", "Errata Sheet", "Document <id>"
+GENERIC = re.compile(DOCWORDS + r'( sheet)?|document', re.I)
 
 TYPE_WORD = {
     'Errata Sheet': 'Errata', 'Errata': 'Errata',
@@ -54,11 +54,6 @@ def clean(s):
     s = re.sub(r'^\s*Microsoft Word\s*-\s*', '', s, flags=re.I)
     s = re.sub(r'\.(fm|docx?|pdf)\b', '', s, flags=re.I)
     return re.sub(r'\s+', ' ', s).strip(' -–,:.')
-
-
-def usable(s):
-    s = clean(s)
-    return bool(s) and not JUNK.match(s) and len(s) > 6
 
 
 def part_from_link(link):
@@ -112,6 +107,17 @@ def strip_id(title, doc):
     return re.sub(r"\s{2,}", " ", t).strip(' -–—,:')
 
 
+def described(s, *ids):
+    """An index string as a title without the ids, or '' when it is junk, prose, only the
+    document type, or only one of the ids ("MCXC041_1N86K.pdf")."""
+    s = clean(s)
+    if len(s) <= 6 or JUNK.match(s) or PROSE.match(s):
+        return ''
+    for doc in ids:
+        s = strip_id(s, doc)
+    return '' if GENERIC.fullmatch(s) else s
+
+
 def id_first(title, doc):
     return f"{doc} {strip_id(title, doc)}".strip()
 
@@ -121,15 +127,8 @@ def title(doc):
     stem = (doc.get('stem') or '').strip()
     word = TYPE_WORD.get(doc.get('type', ''), doc.get('type') or '')
 
-    # vendor index title, then summary -- neither if it reads as prose, names only the
-    # document type, or is only the id ("MCXC041_1N86K.pdf")
-    def describes(s):
-        rest = strip_id(strip_id(s, code), stem)
-        return bool(rest) and not GENERIC.fullmatch(rest)
-    candidates = [clean(src) for src in (doc.get('title'), doc.get('summary'))
-                  if usable(src) and not PROSE.match(clean(src)) and describes(clean(src))]
-    head = candidates[0] if candidates else code
-    head = strip_id(strip_id(head, code), stem)
+    # vendor index title, then summary
+    head = described(doc.get('title'), code, stem) or described(doc.get('summary'), code, stem)
 
     # datasheets: prefix the part number, the description alone is generic
     part = part_from_link(doc.get('link', ''))
