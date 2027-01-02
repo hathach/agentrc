@@ -19,12 +19,14 @@ the slugs are English words as often as part numbers.
 """
 from __future__ import annotations
 
+import collections
 import json
 import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import doclib   # noqa: E402
 from doclib import Doc   # noqa: E402
 
 AUTHOR = "Renesas Electronics"
@@ -75,6 +77,42 @@ def _rev(slug: str) -> str | None:
     return f"{m.group(1)}.{m.group(2)}" if m else None
 
 
+# R01UH0590EJ0240 is document R01UH0590EJ at revision 2.40; older ones are REJ09B0484-0100.
+# Set apart on its line, as a running header or footer has it, never inside a sentence.
+_RUNNING = re.compile(r"(?:^|\s{2})\s*(?:(R\d{2}[A-Z]{2}\d{4}[A-Z]{2})(?:\d{4})?|(RE[A-Z]\d{2}[A-Z]\d{4})-\d{4}[A-Z]?)"
+                      r"(?=_|\s*Rev|\s{2}|\s+\d\.\d|\s*$)")
+_UPDATE = re.compile(r"TN-[A-Z0-9*]{2,6}-A\d{3,4}[A-Z]/E")
+
+
+def _running(page: str) -> set:
+    """The document numbers in a page's running header and footer."""
+    return {m[1] or m[2] for line in page.split("\n") for m in _RUNNING.finditer(line)}
+
+
+def printed_number(path: Path) -> str | None:
+    """The document's own number, or None when its pages do not settle it: application notes
+    and technical updates also cite other documents' numbers, on page 1 too."""
+    pages = doclib.pdf_text(path, 1, 20, "-layout").split("\f")[:-1]
+    if not pages:
+        return None
+    if "RENESAS TECHNICAL UPDATE" in pages[0].upper():
+        # The number is in the document table; the page header often keeps a stale template's.
+        row = next((line for line in pages[0].split("\n")
+                    if "TN-" in line and "TECHNICAL UPDATE" not in line.upper()), "")
+        m = _UPDATE.search(row)
+        return m[0].replace("*", "") if m else None
+    # A hardware manual prints its number on the back cover only.
+    m = re.search(r"^Pages:\s+(\d+)", doclib.pdf_info(path), re.M)
+    last = int(m[1]) if m else len(pages)
+    if last > len(pages):
+        pages.append(doclib.pdf_text(path, last, last, "-layout"))
+    found = [_running(page) for page in pages]
+    top = collections.Counter(n for numbers in found for n in numbers).most_common(2)
+    if top and top[0][1] >= 0.4 * len(pages) and (len(top) == 1 or top[0][1] > top[1][1]):
+        return top[0][0]
+    return next((numbers.pop() for numbers in (found[-1], found[0]) if len(numbers) == 1), None)
+
+
 def enumerate_docs(families=None, types=None, refresh=False) -> list:
     if not CACHE.exists():
         raise SystemExit(f"{CACHE} is missing: build it from the Renesas sitemap as this "
@@ -108,7 +146,6 @@ def enumerate_docs(families=None, types=None, refresh=False) -> list:
 
 
 if __name__ == "__main__":
-    import collections
     ds = enumerate_docs(types=sys.argv[1].split(",") if len(sys.argv) > 1 else None)
     print(f"{len(ds)} documents, {len({f for d in ds for f in d.family})} families")
     for k, v in collections.Counter(d.doc_type for d in ds).most_common():

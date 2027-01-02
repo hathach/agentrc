@@ -76,7 +76,10 @@ them. `add` refuses either second spelling against what the library already hold
 
 An ID that is not printed in the document (a filename stem, a `<part>-<kind>` name)
 sets `Doc.verify_id = False`: there is nothing on page 1 to check it against, and
-`calibre_title()` trails it in parentheses instead of leading with it. An ID must never
+`calibre_title()` trails it in parentheses. Where the document has a number of its own, the
+adapter gives it, and the title leads with it instead: `Doc.number` when the index names it
+(Microchip, WCH), or a `printed_number(pdf)` function that reads it from the downloaded file
+and returns None when the file does not settle it (Renesas, TI). An ID must never
 carry the revision, or every new revision becomes a new book instead of a refresh.
 
 ## Things that will bite you
